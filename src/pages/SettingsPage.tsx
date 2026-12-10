@@ -16,17 +16,21 @@ import {
   Cloud,
   AlertCircle,
   RefreshCw,
+  Receipt,
+  Sparkles,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useAttendance } from '../context/AttendanceContext';
+import { useClaims } from '../context/ClaimsContext';
 import { dbService } from '../services/dbService';
 import { DatabaseConfigModal } from '../components/common/DatabaseConfigModal';
 
 export const SettingsPage: React.FC = () => {
-  const { user, updateUserProfile } = useAuth();
+  const { user, role, updateUserProfile } = useAuth();
   const { addNotification, employees, leaveRequests, attendanceHistory, regularizationRequests } = useAttendance();
+  const { companyId, entitlement, claimsEnabled, updatePackageEntitlement } = useClaims();
 
-  const [activeTab, setActiveTab] = useState<'profile' | 'attendance' | 'notifications' | 'security' | 'appearance' | 'database'>('attendance');
+  const [activeTab, setActiveTab] = useState<'profile' | 'attendance' | 'notifications' | 'security' | 'appearance' | 'database' | 'package'>('attendance');
   const [isDbModalOpen, setIsDbModalOpen] = useState(false);
   const [testResult, setTestResult] = useState<{ running: boolean; success?: boolean; message?: string } | null>(null);
 
@@ -93,6 +97,9 @@ export const SettingsPage: React.FC = () => {
             { id: 'security' as const, label: 'Security & Auth', icon: Shield },
             { id: 'appearance' as const, label: 'Appearance', icon: Palette },
             { id: 'database' as const, label: 'Database & Sync', icon: Database },
+            ...(role === 'admin'
+              ? [{ id: 'package' as const, label: 'Package & Modules', icon: Receipt }]
+              : []),
           ].map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
@@ -525,6 +532,74 @@ export const SettingsPage: React.FC = () => {
                 <p className="text-[11px] text-[#334155] leading-relaxed">
                   When an employee punches attendance or submits a leave application on one laptop, Firebase Firestore pushes the update immediately to all other connected laptops within 1-2 seconds via real-time listeners.
                 </p>
+              </div>
+            </div>
+          )}
+
+          {/* Package & Modules Entitlement (Admin Only) */}
+          {activeTab === 'package' && role === 'admin' && (
+            <div className="space-y-6">
+              <div className="pb-3 border-b border-[#E4EAF1]">
+                <h3 className="font-extrabold text-[#172033] text-lg">
+                  Company Package & Feature Entitlement
+                </h3>
+                <p className="text-xs text-[#667085] mt-0.5">
+                  Control whether the optional Claims & Reimbursement module is active for Company ID: <strong className="text-[#123B66]">{companyId}</strong>.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <button
+                  type="button"
+                  onClick={() => updatePackageEntitlement('HRMS Standard')}
+                  className={`p-5 rounded-2xl border text-left transition-all ${
+                    !claimsEnabled
+                      ? 'border-[#123B66] bg-[#EAF2FB] ring-2 ring-[#123B66]/20'
+                      : 'border-[#E4EAF1] bg-[#F8FAFC] hover:bg-white'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-sm font-extrabold text-[#172033]">HRMS Standard</span>
+                    {!claimsEnabled && (
+                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-[#123B66] text-white">
+                        Active
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-[#667085] leading-relaxed">
+                    Core attendance, GPS geofencing, leave management, regularizations, and salary attendance reports. Claims module hidden & locked.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => updatePackageEntitlement('HRMS + Claims')}
+                  className={`p-5 rounded-2xl border text-left transition-all ${
+                    claimsEnabled
+                      ? 'border-[#123B66] bg-[#EAF2FB] ring-2 ring-[#123B66]/20'
+                      : 'border-[#E4EAF1] bg-[#F8FAFC] hover:bg-white'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-sm font-extrabold text-[#172033] flex items-center gap-1.5">
+                      <Sparkles className="w-4 h-4 text-[#D4A31C]" />
+                      HRMS + Claims
+                    </span>
+                    {claimsEnabled && (
+                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-emerald-600 text-white">
+                        Active
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-[#667085] leading-relaxed">
+                    Full HRMS suite plus Monthly Expense Claims, Site Advances, Automatic Site Allowance, Multi-tier Approvals, Payments & Excel Reports.
+                  </p>
+                </button>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs text-[#667085]">
+                Last updated by <strong className="text-[#172033]">{entitlement.updatedBy}</strong> •{' '}
+                <span className="font-mono">{new Date(entitlement.updatedAt).toLocaleString()}</span>
               </div>
             </div>
           )}

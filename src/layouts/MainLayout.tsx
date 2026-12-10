@@ -5,6 +5,7 @@ import { MobileNav } from '../components/navigation/MobileNav';
 import { PageId } from '../types';
 import { X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useClaims } from '../context/ClaimsContext';
 
 interface MainLayoutProps {
   currentPage: PageId;
@@ -18,6 +19,7 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
   children,
 }) => {
   const { role, logout, user } = useAuth();
+  const { claimsEnabled } = useClaims();
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
 
   return (
@@ -54,6 +56,10 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
                   { id: 'admin-approvals' as PageId, label: 'Approvals Hub', approverOnly: true },
                   { id: 'employee-management' as PageId, label: 'Employees', adminOnly: true },
                   { id: 'monthly-reports' as PageId, label: 'Monthly Reports', adminOnly: true },
+                  { id: 'claims' as PageId, label: role === 'manager' ? 'My Claims & Advances' : 'Claims & Reimbursements', requiresClaims: true, nonAdminOnly: true },
+                  { id: 'manager-claims' as PageId, label: 'Team Claims Approvals', managerOnly: true, requiresClaims: true },
+                  { id: 'admin-claims' as PageId, label: 'Claims & Advances', adminOnly: true, requiresClaims: true },
+                  { id: 'claims-settings' as PageId, label: 'Claims Settings', adminOnly: true, requiresClaims: true },
                   { id: 'attendance' as PageId, label: 'Attendance' },
                   { id: 'attendance-history' as PageId, label: 'Attendance History' },
                   { id: 'leave' as PageId, label: 'Leave Management' },
@@ -62,8 +68,9 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
                   { id: 'settings' as PageId, label: 'Settings' },
                 ]
                   .filter((item) => {
+                    if (item.requiresClaims && !claimsEnabled) return false;
                     if (role === 'admin') {
-                      return !item.employeeOnly && !item.managerOnly;
+                      return !item.employeeOnly && !item.managerOnly && !item.nonAdminOnly;
                     }
                     if (role === 'manager') {
                       return !item.employeeOnly && !item.adminOnly;

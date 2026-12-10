@@ -11,10 +11,12 @@ import {
   Settings,
   X,
   CalendarCheck,
+  Receipt,
 } from 'lucide-react';
 import { PageId } from '../../types';
 import { useAttendance } from '../../context/AttendanceContext';
 import { useAuth } from '../../context/AuthContext';
+import { useClaims } from '../../context/ClaimsContext';
 
 interface MobileNavProps {
   currentPage: PageId;
@@ -24,6 +26,7 @@ interface MobileNavProps {
 export const MobileNav: React.FC<MobileNavProps> = ({ currentPage, onNavigate }) => {
   const { isCheckedIn, isCheckedOut, checkIn, checkOut } = useAttendance();
   const { role } = useAuth();
+  const { claimsEnabled } = useClaims();
   const [showMoreDrawer, setShowMoreDrawer] = useState<boolean>(false);
 
   const handleCenterAction = () => {
@@ -225,6 +228,34 @@ export const MobileNav: React.FC<MobileNavProps> = ({ currentPage, onNavigate })
                     <p className="text-[10px] text-[#667085]">Exports & trends</p>
                   </div>
                 </button>
+
+                {claimsEnabled && (
+                  <button
+                    onClick={() => {
+                      setShowMoreDrawer(false);
+                      onNavigate(
+                        role === 'admin'
+                          ? 'admin-claims'
+                          : role === 'manager'
+                          ? 'manager-claims'
+                          : 'claims'
+                      );
+                    }}
+                    className="flex items-center gap-3 p-3 rounded-xl border border-[#CBE0F7] bg-[#EAF2FB]/60 hover:bg-[#EAF2FB] text-left transition-colors"
+                  >
+                    <Receipt className="w-5 h-5 text-[#123B66]" />
+                    <div>
+                      <p className="text-xs font-bold text-[#172033]">Claims</p>
+                      <p className="text-[10px] text-[#667085]">
+                        {role === 'admin'
+                          ? 'Claims & advances'
+                          : role === 'manager'
+                          ? 'Team claims'
+                          : 'Expense claims'}
+                      </p>
+                    </div>
+                  </button>
+                )}
 
                 <button
                   onClick={() => {

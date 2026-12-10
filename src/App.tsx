@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { AttendanceProvider } from './context/AttendanceContext';
+import { ClaimsProvider, useClaims } from './context/ClaimsContext';
 import { MainLayout } from './layouts/MainLayout';
 import { PageId } from './types';
 
@@ -19,9 +20,14 @@ import { ManagerDashboardPage } from './pages/ManagerDashboardPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { MonthlyAttendanceReportPage } from './pages/MonthlyAttendanceReportPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { ClaimsPortalPage } from './pages/ClaimsPortalPage';
+import { ClaimsSettingsPage } from './pages/ClaimsSettingsPage';
+
+const CLAIMS_ROUTE_IDS: PageId[] = ['claims', 'manager-claims', 'admin-claims', 'claims-settings'];
 
 const AppContent: React.FC = () => {
   const { isAuthenticated, role } = useAuth();
+  const { claimsEnabled } = useClaims();
   const [currentPage, setCurrentPage] = useState<PageId>(() => {
     try {
       const savedUser = localStorage.getItem('msir_user_profile');
@@ -35,22 +41,32 @@ const AppContent: React.FC = () => {
   });
 
   React.useEffect(() => {
+    if (!claimsEnabled && CLAIMS_ROUTE_IDS.includes(currentPage)) {
+      setCurrentPage(
+        role === 'admin'
+          ? 'admin-dashboard'
+          : role === 'manager'
+          ? 'manager-dashboard'
+          : 'dashboard'
+      );
+      return;
+    }
+
     if (
       role === 'admin' &&
       (currentPage === 'dashboard' ||
         currentPage === 'attendance' ||
         currentPage === 'attendance-history' ||
         currentPage === 'leave' ||
-        currentPage === 'profile')
+        currentPage === 'profile' ||
+        currentPage === 'claims' ||
+        currentPage === 'manager-claims')
     ) {
       setCurrentPage('admin-dashboard');
-    } else if (
-      role === 'manager' &&
-      currentPage === 'dashboard'
-    ) {
+    } else if (role === 'manager' && currentPage === 'dashboard') {
       setCurrentPage('manager-dashboard');
     }
-  }, [role, currentPage]);
+  }, [role, currentPage, claimsEnabled]);
 
   if (!isAuthenticated) {
     return (
@@ -113,6 +129,36 @@ const AppContent: React.FC = () => {
         );
       case 'reports':
         return <ReportsPage onNavigate={setCurrentPage} />;
+      case 'claims':
+        return claimsEnabled && role !== 'admin' ? (
+          <ClaimsPortalPage portalMode="employee" onNavigate={setCurrentPage} />
+        ) : (
+          <DashboardPage onNavigate={setCurrentPage} />
+        );
+      case 'manager-claims':
+        return claimsEnabled && role === 'manager' ? (
+          <ClaimsPortalPage portalMode="manager" onNavigate={setCurrentPage} />
+        ) : role === 'admin' ? (
+          <AdminDashboardPage onNavigate={setCurrentPage} />
+        ) : (
+          <DashboardPage onNavigate={setCurrentPage} />
+        );
+      case 'admin-claims':
+        return claimsEnabled && role === 'admin' ? (
+          <ClaimsPortalPage portalMode="admin" onNavigate={setCurrentPage} />
+        ) : role === 'manager' ? (
+          <ManagerDashboardPage onNavigate={setCurrentPage} />
+        ) : (
+          <DashboardPage onNavigate={setCurrentPage} />
+        );
+      case 'claims-settings':
+        return claimsEnabled && role === 'admin' ? (
+          <ClaimsSettingsPage />
+        ) : role === 'manager' ? (
+          <ManagerDashboardPage onNavigate={setCurrentPage} />
+        ) : (
+          <DashboardPage onNavigate={setCurrentPage} />
+        );
       case 'settings':
         return <SettingsPage />;
       default:
@@ -137,7 +183,9 @@ export default function App() {
   return (
     <AuthProvider>
       <AttendanceProvider>
-        <AppContent />
+        <ClaimsProvider>
+          <AppContent />
+        </ClaimsProvider>
       </AttendanceProvider>
     </AuthProvider>
   );

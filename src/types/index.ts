@@ -2,6 +2,7 @@ export type UserRole = 'employee' | 'admin' | 'manager';
 
 export interface UserProfile {
   id: string;
+  companyId?: string;
   name: string;
   employeeId: string;
   designation: string;
@@ -139,6 +140,7 @@ export interface NotificationItem {
 
 export interface EmployeeDirectoryItem {
   id: string;
+  companyId?: string;
   employeeId: string;
   fullName: string;
   email: string;
@@ -213,6 +215,10 @@ export type PageId =
   | 'manager-team'
   | 'monthly-reports'
   | 'reports'
-  | 'settings';
+  | 'settings'
+  | 'claims'
+  | 'manager-claims'
+  | 'admin-claims'
+  | 'claims-settings';
 
 

@@ -1,5 +1,6 @@
 import { initializeApp, getApps, FirebaseApp } from 'firebase/app';
 import { getFirestore, Firestore } from 'firebase/firestore';
+import { getStorage, FirebaseStorage } from 'firebase/storage';
 import { getAnalytics, isSupported, Analytics } from 'firebase/analytics';
 
 export interface FirebaseConfig {
@@ -47,6 +48,7 @@ const getStoredFirebaseConfig = (): FirebaseConfig => {
 
 let firebaseAppInstance: FirebaseApp | null = null;
 let firestoreInstance: Firestore | null = null;
+let storageInstance: FirebaseStorage | null = null;
 let analyticsInstance: Analytics | null = null;
 
 export const getFirebaseApp = (): FirebaseApp | null => {
@@ -96,10 +98,24 @@ export const getFirestoreDb = (): Firestore | null => {
   }
 };
 
+export const getFirebaseStorage = (): FirebaseStorage | null => {
+  if (storageInstance) return storageInstance;
+  const app = getFirebaseApp();
+  if (!app) return null;
+  try {
+    storageInstance = getStorage(app);
+    return storageInstance;
+  } catch (err) {
+    console.warn('Firebase Storage initialization notice:', err);
+    return null;
+  }
+};
+
 export const saveFirebaseConfig = (config: FirebaseConfig) => {
   localStorage.setItem('msir_firebase_config', JSON.stringify(config));
   firebaseAppInstance = null;
   firestoreInstance = null;
+  storageInstance = null;
   analyticsInstance = null;
 };
 

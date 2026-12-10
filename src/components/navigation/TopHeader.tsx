@@ -79,6 +79,14 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         return 'Employee Directory';
       case 'monthly-reports':
         return 'Monthly Attendance & Salary Reports';
+      case 'claims':
+        return 'Claims & Reimbursements';
+      case 'manager-claims':
+        return 'Team Claims Approvals';
+      case 'admin-claims':
+        return 'Admin Claims & Advances';
+      case 'claims-settings':
+        return 'Claims Rules & Entitlement';
       case 'reports':
         return 'Workforce Reports';
       case 'settings':

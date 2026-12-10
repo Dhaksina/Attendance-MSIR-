@@ -14,10 +14,13 @@ import {
   FileCheck2,
   FileText,
   FileSpreadsheet,
+  Receipt,
+  Sliders,
 } from 'lucide-react';
 import { PageId } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { useAttendance } from '../../context/AttendanceContext';
+import { useClaims } from '../../context/ClaimsContext';
 import { getAssignedEmployeesForManager } from '../../utils/managerScope';
 
 interface SidebarProps {
@@ -28,6 +31,7 @@ interface SidebarProps {
 export const Sidebar: React.FC<SidebarProps> = ({ currentPage, onNavigate }) => {
   const { user, role, logout } = useAuth();
   const { employees, isCheckedIn, isCheckedOut, pendingRegularizationCount, leaveRequests, regularizationRequests } = useAttendance();
+  const { claimsEnabled, claims } = useClaims();
   const pendingLeaveCount = leaveRequests.filter((l) => l.status === 'Pending').length;
   const totalPendingApprovals = pendingRegularizationCount + pendingLeaveCount;
 
@@ -43,15 +47,30 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentPage, onNavigate }) => 
   ).length;
   const managerTotalPending = managerPendingLeaves + managerPendingRegs;
 
+  const managerPendingClaims = claimsEnabled
+    ? claims.filter(
+        (c) =>
+          c.status === 'Submitted' &&
+          c.employeeId &&
+          assignedEmployeeIds.has(c.employeeId.toLowerCase())
+      ).length
+    : 0;
+  const adminPendingClaims = claimsEnabled
+    ? claims.filter((c) => c.status === 'Manager Approved' || c.status === 'Pending Admin Review').length
+    : 0;
+
   const employeeNavItems: Array<{ id: PageId; label: string; icon: any; badge?: number | null }> = [
     { id: 'dashboard' as PageId, label: 'Dashboard', icon: LayoutDashboard },
     { id: 'attendance' as PageId, label: 'Attendance', icon: Clock },
     { id: 'attendance-history' as PageId, label: 'Attendance History', icon: CalendarCheck },
     { id: 'leave' as PageId, label: 'Leave Management', icon: CalendarDays },
+    ...(claimsEnabled
+      ? [{ id: 'claims' as PageId, label: 'Claims & Reimbursements', icon: Receipt }]
+      : []),
     { id: 'profile' as PageId, label: 'Employee Profile', icon: User },
   ];
 
-  const managerNavItems = [
+  const managerNavItems: Array<{ id: PageId; label: string; icon: any; badge?: number | null }> = [
     {
       id: 'manager-dashboard' as PageId,
       label: 'Manager Dashboard',
@@ -63,18 +82,31 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentPage, onNavigate }) => 
       icon: FileCheck2,
       badge: managerTotalPending > 0 ? managerTotalPending : null,
     },
+    ...(claimsEnabled
+      ? [
+          {
+            id: 'manager-claims' as PageId,
+            label: 'Team Claims Approvals',
+            icon: Receipt,
+            badge: managerPendingClaims > 0 ? managerPendingClaims : null,
+          },
+        ]
+      : []),
     { id: 'reports' as PageId, label: 'Reports & Analytics', icon: BarChart3 },
   ];
 
-  const managerSelfNavItems = [
+  const managerSelfNavItems: Array<{ id: PageId; label: string; icon: any }> = [
     { id: 'attendance' as PageId, label: 'Mark Attendance', icon: Clock },
     { id: 'attendance-history' as PageId, label: 'Attendance History', icon: CalendarCheck },
     { id: 'leave' as PageId, label: 'Leave Management', icon: CalendarDays },
+    ...(claimsEnabled
+      ? [{ id: 'claims' as PageId, label: 'My Claims & Advances', icon: Receipt }]
+      : []),
     { id: 'profile' as PageId, label: 'Manager Profile & Team', icon: User },
     { id: 'settings' as PageId, label: 'Settings', icon: Settings },
   ];
 
-  const adminNavItems = [
+  const adminNavItems: Array<{ id: PageId; label: string; icon: any; badge?: number | null }> = [
     { id: 'admin-dashboard' as PageId, label: 'Admin Overview', icon: ShieldAlert },
     {
       id: 'admin-approvals' as PageId,
@@ -83,6 +115,17 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentPage, onNavigate }) => 
       badge: totalPendingApprovals > 0 ? totalPendingApprovals : null,
     },
     { id: 'employee-management' as PageId, label: 'Employees', icon: Users },
+    ...(claimsEnabled
+      ? [
+          {
+            id: 'admin-claims' as PageId,
+            label: 'Claims & Advances',
+            icon: Receipt,
+            badge: adminPendingClaims > 0 ? adminPendingClaims : null,
+          },
+          { id: 'claims-settings' as PageId, label: 'Claims Settings', icon: Sliders },
+        ]
+      : []),
     { id: 'monthly-reports' as PageId, label: 'Monthly Reports', icon: FileSpreadsheet },
     { id: 'reports' as PageId, label: 'Reports & Analytics', icon: BarChart3 },
     { id: 'settings' as PageId, label: 'Settings', icon: Settings },
