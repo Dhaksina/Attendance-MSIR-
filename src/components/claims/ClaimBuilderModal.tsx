@@ -1,0 +1,1064 @@
+import React, { useMemo, useState } from 'react';
+import {
+  X,
+  Plus,
+  Trash2,
+  Upload,
+  AlertTriangle,
+  CheckCircle2,
+  MapPin,
+  FileText,
+  Save,
+  Send,
+  Receipt,
+  Building2,
+  Paperclip,
+  Lock,
+  ExternalLink,
+} from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
+import { useClaims } from '../../context/ClaimsContext';
+import {
+  ExpenseCategoryKey,
+  ExpenseEntry,
+  MonthlyClaim,
+  PaymentSource,
+  SiteVisit,
+  TravelScope,
+} from '../../types/claims';
+import {
+  checkSubmissionDeadline,
+  evaluateClaimRulesAndTotals,
+  MANUAL_EXPENSE_CATEGORY_KEYS,
+} from '../../utils/claimsValidation';
+import { formatINR, multiplyINR } from '../../utils/claimsCurrency';
+import { uploadClaimReceiptFile } from '../../services/claimsStorageService';
+
+interface ClaimBuilderModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  initialClaim?: MonthlyClaim | null;
+  defaultMonthKey?: string;
+}
+
+const createEmptyExpense = (
+  visitStartDate: string,
+  travelScope: TravelScope,
+  defaultCategory: ExpenseCategoryKey = 'public_transport',
+  defaultAdvanceId?: string
+): ExpenseEntry => ({
+  id: `EXP-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+  date: visitStartDate,
+  category: defaultCategory,
+  travelScope,
+  description: '',
+  kilometres: undefined,
+  ratePerKm: undefined,
+  stayCheckInDate: visitStartDate,
+  stayCheckOutDate: visitStartDate,
+  claimedAmount: 0,
+  paymentSource: defaultAdvanceId ? 'advance' : 'personal',
+  advanceId: defaultAdvanceId,
+  receipts: [],
+  isAboveCap: false,
+  excessAmount: 0,
+  status: 'Active',
+});
+
+const createEmptyVisit = (monthKey: string): SiteVisit => {
+  const todayStr = new Date().toISOString().split('T')[0];
+  const defaultDate = todayStr.startsWith(monthKey) ? todayStr : `${monthKey}-01`;
+  return {
+    id: `VIS-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    customerName: '',
+    siteLocation: '',
+    travelScope: 'Local',
+    startDate: defaultDate,
+    endDate: defaultDate,
+    purpose: '',
+    expenses: [createEmptyExpense(defaultDate, 'Local')],
+  };
+};
+
+export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
+  isOpen,
+  onClose,
+  initialClaim,
+  defaultMonthKey,
+}) => {
+  const { user } = useAuth();
+  const {
+    companyId,
+    claimsSettings,
+    claims,
+    advances,
+    saveClaimDraft,
+    submitMonthlyClaim,
+  } = useClaims();
+
+  const currentMonthDefault = useMemo(() => {
+    if (initialClaim) return initialClaim.claimMonthKey;
+    if (defaultMonthKey) return defaultMonthKey;
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  }, [initialClaim, defaultMonthKey]);
+
+  const [claimMonthKey, setClaimMonthKey] = useState<string>(currentMonthDefault);
+  const existingForMonth = useMemo(() => {
+    const empId = user?.employeeId || '';
+    const targetId = `${companyId}_${empId}_${claimMonthKey}`;
+    return claims.find((c) => c.id === targetId) || null;
+  }, [claims, companyId, user?.employeeId, claimMonthKey]);
+
+  const [visits, setVisits] = useState<SiteVisit[]>(() => {
+    if (initialClaim?.visits?.length) return initialClaim.visits;
+    return [createEmptyVisit(currentMonthDefault)];
+  });
+
+  const [uploadingExpenseId, setUploadingExpenseId] = useState<string | null>(null);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [isProcessing, setIsProcessing] = useState(false);
+
+  const empId = user?.employeeId || '';
+  const designation = user?.designation || 'Calibration Engineer';
+
+  const myActiveAdvances = useMemo(
+    () =>
+      advances.filter(
+        (a) =>
+          a.employeeId.toLowerCase() === empId.toLowerCase() &&
+          a.settlementStatus !== 'Closed' &&
+          a.settlementStatus !== 'Settled'
+      ),
+    [advances, empId]
+  );
+
+  const enabledManualCategories = useMemo(
+    () =>
+      claimsSettings.categories.filter(
+        (c) => c.enabled && MANUAL_EXPENSE_CATEGORY_KEYS.includes(c.key)
+      ),
+    [claimsSettings.categories]
+  );
+
+  const activeClaimStatus = existingForMonth?.status || 'Draft';
+  const isLockedReadOnly =
+    activeClaimStatus !== 'Draft' && activeClaimStatus !== 'Returned';
+
+  const deadlineStatus = useMemo(
+    () => checkSubmissionDeadline(claimMonthKey, empId, claimsSettings),
+    [claimMonthKey, empId, claimsSettings]
+  );
+
+  const evaluated = useMemo(
+    () => evaluateClaimRulesAndTotals(visits, designation, claimsSettings),
+    [visits, designation, claimsSettings]
+  );
+
+  if (!isOpen) return null;
+
+  const handleMonthSwitch = (newMonthKey: string) => {
+    setClaimMonthKey(newMonthKey);
+    setErrorBanner(null);
+    const match = claims.find((c) => c.id === `${companyId}_${empId}_${newMonthKey}`);
+    if (match && match.visits.length > 0) {
+      setVisits(match.visits);
+    } else {
+      setVisits([createEmptyVisit(newMonthKey)]);
+    }
+  };
+
+  const handleAddVisit = () => {
+    setVisits((prev) => [...prev, createEmptyVisit(claimMonthKey)]);
+  };
+
+  const handleRemoveVisit = (visitId: string) => {
+    setVisits((prev) => prev.filter((v) => v.id !== visitId));
+  };
+
+  const updateVisitField = (visitId: string, field: keyof SiteVisit, value: any) => {
+    setVisits((prev) =>
+      prev.map((v) => {
+        if (v.id !== visitId) return v;
+        const updated = { ...v, [field]: value };
+        if (field === 'travelScope') {
+          updated.expenses = updated.expenses.map((e) => ({
+            ...e,
+            travelScope: value as TravelScope,
+          }));
+        }
+        return updated;
+      })
+    );
+  };
+
+  const handleAddExpense = (visitId: string) => {
+    setVisits((prev) =>
+      prev.map((v) => {
+        if (v.id !== visitId) return v;
+        const firstCat = enabledManualCategories[0]?.key || 'public_transport';
+        return {
+          ...v,
+          expenses: [
+            ...v.expenses,
+            createEmptyExpense(v.startDate, v.travelScope, firstCat, v.advanceId),
+          ],
+        };
+      })
+    );
+  };
+
+  const handleRemoveExpense = (visitId: string, expId: string) => {
+    setVisits((prev) =>
+      prev.map((v) =>
+        v.id === visitId
+          ? { ...v, expenses: v.expenses.filter((e) => e.id !== expId) }
+          : v
+      )
+    );
+  };
+
+  const updateExpenseField = (
+    visitId: string,
+    expId: string,
+    updates: Partial<ExpenseEntry>
+  ) => {
+    setVisits((prev) =>
+      prev.map((v) => {
+        if (v.id !== visitId) return v;
+        return {
+          ...v,
+          expenses: v.expenses.map((e) => {
+            if (e.id !== expId) return e;
+            const merged = { ...e, ...updates };
+            if (merged.category === 'own_bike') {
+              const km = Number(merged.kilometres || 0);
+              merged.ratePerKm = claimsSettings.ownBikeRatePerKm;
+              merged.claimedAmount = multiplyINR(claimsSettings.ownBikeRatePerKm, km);
+            }
+            return merged;
+          }),
+        };
+      })
+    );
+  };
+
+  const handleUploadReceipt = async (
+    visitId: string,
+    expId: string,
+    fileList: FileList | null
+  ) => {
+    if (!fileList || fileList.length === 0) return;
+    const file = fileList[0];
+    setUploadingExpenseId(expId);
+    setErrorBanner(null);
+    setUploadNotice(null);
+    try {
+      const claimId = `${companyId}_${empId}_${claimMonthKey}`;
+      const res = await uploadClaimReceiptFile({
+        companyId,
+        employeeId: empId,
+        claimId,
+        expenseId: expId,
+        file,
+        uploadedBy: user?.name || empId,
+      });
+      if (res.usedFallbackStorage && res.notice) {
+        setUploadNotice(res.notice);
+      }
+      setVisits((prev) =>
+        prev.map((v) =>
+          v.id === visitId
+            ? {
+                ...v,
+                expenses: v.expenses.map((e) =>
+                  e.id === expId
+                    ? { ...e, receipts: [...(e.receipts || []), res.attachment] }
+                    : e
+                ),
+              }
+            : v
+        )
+      );
+    } catch (err: any) {
+      setErrorBanner(err?.message || 'Receipt upload failed.');
+    } finally {
+      setUploadingExpenseId(null);
+    }
+  };
+
+  const handleRemoveReceipt = (visitId: string, expId: string, receiptId: string) => {
+    setVisits((prev) =>
+      prev.map((v) =>
+        v.id === visitId
+          ? {
+              ...v,
+              expenses: v.expenses.map((e) =>
+                e.id === expId
+                  ? { ...e, receipts: (e.receipts || []).filter((r) => r.id !== receiptId) }
+                  : e
+              ),
+            }
+          : v
+      )
+    );
+  };
+
+  const handleSaveDraft = async () => {
+    setErrorBanner(null);
+    setIsProcessing(true);
+    try {
+      await saveClaimDraft(claimMonthKey, evaluated.visits);
+      onClose();
+    } catch (err: any) {
+      setErrorBanner(err?.message || 'Failed to save draft.');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleSubmit = async () => {
+    setErrorBanner(null);
+    if (!deadlineStatus.canSubmit) {
+      setErrorBanner(deadlineStatus.message);
+      return;
+    }
+    if (evaluated.validationErrors.length > 0) {
+      setErrorBanner(evaluated.validationErrors[0]);
+      return;
+    }
+    setIsProcessing(true);
+    try {
+      await submitMonthlyClaim(claimMonthKey, evaluated.visits);
+      onClose();
+    } catch (err: any) {
+      setErrorBanner(err?.message || 'Failed to submit claim.');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto animate-fade-in">
+      <div className="bg-white rounded-3xl max-w-5xl w-full border border-[#E4EAF1] shadow-soft-2xl flex flex-col max-h-[92vh] overflow-hidden">
+        {/* Modal Header */}
+        <div className="p-5 sm:p-6 border-b border-[#E4EAF1] flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#F8FAFC]">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-[#123B66] text-white flex items-center gap-1">
+                <Receipt className="w-3.5 h-3.5 text-[#F5C542]" />
+                Consolidated Monthly Claim
+              </span>
+              <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#EAF2FB] text-[#123B66]">
+                Status: {activeClaimStatus}
+              </span>
+            </div>
+            <h3 className="text-lg sm:text-xl font-extrabold text-[#172033] mt-1.5">
+              {isLockedReadOnly
+                ? `View Claim (${claimMonthKey})`
+                : existingForMonth?.status === 'Returned'
+                ? `Edit & Resubmit Returned Claim (${claimMonthKey})`
+                : `Apply Monthly Expense Claim`}
+            </h3>
+          </div>
+
+          <div className="flex items-center gap-3 self-start sm:self-auto">
+            <div>
+              <label className="text-[10px] font-bold uppercase text-[#667085] block">
+                Claim Month
+              </label>
+              <input
+                type="month"
+                value={claimMonthKey}
+                disabled={Boolean(initialClaim)}
+                onChange={(e) => handleMonthSwitch(e.target.value)}
+                className="px-3 py-1.5 bg-white border border-[#E4EAF1] rounded-xl text-xs font-mono font-bold text-[#172033] disabled:opacity-60"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-2 rounded-full bg-white border border-[#E4EAF1] text-[#667085] hover:bg-[#EAF2FB]"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Scrollable Body */}
+        <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
+          {/* Deadline & Lock Notice */}
+          <div
+            className={`p-3.5 rounded-2xl border text-xs flex items-start gap-2.5 ${
+              isLockedReadOnly
+                ? 'bg-slate-50 border-slate-200 text-slate-800'
+                : deadlineStatus.canSubmit
+                ? deadlineStatus.isLateSubmission
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-red-50 border-red-200 text-red-900'
+            }`}
+          >
+            {isLockedReadOnly ? (
+              <Lock className="w-4 h-4 text-slate-600 shrink-0 mt-0.5" />
+            ) : deadlineStatus.canSubmit ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+            )}
+            <div>
+              <p className="font-bold">
+                {isLockedReadOnly
+                  ? `Claim Locked (${activeClaimStatus})`
+                  : deadlineStatus.canSubmit
+                  ? 'Submission Window Active'
+                  : 'Monthly Deadline Passed'}
+              </p>
+              <p className="text-[11px] mt-0.5">
+                {isLockedReadOnly
+                  ? 'Submitted claims cannot be edited unless returned for correction by your Manager or Admin.'
+                  : deadlineStatus.message}
+              </p>
+            </div>
+          </div>
+
+          {/* Manager / Admin Returned Comments if Returned */}
+          {existingForMonth?.status === 'Returned' &&
+            (existingForMonth.managerDecision?.comments ||
+              existingForMonth.adminDecision?.comments) && (
+              <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs space-y-1.5">
+                <p className="font-extrabold text-amber-900">Returned for Correction — Comments:</p>
+                {existingForMonth.managerDecision?.comments && (
+                  <p className="text-amber-800">
+                    <strong>Manager ({existingForMonth.managerDecision.actorName}):</strong>{' '}
+                    {existingForMonth.managerDecision.comments}
+                  </p>
+                )}
+                {existingForMonth.adminDecision?.comments && (
+                  <p className="text-amber-800">
+                    <strong>Admin ({existingForMonth.adminDecision.actorName}):</strong>{' '}
+                    {existingForMonth.adminDecision.comments}
+                  </p>
+                )}
+              </div>
+            )}
+
+          {uploadNotice && (
+            <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>{uploadNotice}</span>
+            </div>
+          )}
+
+          {errorBanner && (
+            <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              <span className="font-semibold">{errorBanner}</span>
+            </div>
+          )}
+
+          {/* Site Visits List */}
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h4 className="font-extrabold text-[#172033] text-sm sm:text-base">
+                  Customer / Site Visits ({visits.length})
+                </h4>
+                <p className="text-[11px] text-[#667085]">
+                  Include all visits for {claimMonthKey} (multiple visits to different or same customers allowed).
+                </p>
+              </div>
+              {!isLockedReadOnly && (
+                <button
+                  type="button"
+                  onClick={handleAddVisit}
+                  className="px-3.5 py-2 rounded-xl text-xs font-bold text-white bg-[#123B66] hover:bg-[#1a4a7f] flex items-center gap-1.5 shadow-soft-xs"
+                >
+                  <Plus className="w-4 h-4 text-[#F5C542]" />
+                  <span>Add Site Visit</span>
+                </button>
+              )}
+            </div>
+
+            {evaluated.visits.map((visit, vIdx) => (
+              <div
+                key={visit.id}
+                className="rounded-2xl border border-[#E4EAF1] bg-[#F8FAFC] p-4 sm:p-5 space-y-4"
+              >
+                {/* Visit Header & Fields */}
+                <div className="flex items-center justify-between pb-3 border-b border-[#E4EAF1]">
+                  <span className="text-xs font-extrabold text-[#123B66] flex items-center gap-1.5">
+                    <Building2 className="w-4 h-4 text-[#3D78C5]" />
+                    Site Visit #{vIdx + 1}
+                    {visit.customerName ? ` — ${visit.customerName}` : ''}
+                  </span>
+                  {!isLockedReadOnly && visits.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveVisit(visit.id)}
+                      className="text-xs text-red-600 hover:underline flex items-center gap-1 font-semibold"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Remove Visit
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                  <div>
+                    <label className="font-bold text-[#172033] block mb-1">
+                      Customer Name <span className="text-red-500">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      disabled={isLockedReadOnly}
+                      placeholder="e.g. Ansell Healthcare"
+                      value={visit.customerName}
+                      onChange={(e) =>
+                        updateVisitField(visit.id, 'customerName', e.target.value)
+                      }
+                      className="w-full px-3 py-2 bg-white border border-[#E4EAF1] rounded-xl disabled:opacity-70"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="font-bold text-[#172033] block mb-1">
+                      Site Location <span className="text-red-500">*</span>
+                    </label>
+                    <div className="relative">
+                      <MapPin className="w-3.5 h-3.5 text-[#667085] absolute left-3 top-2.5" />
+                      <input
+                        type="text"
+                        disabled={isLockedReadOnly}
+                        placeholder="e.g. Erode Plant / Chromepet"
+                        value={visit.siteLocation}
+                        onChange={(e) =>
+                          updateVisitField(visit.id, 'siteLocation', e.target.value)
+                        }
+                        className="w-full pl-8 pr-3 py-2 bg-white border border-[#E4EAF1] rounded-xl disabled:opacity-70"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="font-bold text-[#172033] block mb-1">Travel Scope</label>
+                    <select
+                      disabled={isLockedReadOnly}
+                      value={visit.travelScope}
+                      onChange={(e) =>
+                        updateVisitField(
+                          visit.id,
+                          'travelScope',
+                          e.target.value as TravelScope
+                        )
+                      }
+                      className="w-full px-3 py-2 bg-white border border-[#E4EAF1] rounded-xl font-semibold disabled:opacity-70"
+                    >
+                      <option value="Local">Local</option>
+                      <option value="Outstation">Outstation</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="font-bold text-[#172033] block mb-1">
+                      Visit Start Date <span className="text-red-500">*</span>
+                    </label>
+                    <input
+                      type="date"
+                      disabled={isLockedReadOnly}
+                      value={visit.startDate}
+                      onChange={(e) => updateVisitField(visit.id, 'startDate', e.target.value)}
+                      className="w-full px-3 py-2 bg-white border border-[#E4EAF1] rounded-xl font-mono disabled:opacity-70"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="font-bold text-[#172033] block mb-1">
+                      Visit End Date <span className="text-red-500">*</span>
+                    </label>
+                    <input
+                      type="date"
+                      disabled={isLockedReadOnly}
+                      value={visit.endDate}
+                      onChange={(e) => updateVisitField(visit.id, 'endDate', e.target.value)}
+                      className="w-full px-3 py-2 bg-white border border-[#E4EAF1] rounded-xl font-mono disabled:opacity-70"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="font-bold text-[#172033] block mb-1">
+                      Linked Advance (Optional)
+                    </label>
+                    <select
+                      disabled={isLockedReadOnly}
+                      value={visit.advanceId || ''}
+                      onChange={(e) =>
+                        updateVisitField(visit.id, 'advanceId', e.target.value || undefined)
+                      }
+                      className="w-full px-3 py-2 bg-white border border-[#E4EAF1] rounded-xl disabled:opacity-70"
+                    >
+                      <option value="">Personal / Select per expense</option>
+                      {myActiveAdvances.map((adv) => (
+                        <option key={adv.id} value={adv.id}>
+                          {adv.customerName} ({adv.siteLocation}) — Bal {formatINR(adv.outstandingBalance)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* Expenses inside Visit */}
+                <div className="space-y-3 pt-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-[#172033]">
+                      Expenses for Visit #{vIdx + 1} ({visit.expenses.length})
+                    </span>
+                    {!isLockedReadOnly && (
+                      <button
+                        type="button"
+                        onClick={() => handleAddExpense(visit.id)}
+                        className="px-3 py-1.5 rounded-xl text-xs font-bold text-[#123B66] bg-[#EAF2FB] hover:bg-[#d8e8fa] border border-[#CBE0F7] flex items-center gap-1"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add Expense</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {visit.expenses.map((exp, eIdx) => {
+                    const catCfg = claimsSettings.categories.find((c) => c.key === exp.category);
+                    const dailyMealInfo =
+                      exp.category === 'meals' && exp.date
+                        ? evaluated.dailyMealTotals[exp.date]
+                        : undefined;
+                    const mealNeedsReceipt =
+                      dailyMealInfo && dailyMealInfo.total > claimsSettings.mealReceiptRequiredAbove;
+                    const isReceiptMandatory =
+                      exp.category === 'own_bike'
+                        ? false
+                        : exp.category === 'meals'
+                        ? Boolean(mealNeedsReceipt)
+                        : Boolean(catCfg?.requiresReceipt ?? true);
+
+                    return (
+                      <div
+                        key={exp.id}
+                        className="bg-white rounded-2xl p-4 border border-[#E4EAF1] space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[11px] font-bold text-[#667085] uppercase">
+                              Expense #{eIdx + 1}
+                            </span>
+                            {exp.isAboveCap && (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-100 text-orange-800 border border-orange-200 flex items-center gap-1">
+                                <AlertTriangle className="w-3 h-3" />
+                                Excess Above Cap ({formatINR(exp.excessAmount)} over{' '}
+                                {formatINR(exp.capLimitApplied || 0)})
+                              </span>
+                            )}
+                          </div>
+                          {!isLockedReadOnly && visit.expenses.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveExpense(visit.id, exp.id)}
+                              className="p-1 text-red-500 hover:bg-red-50 rounded-lg"
+                              title="Delete expense"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                          <div>
+                            <label className="font-bold text-[#172033] block mb-1">
+                              Category <span className="text-red-500">*</span>
+                            </label>
+                            <select
+                              disabled={isLockedReadOnly}
+                              value={exp.category}
+                              onChange={(e) =>
+                                updateExpenseField(visit.id, exp.id, {
+                                  category: e.target.value as ExpenseCategoryKey,
+                                })
+                              }
+                              className="w-full px-2.5 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-semibold"
+                            >
+                              {enabledManualCategories.map((cat) => (
+                                <option key={cat.key} value={cat.key}>
+                                  {cat.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="font-bold text-[#172033] block mb-1">
+                              Expense Date <span className="text-red-500">*</span>
+                            </label>
+                            <input
+                              type="date"
+                              disabled={isLockedReadOnly}
+                              value={exp.date}
+                              onChange={(e) =>
+                                updateExpenseField(visit.id, exp.id, { date: e.target.value })
+                              }
+                              className="w-full px-2.5 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-mono"
+                            />
+                          </div>
+
+                          {exp.category === 'own_bike' ? (
+                            <div>
+                              <label className="font-bold text-[#172033] block mb-1">
+                                Kilometres (₹{claimsSettings.ownBikeRatePerKm.toFixed(2)}/km) *
+                              </label>
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.5"
+                                  disabled={isLockedReadOnly}
+                                  placeholder="km"
+                                  value={exp.kilometres ?? ''}
+                                  onChange={(e) =>
+                                    updateExpenseField(visit.id, exp.id, {
+                                      kilometres: parseFloat(e.target.value) || 0,
+                                    })
+                                  }
+                                  className="w-full px-2.5 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-mono font-bold"
+                                />
+                                <span className="text-xs font-extrabold text-[#123B66] font-mono shrink-0">
+                                  = {formatINR(exp.claimedAmount)}
+                                </span>
+                              </div>
+                            </div>
+                          ) : (
+                            <div>
+                              <label className="font-bold text-[#172033] block mb-1">
+                                Amount (₹) <span className="text-red-500">*</span>
+                              </label>
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                disabled={isLockedReadOnly}
+                                value={exp.claimedAmount || ''}
+                                onChange={(e) =>
+                                  updateExpenseField(visit.id, exp.id, {
+                                    claimedAmount: parseFloat(e.target.value) || 0,
+                                  })
+                                }
+                                className="w-full px-2.5 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-mono font-bold"
+                              />
+                            </div>
+                          )}
+
+                          <div>
+                            <label className="font-bold text-[#172033] block mb-1">
+                              Payment Source
+                            </label>
+                            <select
+                              disabled={isLockedReadOnly}
+                              value={exp.paymentSource}
+                              onChange={(e) => {
+                                const src = e.target.value as PaymentSource;
+                                updateExpenseField(visit.id, exp.id, {
+                                  paymentSource: src,
+                                  advanceId:
+                                    src === 'advance'
+                                      ? exp.advanceId || visit.advanceId || myActiveAdvances[0]?.id
+                                      : undefined,
+                                });
+                              }}
+                              className="w-full px-2.5 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-semibold"
+                            >
+                              <option value="personal">Employee Own Money</option>
+                              <option value="advance">Company Advance</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        {/* Conditional Category Rules Row */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                          <div>
+                            <label className="font-bold text-[#172033] block mb-1">
+                              Description / Notes
+                            </label>
+                            <input
+                              type="text"
+                              disabled={isLockedReadOnly}
+                              placeholder={
+                                exp.category === 'own_bike'
+                                  ? 'Route details (no separate petrol claims allowed)'
+                                  : 'Ticket details, restaurant, or expense particulars...'
+                              }
+                              value={exp.description}
+                              onChange={(e) =>
+                                updateExpenseField(visit.id, exp.id, {
+                                  description: e.target.value,
+                                })
+                              }
+                              className="w-full px-2.5 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl"
+                            />
+                          </div>
+
+                          {exp.paymentSource === 'advance' && (
+                            <div>
+                              <label className="font-bold text-[#172033] block mb-1">
+                                Select Site Advance <span className="text-red-500">*</span>
+                              </label>
+                              {myActiveAdvances.length > 0 ? (
+                                <select
+                                  disabled={isLockedReadOnly}
+                                  value={exp.advanceId || ''}
+                                  onChange={(e) =>
+                                    updateExpenseField(visit.id, exp.id, {
+                                      advanceId: e.target.value,
+                                    })
+                                  }
+                                  className="w-full px-2.5 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl"
+                                >
+                                  <option value="">Choose assigned advance...</option>
+                                  {myActiveAdvances.map((adv) => (
+                                    <option key={adv.id} value={adv.id}>
+                                      {adv.customerName} ({adv.siteLocation}) • Bal{' '}
+                                      {formatINR(adv.outstandingBalance)}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                                  No active advances assigned to you. Switch to Employee Own Money or ask Admin to issue a Site Advance.
+                                </p>
+                              )}
+                            </div>
+                          )}
+
+                          {exp.category === 'lodge_hotel' && (
+                            <div className="sm:col-span-2 grid grid-cols-2 gap-3 bg-[#F8FAFC] p-3 rounded-xl border border-[#E4EAF1]">
+                              <div>
+                                <label className="font-bold text-[#172033] block mb-1">
+                                  Hotel Stay Check-In Date *
+                                </label>
+                                <input
+                                  type="date"
+                                  disabled={isLockedReadOnly}
+                                  value={exp.stayCheckInDate || ''}
+                                  onChange={(e) =>
+                                    updateExpenseField(visit.id, exp.id, {
+                                      stayCheckInDate: e.target.value,
+                                    })
+                                  }
+                                  className="w-full px-2.5 py-1.5 bg-white border border-[#E4EAF1] rounded-lg font-mono"
+                                />
+                              </div>
+                              <div>
+                                <label className="font-bold text-[#172033] block mb-1">
+                                  Hotel Stay Check-Out Date *
+                                </label>
+                                <input
+                                  type="date"
+                                  disabled={isLockedReadOnly}
+                                  value={exp.stayCheckOutDate || ''}
+                                  onChange={(e) =>
+                                    updateExpenseField(visit.id, exp.id, {
+                                      stayCheckOutDate: e.target.value,
+                                    })
+                                  }
+                                  className="w-full px-2.5 py-1.5 bg-white border border-[#E4EAF1] rounded-lg font-mono"
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Combined Daily Meal Tracker Notice */}
+                        {exp.category === 'meals' && dailyMealInfo && (
+                          <div
+                            className={`px-3 py-2 rounded-xl text-[11px] border flex items-center justify-between ${
+                              mealNeedsReceipt
+                                ? 'bg-amber-50 border-amber-200 text-amber-900'
+                                : 'bg-[#EAF2FB] border-[#CBE0F7] text-[#123B66]'
+                            }`}
+                          >
+                            <span>
+                              Combined Meals on <strong>{exp.date}</strong> (Personal + Advance):{' '}
+                              <strong className="font-mono">{formatINR(dailyMealInfo.total)}</strong>
+                            </span>
+                            <span className="font-bold">
+                              {mealNeedsReceipt
+                                ? `> ${formatINR(claimsSettings.mealReceiptRequiredAbove)} → Receipt Mandatory`
+                                : `≤ ${formatINR(claimsSettings.mealReceiptRequiredAbove)} → Receipt Optional`}
+                            </span>
+                          </div>
+                        )}
+
+                        {/* Above Cap Mandatory Justification */}
+                        {exp.isAboveCap && (
+                          <div>
+                            <label className="text-xs font-bold text-orange-800 block mb-1">
+                              Mandatory Excess-Above-Cap Justification *
+                            </label>
+                            <input
+                              type="text"
+                              disabled={isLockedReadOnly}
+                              placeholder="Explain why actual expense exceeded the configured cap..."
+                              value={exp.excessJustification || ''}
+                              onChange={(e) =>
+                                updateExpenseField(visit.id, exp.id, {
+                                  excessJustification: e.target.value,
+                                })
+                              }
+                              className="w-full px-3 py-2 bg-orange-50/50 border border-orange-200 rounded-xl text-xs"
+                            />
+                          </div>
+                        )}
+
+                        {/* Supporting Receipts / Bills Uploader */}
+                        {exp.category !== 'own_bike' && (
+                          <div className="pt-2 border-t border-[#E4EAF1]/70 flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[11px] font-bold text-[#667085] flex items-center gap-1">
+                                <Paperclip className="w-3.5 h-3.5" />
+                                Receipts / Bills
+                                {isReceiptMandatory ? (
+                                  <span className="text-red-500 font-extrabold">(Mandatory)</span>
+                                ) : (
+                                  <span>(Optional)</span>
+                                )}
+                              </span>
+
+                              {(exp.receipts || []).map((rec) => (
+                                <div
+                                  key={rec.id}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#EAF2FB] text-[#123B66] text-[11px] font-semibold border border-[#CBE0F7]"
+                                >
+                                  <FileText className="w-3 h-3" />
+                                  <a
+                                    href={rec.downloadUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="hover:underline truncate max-w-[140px] flex items-center gap-1"
+                                  >
+                                    {rec.fileName}
+                                    <ExternalLink className="w-2.5 h-2.5" />
+                                  </a>
+                                  {!isLockedReadOnly && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleRemoveReceipt(visit.id, exp.id, rec.id)
+                                      }
+                                      className="text-red-600 hover:text-red-800"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+
+                            {!isLockedReadOnly && (
+                              <label className="cursor-pointer px-3 py-1.5 rounded-xl bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] text-xs font-bold text-[#123B66] flex items-center gap-1.5">
+                                <Upload className="w-3.5 h-3.5 text-[#3D78C5]" />
+                                <span>
+                                  {uploadingExpenseId === exp.id
+                                    ? 'Uploading...'
+                                    : 'Upload Receipt'}
+                                </span>
+                                <input
+                                  type="file"
+                                  accept="image/*,.pdf"
+                                  disabled={uploadingExpenseId === exp.id}
+                                  onChange={(e) => {
+                                    void handleUploadReceipt(visit.id, exp.id, e.target.files);
+                                    e.target.value = '';
+                                  }}
+                                  className="hidden"
+                                />
+                              </label>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Sticky Summary Footer */}
+        <div className="p-5 sm:p-6 border-t border-[#E4EAF1] bg-[#F8FAFC] flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-4 text-xs">
+            <div>
+              <span className="text-[#667085] block text-[11px]">Total Claimed</span>
+              <span className="text-lg font-extrabold text-[#123B66] font-mono">
+                {formatINR(evaluated.totalClaimed)}
+              </span>
+            </div>
+            <div className="h-8 w-px bg-[#E4EAF1]" />
+            <div>
+              <span className="text-[#667085] block text-[11px]">Personal Money</span>
+              <span className="text-sm font-extrabold text-emerald-700 font-mono">
+                {formatINR(evaluated.personalClaimed)}
+              </span>
+            </div>
+            <div>
+              <span className="text-[#667085] block text-[11px]">Company Advance</span>
+              <span className="text-sm font-extrabold text-indigo-700 font-mono">
+                {formatINR(evaluated.advanceClaimed)}
+              </span>
+            </div>
+            {evaluated.hasExcessClaims && (
+              <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-orange-100 text-orange-800 border border-orange-200">
+                Contains Excess-Cap Claim(s)
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5 self-end lg:self-auto">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-white border border-transparent hover:border-[#E4EAF1]"
+            >
+              Close
+            </button>
+
+            {!isLockedReadOnly && (
+              <>
+                <button
+                  type="button"
+                  disabled={isProcessing}
+                  onClick={handleSaveDraft}
+                  className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#123B66] bg-white hover:bg-[#EAF2FB] border border-[#E4EAF1] flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <Save className="w-4 h-4 text-[#3D78C5]" />
+                  <span>Save Draft</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isProcessing}
+                  onClick={handleSubmit}
+                  className="px-5 py-2.5 rounded-xl text-xs font-extrabold text-white bg-[#123B66] hover:bg-[#1a4a7f] shadow-soft-xs flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <Send className="w-4 h-4 text-[#F5C542]" />
+                  <span>
+                    {existingForMonth?.status === 'Returned'
+                      ? 'Resubmit Claim'
+                      : 'Submit Monthly Claim'}
+                  </span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
