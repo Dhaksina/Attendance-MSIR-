@@ -52,6 +52,7 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
                 {[
                   { id: 'dashboard' as PageId, label: 'Dashboard', employeeOnly: true },
                   { id: 'manager-dashboard' as PageId, label: 'Manager Dashboard', managerOnly: true },
+                  { id: 'manager-team' as PageId, label: 'Team Attendance View', managerOnly: true },
                   { id: 'admin-dashboard' as PageId, label: 'Admin Overview', adminOnly: true },
                   { id: 'admin-approvals' as PageId, label: 'Approvals Hub', approverOnly: true },
                   { id: 'employee-management' as PageId, label: 'Employees', adminOnly: true },

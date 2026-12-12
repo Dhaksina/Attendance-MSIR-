@@ -65,8 +65,12 @@ export const AttendanceCalendar: React.FC = () => {
     const dayOfWeek = dateObj.getDay();
     const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
-    // 1. Check verified live attendance history records
-    const found = attendanceHistory.find((item) => item.date === formattedDate);
+    // 1. Check verified live attendance history records for current user
+    const found = attendanceHistory.find(
+      (item) =>
+        item.date === formattedDate &&
+        (!user?.employeeId || !item.employeeId || item.employeeId.toLowerCase() === user.employeeId.toLowerCase())
+    );
     if (found) {
       return { status: found.status, record: found };
     }

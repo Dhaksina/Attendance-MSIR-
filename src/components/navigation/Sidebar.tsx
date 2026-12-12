@@ -82,6 +82,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentPage, onNavigate }) => 
       icon: FileCheck2,
       badge: managerTotalPending > 0 ? managerTotalPending : null,
     },
+    {
+      id: 'manager-team' as PageId,
+      label: 'Team Attendance View',
+      icon: Users,
+    },
     ...(claimsEnabled
       ? [
           {

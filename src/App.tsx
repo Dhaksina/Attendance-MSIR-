@@ -114,6 +114,14 @@ const AppContent: React.FC = () => {
         );
       case 'manager-dashboard':
         return <ManagerDashboardPage onNavigate={setCurrentPage} />;
+      case 'manager-team':
+        return role === 'manager' ? (
+          <ManagerDashboardPage onNavigate={setCurrentPage} initialTab="attendance" />
+        ) : role === 'admin' ? (
+          <AdminDashboardPage onNavigate={setCurrentPage} />
+        ) : (
+          <DashboardPage onNavigate={setCurrentPage} />
+        );
       case 'employee-management':
         return role === 'admin' ? (
           <EmployeeManagementPage />

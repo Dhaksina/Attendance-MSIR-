@@ -685,7 +685,9 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     // Update history record today
     const newRecord: DailyAttendanceRecord = {
-      id: `ATT-${Date.now()}`,
+      id: `ATT-${empId}-${todayStr}`,
+      employeeId: empId,
+      employeeName: user?.name || empId,
       date: todayStr,
       dayName: dayNames[now.getDay()],
       checkIn: formatted,
@@ -703,7 +705,13 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     };
 
     setAttendanceHistory((prev) => {
-      const filtered = prev.filter((rec) => rec.date !== todayStr);
+      const filtered = prev.filter(
+        (rec) =>
+          !(
+            rec.date === todayStr &&
+            (!rec.employeeId || rec.employeeId.toLowerCase() === empId.toLowerCase())
+          )
+      );
       return [newRecord, ...filtered];
     });
 
@@ -826,12 +834,16 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const minutes = Math.floor((workingDurationSeconds % 3600) / 60);
     const formattedHours = `${hours}h ${minutes}m`;
 
+    const todayStr = now.toISOString().split('T')[0];
     let updatedHistoryRecord: DailyAttendanceRecord | null = null;
     setAttendanceHistory((prev) =>
-      prev.map((item, idx) => {
-        if (idx === 0) {
+      prev.map((item) => {
+        const matchesEmp = !item.employeeId || item.employeeId.toLowerCase() === empId.toLowerCase();
+        if (item.date === todayStr && matchesEmp && !updatedHistoryRecord) {
           updatedHistoryRecord = {
             ...item,
+            employeeId: item.employeeId || empId,
+            employeeName: item.employeeName || user?.name || empId,
             checkOut: formatted,
             workingHours: formattedHours,
             workingMinutes: Math.floor(workingDurationSeconds / 60),
@@ -1184,12 +1196,20 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     // 2. Automatically regularize the attendance history record: change status to 'Present'
     setAttendanceHistory((prev) => {
-      const exists = prev.find((item) => item.date === target.date);
+      const targetEmpId = (target.employeeId || '').toLowerCase();
+      const exists = prev.find(
+        (item) =>
+          item.date === target.date &&
+          (!item.employeeId || item.employeeId.toLowerCase() === targetEmpId)
+      );
       if (exists) {
         const updated = prev.map((item) =>
-          item.date === target.date
+          item.date === target.date &&
+          (!item.employeeId || item.employeeId.toLowerCase() === targetEmpId)
             ? {
                 ...item,
+                employeeId: target.employeeId,
+                employeeName: target.employeeName,
                 checkIn: target.requestedCheckIn,
                 checkOut: target.requestedCheckOut,
                 workingHours: '8h 30m',
@@ -1199,14 +1219,20 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
               }
             : item
         );
-        const record = updated.find((item) => item.date === target.date);
+        const record = updated.find(
+          (item) =>
+            item.date === target.date &&
+            item.employeeId?.toLowerCase() === targetEmpId
+        );
         if (record) dbService.saveAttendanceRecord(record);
         return updated;
       } else {
         const dateObj = new Date(target.date);
         const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
         const newRecord: DailyAttendanceRecord = {
-          id: `ATT-REG-${Date.now()}`,
+          id: `ATT-REG-${target.employeeId}-${target.date}`,
+          employeeId: target.employeeId,
+          employeeName: target.employeeName,
           date: target.date,
           dayName: dayNames[dateObj.getDay()] || 'Weekday',
           checkIn: target.requestedCheckIn,

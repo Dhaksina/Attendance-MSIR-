@@ -46,6 +46,8 @@ export type AttendanceStatus = 'Present' | 'Absent' | 'Late' | 'Leave' | 'Half D
 
 export interface DailyAttendanceRecord {
   id: string;
+  employeeId?: string;
+  employeeName?: string;
   date: string; // YYYY-MM-DD
   dayName: string;
   checkIn: string | null; // e.g. "09:15 AM"

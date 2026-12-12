@@ -71,6 +71,8 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         return 'Notifications';
       case 'manager-dashboard':
         return 'Reporting Manager Dashboard';
+      case 'manager-team':
+        return 'Manager Attendance View';
       case 'admin-dashboard':
         return 'HR Executive Dashboard';
       case 'admin-approvals':
