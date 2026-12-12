@@ -15,6 +15,8 @@ import {
   Paperclip,
   Lock,
   ExternalLink,
+  Edit2,
+  Check,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useClaims } from '../../context/ClaimsContext';
@@ -118,6 +120,16 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
     return [createEmptyVisit(currentMonthDefault)];
   });
 
+  // Tracks which single expense ID is open in the one-by-one editor per visit
+  const [activeExpenseByVisit, setActiveExpenseByVisit] = useState<Record<string, string | null>>(() => {
+    if (initialClaim?.visits?.length) return {};
+    const empId = user?.employeeId || '';
+    const existing = claims.find((c) => c.id === `${companyId}_${empId}_${currentMonthDefault}`);
+    if (existing?.visits?.length) return {};
+    const firstVisit = visits[0];
+    return firstVisit?.expenses?.[0] ? { [firstVisit.id]: firstVisit.expenses[0].id } : {};
+  });
+
   const [uploadingExpenseId, setUploadingExpenseId] = useState<string | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const [validationErrorList, setValidationErrorList] = useState<string[]>([]);
@@ -165,20 +177,34 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
   const handleMonthSwitch = (newMonthKey: string) => {
     setClaimMonthKey(newMonthKey);
     setErrorBanner(null);
+    setValidationErrorList([]);
     const match = claims.find((c) => c.id === `${companyId}_${empId}_${newMonthKey}`);
     if (match && match.visits.length > 0) {
       setVisits(match.visits);
+      setActiveExpenseByVisit({});
     } else {
-      setVisits([createEmptyVisit(newMonthKey)]);
+      const freshVisit = createEmptyVisit(newMonthKey);
+      setVisits([freshVisit]);
+      setActiveExpenseByVisit({ [freshVisit.id]: freshVisit.expenses[0]?.id || null });
     }
   };
 
   const handleAddVisit = () => {
-    setVisits((prev) => [...prev, createEmptyVisit(claimMonthKey)]);
+    const freshVisit = createEmptyVisit(claimMonthKey);
+    setVisits((prev) => [...prev, freshVisit]);
+    setActiveExpenseByVisit((prev) => ({
+      ...prev,
+      [freshVisit.id]: freshVisit.expenses[0]?.id || null,
+    }));
   };
 
   const handleRemoveVisit = (visitId: string) => {
     setVisits((prev) => prev.filter((v) => v.id !== visitId));
+    setActiveExpenseByVisit((prev) => {
+      const next = { ...prev };
+      delete next[visitId];
+      return next;
+    });
   };
 
   const updateVisitField = (visitId: string, field: keyof SiteVisit, value: any) => {
@@ -198,19 +224,23 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
   };
 
   const handleAddExpense = (visitId: string) => {
-    setVisits((prev) =>
-      prev.map((v) => {
-        if (v.id !== visitId) return v;
-        const firstCat = enabledManualCategories[0]?.key || 'public_transport';
-        return {
-          ...v,
-          expenses: [
-            ...v.expenses,
-            createEmptyExpense(v.startDate, v.travelScope, firstCat, v.advanceId),
-          ],
-        };
-      })
+    const targetVisit = visits.find((v) => v.id === visitId);
+    if (!targetVisit) return;
+    const firstCat = enabledManualCategories[0]?.key || 'public_transport';
+    const newExp = createEmptyExpense(
+      targetVisit.startDate,
+      targetVisit.travelScope,
+      firstCat,
+      targetVisit.advanceId
     );
+    setVisits((prev) =>
+      prev.map((v) =>
+        v.id === visitId
+          ? { ...v, expenses: [...v.expenses, newExp] }
+          : v
+      )
+    );
+    setActiveExpenseByVisit((prev) => ({ ...prev, [visitId]: newExp.id }));
   };
 
   const handleRemoveExpense = (visitId: string, expId: string) => {
@@ -220,6 +250,9 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
           ? { ...v, expenses: v.expenses.filter((e) => e.id !== expId) }
           : v
       )
+    );
+    setActiveExpenseByVisit((prev) =>
+      prev[visitId] === expId ? { ...prev, [visitId]: null } : prev
     );
   };
 
@@ -626,68 +659,180 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
                   </div>
                 </div>
 
-                {/* Expenses inside Visit */}
+                {/* Expenses inside Visit — Compact Summary Table + One-by-One Editor */}
                 <div className="space-y-3 pt-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-[#172033]">
-                      Expenses for Visit #{vIdx + 1} ({visit.expenses.length})
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="text-xs font-bold text-[#172033]">
+                        Expenses for Visit #{vIdx + 1} ({visit.expenses.length})
+                      </span>
+                      <span className="text-[11px] text-[#667085] ml-2">
+                        Add expenses one by one using +
+                      </span>
+                    </div>
                     {!isLockedReadOnly && (
                       <button
                         type="button"
                         onClick={() => handleAddExpense(visit.id)}
-                        className="px-3 py-1.5 rounded-xl text-xs font-bold text-[#123B66] bg-[#EAF2FB] hover:bg-[#d8e8fa] border border-[#CBE0F7] flex items-center gap-1"
+                        className="px-3.5 py-1.5 rounded-xl text-xs font-extrabold text-white bg-[#123B66] hover:bg-[#1a4a7f] flex items-center gap-1.5 shadow-soft-xs"
                       >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Add Expense</span>
+                        <Plus className="w-3.5 h-3.5 text-[#F5C542]" />
+                        <span>+ Add Expense</span>
                       </button>
                     )}
                   </div>
 
-                  {visit.expenses.map((exp, eIdx) => {
-                    const catCfg = claimsSettings.categories.find((c) => c.key === exp.category);
-                    const dailyMealInfo =
-                      exp.category === 'meals' && exp.date
-                        ? evaluated.dailyMealTotals[exp.date]
-                        : undefined;
-                    const mealNeedsReceipt =
-                      dailyMealInfo && dailyMealInfo.total > claimsSettings.mealReceiptRequiredAbove;
-                    const isReceiptMandatory =
-                      exp.category === 'own_bike'
-                        ? false
-                        : exp.category === 'meals'
-                        ? Boolean(mealNeedsReceipt)
-                        : Boolean(catCfg?.requiresReceipt ?? true);
+                  {/* Compact Summary List of Added Expenses */}
+                  {visit.expenses.length > 0 && (
+                    <div className="bg-white rounded-2xl border border-[#E4EAF1] overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs min-w-[600px]">
+                        <thead>
+                          <tr className="border-b border-[#E4EAF1] bg-[#F8FAFC] text-[10px] font-bold uppercase tracking-wider text-[#667085]">
+                            <th className="py-2 px-3">#</th>
+                            <th className="py-2 px-3">Date</th>
+                            <th className="py-2 px-3">Category</th>
+                            <th className="py-2 px-3">Description / Km</th>
+                            <th className="py-2 px-3">Amount</th>
+                            <th className="py-2 px-3">Source / Receipts</th>
+                            <th className="py-2 px-3 text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E4EAF1]/60">
+                          {visit.expenses.map((exp, eIdx) => {
+                            const catLabel =
+                              claimsSettings.categories.find((c) => c.key === exp.category)?.label ||
+                              exp.category;
+                            const isActiveRow = activeExpenseByVisit[visit.id] === exp.id;
+                            return (
+                              <tr
+                                key={exp.id}
+                                className={
+                                  isActiveRow
+                                    ? 'bg-[#EAF2FB]/60 font-semibold'
+                                    : 'hover:bg-[#F8FAFC]'
+                                }
+                              >
+                                <td className="py-2 px-3 font-mono font-bold text-[#123B66]">
+                                  #{eIdx + 1}
+                                </td>
+                                <td className="py-2 px-3 font-mono text-[#667085]">
+                                  {exp.date || '-'}
+                                </td>
+                                <td className="py-2 px-3 font-semibold text-[#172033]">
+                                  {catLabel}
+                                  {exp.isAboveCap && (
+                                    <span className="ml-1.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-orange-100 text-orange-800">
+                                      Excess
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-3 text-[#667085] max-w-[160px] truncate">
+                                  {exp.category === 'own_bike'
+                                    ? `${exp.kilometres || 0} km × ₹${claimsSettings.ownBikeRatePerKm.toFixed(2)}`
+                                    : exp.description || '—'}
+                                </td>
+                                <td className="py-2 px-3 font-mono font-extrabold text-[#172033]">
+                                  {formatINR(exp.claimedAmount)}
+                                </td>
+                                <td className="py-2 px-3 text-[11px]">
+                                  <span className="font-semibold text-[#123B66]">
+                                    {exp.paymentSource === 'advance' ? 'Advance' : 'Personal'}
+                                  </span>
+                                  {exp.category !== 'own_bike' && (
+                                    <span className="text-[#667085] ml-1.5">
+                                      • {exp.receipts?.length || 0} file(s)
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-3 text-right whitespace-nowrap space-x-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setActiveExpenseByVisit((prev) => ({
+                                        ...prev,
+                                        [visit.id]: isActiveRow ? null : exp.id,
+                                      }))
+                                    }
+                                    className="px-2.5 py-1 rounded-lg text-[11px] font-bold text-[#123B66] bg-[#EAF2FB] hover:bg-[#d7e8fb] inline-flex items-center gap-1"
+                                  >
+                                    <Edit2 className="w-3 h-3" />
+                                    <span>
+                                      {isActiveRow
+                                        ? 'Close'
+                                        : isLockedReadOnly
+                                        ? 'View'
+                                        : 'Edit'}
+                                    </span>
+                                  </button>
+                                  {!isLockedReadOnly && visit.expenses.length > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveExpense(visit.id, exp.id)}
+                                      className="p-1 text-red-500 hover:bg-red-50 rounded-lg align-middle"
+                                      title="Delete expense"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
 
-                    return (
-                      <div
-                        key={exp.id}
-                        className="bg-white rounded-2xl p-4 border border-[#E4EAF1] space-y-3"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span className="text-[11px] font-bold text-[#667085] uppercase">
-                              Expense #{eIdx + 1}
-                            </span>
-                            {exp.isAboveCap && (
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-100 text-orange-800 border border-orange-200 flex items-center gap-1">
-                                <AlertTriangle className="w-3 h-3" />
-                                Excess Above Cap ({formatINR(exp.excessAmount)} over{' '}
-                                {formatINR(exp.capLimitApplied || 0)})
+                  {/* Active One-by-One Expense Editor Card (only 1 shown at a time) */}
+                  {visit.expenses
+                    .map((exp, eIdx) => ({ exp, eIdx }))
+                    .filter(({ exp }) => activeExpenseByVisit[visit.id] === exp.id)
+                    .map(({ exp, eIdx }) => {
+                      const catCfg = claimsSettings.categories.find((c) => c.key === exp.category);
+                      const dailyMealInfo =
+                        exp.category === 'meals' && exp.date
+                          ? evaluated.dailyMealTotals[exp.date]
+                          : undefined;
+                      const mealNeedsReceipt =
+                        dailyMealInfo &&
+                        dailyMealInfo.total > claimsSettings.mealReceiptRequiredAbove;
+                      const isReceiptMandatory =
+                        exp.category === 'own_bike'
+                          ? false
+                          : exp.category === 'meals'
+                          ? Boolean(mealNeedsReceipt)
+                          : Boolean(catCfg?.requiresReceipt ?? true);
+
+                      return (
+                        <div
+                          key={exp.id}
+                          className="bg-white rounded-2xl p-4 sm:p-5 border-2 border-[#3D78C5]/40 shadow-soft-xs space-y-3 animate-fade-in"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E4EAF1]">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-extrabold text-[#123B66] uppercase bg-[#EAF2FB] px-2.5 py-0.5 rounded-full">
+                                Editing Expense #{eIdx + 1} of {visit.expenses.length}
                               </span>
+                              {exp.isAboveCap && (
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-100 text-orange-800 border border-orange-200 flex items-center gap-1">
+                                  <AlertTriangle className="w-3 h-3" />
+                                  Excess Above Cap ({formatINR(exp.excessAmount)} over{' '}
+                                  {formatINR(exp.capLimitApplied || 0)})
+                                </span>
+                              )}
+                            </div>
+                            {!isLockedReadOnly && visit.expenses.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveExpense(visit.id, exp.id)}
+                                className="p-1 text-red-500 hover:bg-red-50 rounded-lg text-xs flex items-center gap-1"
+                                title="Delete expense"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Delete</span>
+                              </button>
                             )}
                           </div>
-                          {!isLockedReadOnly && visit.expenses.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveExpense(visit.id, exp.id)}
-                              className="p-1 text-red-500 hover:bg-red-50 rounded-lg"
-                              title="Delete expense"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                           <div>
@@ -1000,9 +1145,45 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
                             )}
                           </div>
                         )}
+
+                        {/* One-by-One Expense Footer Controls */}
+                        <div className="pt-3 border-t border-[#E4EAF1] flex flex-wrap items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setActiveExpenseByVisit((prev) => ({ ...prev, [visit.id]: null }))
+                            }
+                            className="px-3.5 py-2 rounded-xl text-xs font-bold text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] flex items-center gap-1.5"
+                          >
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>Done / Collapse</span>
+                          </button>
+                          {!isLockedReadOnly && (
+                            <button
+                              type="button"
+                              onClick={() => handleAddExpense(visit.id)}
+                              className="px-4 py-2 rounded-xl text-xs font-extrabold text-white bg-[#123B66] hover:bg-[#1a4a7f] flex items-center gap-1.5 shadow-soft-xs"
+                            >
+                              <Plus className="w-4 h-4 text-[#F5C542]" />
+                              <span>+ Save & Add Next Expense</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
                     );
                   })}
+
+                  {/* Quick '+' trigger below summary list when no expense form is open */}
+                  {!isLockedReadOnly && !activeExpenseByVisit[visit.id] && (
+                    <button
+                      type="button"
+                      onClick={() => handleAddExpense(visit.id)}
+                      className="w-full py-2.5 rounded-2xl border-2 border-dashed border-[#CBE0F7] bg-white hover:bg-[#EAF2FB]/60 text-xs font-extrabold text-[#123B66] flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <Plus className="w-4 h-4 text-[#3D78C5]" />
+                      <span>+ Add Another Expense (#{visit.expenses.length + 1})</span>
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
