@@ -27,9 +27,10 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
   onClose,
   employee,
 }) => {
+  const [activePin, setActivePin] = React.useState<'check-in' | 'check-out'>('check-in');
+
   if (!isOpen || !employee) return null;
 
-  const [activePin, setActivePin] = React.useState<'check-in' | 'check-out'>('check-in');
   const hasCheckOutLocation = Boolean(employee.todayCheckOutLocation);
 
   const checkInLat = employee.todayCoordinates?.lat || OFFICE_GEOFENCE.latitude;

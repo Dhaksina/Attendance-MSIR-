@@ -1,5 +1,5 @@
 import { initializeApp, getApps, FirebaseApp } from 'firebase/app';
-import { getFirestore, Firestore } from 'firebase/firestore';
+import { getFirestore, initializeFirestore, Firestore } from 'firebase/firestore';
 import { getStorage, FirebaseStorage } from 'firebase/storage';
 import { getAnalytics, isSupported, Analytics } from 'firebase/analytics';
 
@@ -90,7 +90,13 @@ export const getFirestoreDb = (): Firestore | null => {
   const app = getFirebaseApp();
   if (!app) return null;
   try {
-    firestoreInstance = getFirestore(app);
+    try {
+      firestoreInstance = initializeFirestore(app, {
+        experimentalAutoDetectLongPolling: true,
+      });
+    } catch {
+      firestoreInstance = getFirestore(app);
+    }
     return firestoreInstance;
   } catch (err) {
     console.error('Failed to initialize Firestore:', err);

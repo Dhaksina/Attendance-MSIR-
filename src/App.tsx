@@ -22,6 +22,7 @@ import { MonthlyAttendanceReportPage } from './pages/MonthlyAttendanceReportPage
 import { SettingsPage } from './pages/SettingsPage';
 import { ClaimsPortalPage } from './pages/ClaimsPortalPage';
 import { ClaimsSettingsPage } from './pages/ClaimsSettingsPage';
+import { ErrorBoundary } from './components/common/ErrorBoundary';
 
 const CLAIMS_ROUTE_IDS: PageId[] = ['claims', 'manager-claims', 'admin-claims', 'claims-settings'];
 
@@ -181,12 +182,14 @@ const AppContent: React.FC = () => {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <AttendanceProvider>
-        <ClaimsProvider>
-          <AppContent />
-        </ClaimsProvider>
-      </AttendanceProvider>
-    </AuthProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <AttendanceProvider>
+          <ClaimsProvider>
+            <AppContent />
+          </ClaimsProvider>
+        </AttendanceProvider>
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }

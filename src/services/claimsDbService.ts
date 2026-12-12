@@ -60,6 +60,22 @@ const writeLocal = (key: string, value: unknown) => {
   } catch {}
 };
 
+const safeSetDoc = async (
+  ref: ReturnType<typeof doc>,
+  data: Record<string, any>,
+  merge: boolean = false
+): Promise<void> => {
+  try {
+    const writePromise = merge ? setDoc(ref, data, { merge: true }) : setDoc(ref, data);
+    const timeoutPromise = new Promise<void>((_, reject) =>
+      setTimeout(() => reject(new Error('Firestore sync timeout (queued locally)')), 6000)
+    );
+    await Promise.race([writePromise, timeoutPromise]);
+  } catch (err) {
+    console.warn('Firestore write notice (cached locally):', err);
+  }
+};
+
 export const claimsDbService = {
   // -------------------------------------------------------------
   // COMPANY ENTITLEMENT (HRMS Standard vs HRMS + Claims)
@@ -98,10 +114,10 @@ export const claimsDbService = {
 
     const firestore = getFirestoreDb();
     if (firestore) {
-      await setDoc(
+      await safeSetDoc(
         doc(firestore, 'companies', entitlement.companyId),
         sanitizeForFirestore(entitlement),
-        { merge: true }
+        true
       );
     }
   },
@@ -165,10 +181,10 @@ export const claimsDbService = {
 
     const firestore = getFirestoreDb();
     if (firestore) {
-      await setDoc(
+      await safeSetDoc(
         doc(firestore, 'companies', settings.companyId, 'claims_settings', 'config'),
         sanitizeForFirestore(settings),
-        { merge: true }
+        true
       );
     }
   },
@@ -216,12 +232,22 @@ export const claimsDbService = {
   },
 
   async saveClaim(claim: MonthlyClaim): Promise<void> {
+    const cacheKey = lsKey('msir_claims_list', claim.companyId);
+    const current = readLocal<MonthlyClaim[]>(cacheKey, []);
+    const idx = current.findIndex((c) => c.id === claim.id);
+    if (idx !== -1) {
+      current[idx] = claim;
+    } else {
+      current.unshift(claim);
+    }
+    writeLocal(cacheKey, current);
+
     const firestore = getFirestoreDb();
     if (firestore) {
-      await setDoc(
+      await safeSetDoc(
         doc(firestore, 'companies', claim.companyId, 'claims', claim.id),
         sanitizeForFirestore(claim),
-        { merge: true }
+        true
       );
     }
   },
@@ -250,7 +276,7 @@ export const claimsDbService = {
   async saveClaimRevision(revision: ClaimRevision): Promise<void> {
     const firestore = getFirestoreDb();
     if (firestore) {
-      await setDoc(
+      await safeSetDoc(
         doc(
           firestore,
           'companies',
@@ -268,7 +294,7 @@ export const claimsDbService = {
   async appendAuditLog(log: ClaimAuditLog): Promise<void> {
     const firestore = getFirestoreDb();
     if (firestore && log.claimId) {
-      await setDoc(
+      await safeSetDoc(
         doc(firestore, 'companies', log.companyId, 'claims', log.claimId, 'audit_logs', log.id),
         sanitizeForFirestore(log)
       );

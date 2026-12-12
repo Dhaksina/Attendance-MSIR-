@@ -96,12 +96,12 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
     submitMonthlyClaim,
   } = useClaims();
 
-  const currentMonthDefault = useMemo(() => {
+  const [currentMonthDefault] = useState<string>(() => {
     if (initialClaim) return initialClaim.claimMonthKey;
     if (defaultMonthKey) return defaultMonthKey;
     const now = new Date();
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  }, [initialClaim, defaultMonthKey]);
+  });
 
   const [claimMonthKey, setClaimMonthKey] = useState<string>(currentMonthDefault);
   const existingForMonth = useMemo(() => {
@@ -112,11 +112,15 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
 
   const [visits, setVisits] = useState<SiteVisit[]>(() => {
     if (initialClaim?.visits?.length) return initialClaim.visits;
+    const empId = user?.employeeId || '';
+    const existing = claims.find((c) => c.id === `${companyId}_${empId}_${currentMonthDefault}`);
+    if (existing?.visits?.length) return existing.visits;
     return [createEmptyVisit(currentMonthDefault)];
   });
 
   const [uploadingExpenseId, setUploadingExpenseId] = useState<string | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const [validationErrorList, setValidationErrorList] = useState<string[]>([]);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
 
@@ -307,6 +311,7 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
 
   const handleSaveDraft = async () => {
     setErrorBanner(null);
+    setValidationErrorList([]);
     setIsProcessing(true);
     try {
       await saveClaimDraft(claimMonthKey, evaluated.visits);
@@ -320,12 +325,16 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
 
   const handleSubmit = async () => {
     setErrorBanner(null);
+    setValidationErrorList([]);
     if (!deadlineStatus.canSubmit) {
       setErrorBanner(deadlineStatus.message);
       return;
     }
     if (evaluated.validationErrors.length > 0) {
-      setErrorBanner(evaluated.validationErrors[0]);
+      setErrorBanner(
+        `Please resolve ${evaluated.validationErrors.length} policy check(s) before submitting:`
+      );
+      setValidationErrorList(evaluated.validationErrors);
       return;
     }
     setIsProcessing(true);
@@ -452,9 +461,18 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
           )}
 
           {errorBanner && (
-            <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-              <span className="font-semibold">{errorBanner}</span>
+            <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 space-y-1.5">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <span className="font-semibold">{errorBanner}</span>
+              </div>
+              {validationErrorList.length > 0 && (
+                <ul className="list-disc pl-6 space-y-0.5 text-[11px] text-red-700">
+                  {validationErrorList.map((msg, idx) => (
+                    <li key={idx}>{msg}</li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
 

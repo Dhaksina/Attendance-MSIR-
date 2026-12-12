@@ -99,23 +99,22 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
     (d) => d.designation.toLowerCase() === (user?.designation || '').toLowerCase()
   );
 
-  const { activeClaimMonth, deadlineLabel } = useMemo(() => {
+  const [activeClaimMonth] = useState(() => {
     const now = new Date();
-    const monthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-    const nextMonth = new Date(
-      now.getFullYear(),
-      now.getMonth() + 1,
-      claimsSettings.submissionDeadlineDay
-    );
-    return {
-      activeClaimMonth: monthStr,
-      deadlineLabel: nextMonth.toLocaleDateString('en-IN', {
-        day: 'numeric',
-        month: 'short',
-        year: 'numeric',
-      }),
-    };
-  }, [claimsSettings.submissionDeadlineDay]);
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  });
+
+  const deadlineLabel = useMemo(() => {
+    const [yStr, mStr] = activeClaimMonth.split('-');
+    const year = parseInt(yStr, 10);
+    const month = parseInt(mStr, 10); // 1-12
+    const nextMonth = new Date(year, month, claimsSettings.submissionDeadlineDay);
+    return nextMonth.toLocaleDateString('en-IN', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+    });
+  }, [activeClaimMonth, claimsSettings.submissionDeadlineDay]);
 
   const currentMonthClaim = useMemo(
     () =>
@@ -144,7 +143,13 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
   }
 
   const handleOpenNewClaim = () => {
-    setSelectedClaim(currentMonthClaim);
+    // Only preload currentMonthClaim when it is still editable (Draft / Returned);
+    // otherwise open a fresh builder so the user can choose another month cleanly.
+    if (currentMonthClaim && (currentMonthClaim.status === 'Draft' || currentMonthClaim.status === 'Returned')) {
+      setSelectedClaim(currentMonthClaim);
+    } else {
+      setSelectedClaim(null);
+    }
     setIsBuilderOpen(true);
   };
 
