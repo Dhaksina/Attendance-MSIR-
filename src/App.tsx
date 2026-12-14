@@ -3,6 +3,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { AttendanceProvider } from './context/AttendanceContext';
 import { ClaimsProvider, useClaims } from './context/ClaimsContext';
 import { MainLayout } from './layouts/MainLayout';
+import { ForcePasswordChangeModal } from './components/auth/ForcePasswordChangeModal';
 import { PageId } from './types';
 
 // Pages
@@ -27,19 +28,9 @@ import { ErrorBoundary } from './components/common/ErrorBoundary';
 const CLAIMS_ROUTE_IDS: PageId[] = ['claims', 'manager-claims', 'admin-claims', 'claims-settings'];
 
 const AppContent: React.FC = () => {
-  const { isAuthenticated, role } = useAuth();
+  const { isAuthenticated, isAuthInitializing, mustChangePassword, role } = useAuth();
   const { claimsEnabled } = useClaims();
-  const [currentPage, setCurrentPage] = useState<PageId>(() => {
-    try {
-      const savedUser = localStorage.getItem('msir_user_profile');
-      if (savedUser) {
-        const parsed = JSON.parse(savedUser);
-        if (parsed.role === 'admin') return 'admin-dashboard';
-        if (parsed.role === 'manager') return 'manager-dashboard';
-      }
-    } catch {}
-    return 'dashboard';
-  });
+  const [currentPage, setCurrentPage] = useState<PageId>('dashboard');
 
   React.useEffect(() => {
     if (!claimsEnabled && CLAIMS_ROUTE_IDS.includes(currentPage)) {
@@ -69,6 +60,17 @@ const AppContent: React.FC = () => {
     }
   }, [role, currentPage, claimsEnabled]);
 
+  if (isAuthInitializing) {
+    return (
+      <div className="min-h-screen w-full bg-[#F8FAFC] flex items-center justify-center">
+        <div className="text-center space-y-2">
+          <div className="w-8 h-8 border-4 border-[#123B66] border-t-transparent rounded-full animate-spin mx-auto" />
+          <p className="text-xs font-bold text-[#667085]">Verifying authenticated session...</p>
+        </div>
+      </div>
+    );
+  }
+
   if (!isAuthenticated) {
     return (
       <LoginPage
@@ -80,6 +82,10 @@ const AppContent: React.FC = () => {
         }}
       />
     );
+  }
+
+  if (mustChangePassword) {
+    return <ForcePasswordChangeModal />;
   }
 
   const renderPage = () => {
@@ -113,7 +119,13 @@ const AppContent: React.FC = () => {
           <DashboardPage onNavigate={setCurrentPage} />
         );
       case 'manager-dashboard':
-        return <ManagerDashboardPage onNavigate={setCurrentPage} />;
+        return role === 'manager' ? (
+          <ManagerDashboardPage onNavigate={setCurrentPage} />
+        ) : role === 'admin' ? (
+          <AdminDashboardPage onNavigate={setCurrentPage} />
+        ) : (
+          <DashboardPage onNavigate={setCurrentPage} />
+        );
       case 'manager-team':
         return role === 'manager' ? (
           <ManagerDashboardPage onNavigate={setCurrentPage} initialTab="attendance" />
@@ -137,7 +149,11 @@ const AppContent: React.FC = () => {
           <DashboardPage onNavigate={setCurrentPage} />
         );
       case 'reports':
-        return <ReportsPage onNavigate={setCurrentPage} />;
+        return role === 'admin' || role === 'manager' ? (
+          <ReportsPage onNavigate={setCurrentPage} />
+        ) : (
+          <DashboardPage onNavigate={setCurrentPage} />
+        );
       case 'claims':
         return claimsEnabled && role !== 'admin' ? (
           <ClaimsPortalPage portalMode="employee" onNavigate={setCurrentPage} />

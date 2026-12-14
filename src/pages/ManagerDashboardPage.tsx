@@ -38,6 +38,27 @@ import { EmployeeLocationModal } from '../components/attendance/EmployeeLocation
 import { EmployeeMonthlyCalendarView } from '../components/attendance/EmployeeMonthlyCalendarView';
 import { AttendanceCard } from '../components/attendance/AttendanceCard';
 import { computeEmployeeMonthCalendar } from '../utils/employeeCalendarData';
+import { DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
+import {
+  DEFAULT_WEEKLY_OFF_DAYS,
+  getIstDateString,
+  getIstNow,
+  getWeekdayFromIso,
+  normalizeToIsoDateString,
+} from '../utils/dateUtils';
+import {
+  getCompOffCreditPaidPaise,
+  getPendingSundayAttendanceApprovals,
+  SundayAttendanceCandidate,
+} from '../utils/compOffHelpers';
+import { formatPaiseAsINR } from '../utils/moneyEngine';
+
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+function getDayLabelFromIso(iso?: string): string {
+  if (!iso) return 'Weekly Off';
+  const dow = getWeekdayFromIso(iso);
+  return dow >= 0 ? WEEKDAY_NAMES[dow] : 'Weekly Off';
+}
 
 interface ManagerDashboardPageProps {
   onNavigate?: (page: PageId) => void;
@@ -51,15 +72,20 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
     attendanceHistory,
     leaveRequests,
     regularizationRequests,
+    attendanceCalendarPolicy,
+    compOffCredits,
     approveLeave,
     rejectLeave,
     approveRegularization,
     rejectRegularization,
+    awardSundayCompOff,
+    rejectSundayCompOff,
     getEmployeeLeaveBalances,
   } = useAttendance();
 
-  // Active Manager Name (defaults to current logged-in user name, e.g. "Vikram Anand")
-  const currentManagerName = user?.name || 'Vikram Anand';
+  // Active Manager ID (immutable)
+  const currentManagerId = user?.employeeId || '';
+  const currentManagerName = user?.name || 'Manager';
 
   // Navigation tab within Manager Dashboard
   const [activeTab, setActiveTab] = useState<'overview' | 'approvals' | 'attendance'>(initialTab || 'overview');
@@ -71,7 +97,9 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   }, [initialTab]);
 
   // Filter states for requests
-  const [requestTypeFilter, setRequestTypeFilter] = useState<'All' | 'Leave' | 'Permission' | 'Regularization'>('All');
+  const [requestTypeFilter, setRequestTypeFilter] = useState<
+    'All' | 'Leave' | 'Permission' | 'Regularization' | 'Sunday Work'
+  >('All');
   const [statusFilter, setStatusFilter] = useState<'All' | 'Pending' | 'Approved' | 'Rejected'>('Pending');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -87,17 +115,23 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   // Approval action confirmation modal state
   const [actionModal, setActionModal] = useState<{
     action: 'approve' | 'reject';
-    type: 'leave' | 'regularization';
+    type: 'leave' | 'regularization' | 'sunday';
     item: any;
   } | null>(null);
   const [actionRemarks, setActionRemarks] = useState('');
+  const [actionModalError, setActionModalError] = useState<string | null>(null);
+  const [isSubmittingAction, setIsSubmittingAction] = useState(false);
+  const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
 
-  // 1. Filter employees strictly assigned to this manager (Requirement 1 & 5)
+  // 1. Filter employees strictly assigned to this manager (by immutable managerEmployeeId)
   const assignedEmployees = useMemo(() => {
-    return getAssignedEmployeesForManager(employees, currentManagerName);
-  }, [employees, currentManagerName]);
+    return getAssignedEmployeesForManager(employees, currentManagerId);
+  }, [employees, currentManagerId]);
 
-  const [currentDate] = useState(() => new Date());
+  const [currentDate] = useState(() => getIstNow());
+  const todayIst = getIstDateString();
+  const getTodayStatusForEmp = (e: EmployeeDirectoryItem) =>
+    normalizeToIsoDateString(e.todayDate) === todayIst ? e.todayStatus || 'Not Checked In' : 'Not Checked In';
 
   // Quick current-month attendance counts per assigned employee
   const empMonthCountsMap = useMemo(() => {
@@ -105,7 +139,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
     const m = currentDate.getMonth();
     const map: Record<
       string,
-      { presentDays: number; absentDays: number; halfDayLeaves: number; totalWorkingDays: number }
+      { presentDays: number; workedOffDays: number; absentDays: number; halfDayLeaves: number; totalWorkingDays: number }
     > = {};
     assignedEmployees.forEach((emp) => {
       const res = computeEmployeeMonthCalendar(
@@ -115,17 +149,19 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
         attendanceHistory,
         leaveRequests,
         regularizationRequests,
-        currentDate
+        currentDate,
+        attendanceCalendarPolicy
       );
       map[emp.employeeId] = {
         presentDays: res.presentDays,
+        workedOffDays: res.workedOffDays,
         absentDays: res.absentDays,
         halfDayLeaves: res.halfDayLeaves,
         totalWorkingDays: res.totalWorkingDays,
       };
     });
     return map;
-  }, [assignedEmployees, attendanceHistory, leaveRequests, regularizationRequests, currentDate]);
+  }, [assignedEmployees, attendanceHistory, leaveRequests, regularizationRequests, currentDate, attendanceCalendarPolicy]);
 
   const filteredAssignedEmployees = useMemo(() => {
     const q = teamSearchQuery.trim().toLowerCase();
@@ -158,11 +194,17 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
     });
   }, [regularizationRequests, assignedEmployeeIds]);
 
-  // 3. Calculate 7 Summary Card Metrics (Requirement 1)
+  // 3. Calculate Summary Card Metrics using verified IST todayDate
   const totalAssignedCount = assignedEmployees.length;
-  const presentTodayCount = assignedEmployees.filter((e) => e.todayStatus === 'Present').length;
-  const absentTodayCount = assignedEmployees.filter((e) => e.todayStatus === 'Absent').length;
-  const lateArrivalsCount = assignedEmployees.filter((e) => e.todayStatus === 'Late').length;
+  const presentTodayCount = assignedEmployees.filter((e) => {
+    const st = getTodayStatusForEmp(e);
+    return st === 'Present' || st === 'Half Day Leave' || st === 'Half Day' || st === 'Late';
+  }).length;
+  const absentTodayCount = assignedEmployees.filter((e) => getTodayStatusForEmp(e) === 'Absent').length;
+  const lateArrivalsCount = assignedEmployees.filter((e) => {
+    const st = getTodayStatusForEmp(e);
+    return st === 'Late' || st === 'Half Day Leave' || st === 'Half Day';
+  }).length;
 
   const pendingLeaves = assignedLeaveRequests.filter(
     (l) => l.status === 'Pending' && l.category !== 'Permission' && !l.leaveType.toLowerCase().includes('permission')
@@ -175,7 +217,79 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   const pendingLeavesCount = pendingLeaves.length;
   const pendingPermissionsCount = pendingPermissions.length;
   const pendingRegularizationsCount = pendingRegularizations.length;
-  const totalPendingActionCount = pendingLeavesCount + pendingPermissionsCount + pendingRegularizationsCount;
+
+  const employeeMetaById = useMemo(() => {
+    return new Map(
+      employees.map((e) => [
+        e.employeeId.toLowerCase(),
+        { joiningDate: e.joiningDate, relievingDate: e.relievingDate, status: e.status },
+      ])
+    );
+  }, [employees]);
+
+  const pendingSundayApprovals = useMemo(() => {
+    return getPendingSundayAttendanceApprovals({
+      attendanceHistory,
+      compOffCredits,
+      allowedEmployeeIds: assignedEmployeeIds,
+      excludeEmployeeId: currentManagerId,
+      weeklyOffDays: attendanceCalendarPolicy?.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS,
+      holidays: attendanceCalendarPolicy?.holidays ?? DEFAULT_COMPANY_HOLIDAYS,
+      employeeById: employeeMetaById,
+    });
+  }, [
+    attendanceHistory,
+    compOffCredits,
+    assignedEmployeeIds,
+    currentManagerId,
+    attendanceCalendarPolicy,
+    employeeMetaById,
+  ]);
+
+  const sundayApprovalHistory = useMemo(() => {
+    const mgrLower = currentManagerId.toLowerCase();
+    return compOffCredits
+      .filter((c) => {
+        if (!c.employeeId) return false;
+        const empLower = c.employeeId.trim().toLowerCase();
+        if (mgrLower && empLower === mgrLower) return false;
+        return assignedEmployeeIds.has(empLower);
+      })
+      .sort((a, b) => (b.earnedDate || '').localeCompare(a.earnedDate || ''));
+  }, [compOffCredits, assignedEmployeeIds, currentManagerId]);
+
+  const filteredPendingSundays = useMemo(() => {
+    if (requestTypeFilter !== 'All' && requestTypeFilter !== 'Sunday Work') return [];
+    if (statusFilter !== 'All' && statusFilter !== 'Pending') return [];
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return pendingSundayApprovals;
+    return pendingSundayApprovals.filter(
+      (s) =>
+        s.employeeName.toLowerCase().includes(q) ||
+        s.employeeId.toLowerCase().includes(q) ||
+        s.date.includes(q)
+    );
+  }, [pendingSundayApprovals, requestTypeFilter, statusFilter, searchQuery]);
+
+  const filteredSundayHistory = useMemo(() => {
+    if (requestTypeFilter !== 'All' && requestTypeFilter !== 'Sunday Work') return [];
+    const q = searchQuery.trim().toLowerCase();
+    return sundayApprovalHistory.filter((c) => {
+      if (statusFilter === 'Pending') return true; // Keep audit/history visible right below Pending Sunday queue
+      if (statusFilter === 'Approved' && c.status === 'Rejected') return false;
+      if (statusFilter === 'Rejected' && c.status !== 'Rejected') return false;
+      if (!q) return true;
+      return (
+        (c.employeeName || '').toLowerCase().includes(q) ||
+        c.employeeId.toLowerCase().includes(q) ||
+        (c.earnedDate || '').includes(q)
+      );
+    });
+  }, [sundayApprovalHistory, requestTypeFilter, statusFilter, searchQuery]);
+
+  const pendingSundaysCount = pendingSundayApprovals.length;
+  const totalPendingActionCount =
+    pendingLeavesCount + pendingPermissionsCount + pendingRegularizationsCount + pendingSundaysCount;
 
   // Unified Request Processing List
   const unifiedRequests = useMemo(() => {
@@ -292,15 +406,21 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
       return;
     }
 
+    const isSunday = item.sourceType === 'sunday';
     const defaultRemark =
       action === 'approve'
-        ? item.isPermission
+        ? isSunday
+          ? `Weekly-off attendance verified (${item.requestDatePeriod}). 1 Comp Off credit awarded by ${currentManagerName}.`
+          : item.isPermission
           ? `Approved by Reporting Manager ${currentManagerName} (${item.permissionTime || 'Permission'}).`
           : item.sourceType === 'leave'
           ? `Leave Approved by Reporting Manager ${currentManagerName}. Deducted from employee quota.`
           : `Attendance regularized to Present by Reporting Manager ${currentManagerName}.`
+        : isSunday
+        ? ''
         : `Request denied by Reporting Manager ${currentManagerName}.`;
 
+    setActionModalError(null);
     setActionModal({
       action,
       type: item.sourceType,
@@ -309,33 +429,100 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
     setActionRemarks(defaultRemark);
   };
 
+  const handleOpenSundayActionModal = (
+    action: 'approve' | 'reject',
+    cand: SundayAttendanceCandidate
+  ) => {
+    handleOpenActionModal(action, {
+      id: cand.key,
+      sourceType: 'sunday',
+      employeeId: cand.employeeId,
+      employeeName: cand.employeeName,
+      date: cand.date,
+      avatarUrl: employees.find((e) => e.employeeId === cand.employeeId)?.avatarUrl,
+      requestTypeLabel: 'Weekly-Off Attendance → Comp Off (1 Credit)',
+      requestDatePeriod: `${cand.dayName || getDayLabelFromIso(cand.date)} ${cand.date}`,
+      submissionDate: `${cand.checkIn} - ${cand.checkOut || 'Open'} (${cand.workingHours})`,
+      reason: `Worked ${cand.dayName || getDayLabelFromIso(cand.date)} punch (${cand.checkIn} to ${cand.checkOut || 'Open'} • ${cand.workingHours})`,
+    });
+  };
+
   // Submit approval/rejection with database/context update, audit tracking, employee notification (Requirement 3)
-  const handleConfirmAction = () => {
+  const handleConfirmAction = async () => {
     if (!actionModal) return;
     const { action, type, item } = actionModal;
     const reviewerTitle = `${currentManagerName} (Reporting Manager)`;
-    const finalRemarks = actionRemarks.trim() || `${action === 'approve' ? 'Approved' : 'Rejected'} by Reporting Manager`;
+    const trimmedRemarks = actionRemarks.trim();
 
-    if (type === 'leave') {
-      if (action === 'approve') {
-        approveLeave(item.id, finalRemarks, reviewerTitle);
-      } else {
-        rejectLeave(item.id, finalRemarks, reviewerTitle);
-      }
-    } else {
-      if (action === 'approve') {
-        approveRegularization(item.id, finalRemarks, reviewerTitle);
-      } else {
-        rejectRegularization(item.id, finalRemarks, reviewerTitle);
-      }
+    if (type === 'sunday' && action === 'reject' && trimmedRemarks.length < 3) {
+      setActionModalError('Rejection reason is required (minimum 3 characters).');
+      return;
     }
 
-    setActionModal(null);
-    setActionRemarks('');
+    const finalRemarks =
+      trimmedRemarks || `${action === 'approve' ? 'Approved' : 'Rejected'} by Reporting Manager`;
+
+    setActionModalError(null);
+    setIsSubmittingAction(true);
+    try {
+      if (type === 'sunday') {
+        if (action === 'approve') {
+          await awardSundayCompOff(item.employeeId, item.date);
+          setFeedbackBanner(
+            `Approved ${getDayLabelFromIso(item.date)} attendance for ${item.employeeName} (${item.date}) and awarded 1 Comp Off credit.`
+          );
+        } else {
+          await rejectSundayCompOff(item.employeeId, item.date, trimmedRemarks);
+          setFeedbackBanner(
+            `Rejected ${getDayLabelFromIso(item.date)} attendance Comp Off request for ${item.employeeName} (${item.date}).`
+          );
+        }
+      } else if (type === 'leave') {
+        if (action === 'approve') {
+          await approveLeave(item.id, finalRemarks, reviewerTitle);
+        } else {
+          await rejectLeave(item.id, finalRemarks, reviewerTitle);
+        }
+        setFeedbackBanner(
+          `${item.employeeName}'s ${type} request was ${action === 'approve' ? 'approved' : 'rejected'}.`
+        );
+      } else {
+        if (action === 'approve') {
+          await approveRegularization(item.id, finalRemarks, reviewerTitle);
+        } else {
+          await rejectRegularization(item.id, finalRemarks, reviewerTitle);
+        }
+        setFeedbackBanner(
+          `${item.employeeName}'s ${type} request was ${action === 'approve' ? 'approved' : 'rejected'}.`
+        );
+      }
+      setActionModal(null);
+      setActionRemarks('');
+    } catch (err: any) {
+      setActionModalError(err?.message || 'Unable to process approval decision.');
+    } finally {
+      setIsSubmittingAction(false);
+    }
   };
 
   return (
     <div className="space-y-6 sm:space-y-8 animate-fade-in pb-16">
+      {feedbackBanner && (
+        <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 p-3.5 rounded-2xl flex items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span className="font-bold">{feedbackBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFeedbackBanner(null)}
+            className="p-1 rounded-lg hover:bg-emerald-100 text-emerald-700"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* 1. Header & Manager Role Identity */}
       <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
@@ -676,25 +863,34 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                       <td className="py-3 px-3 text-[#667085]">{emp.designation}</td>
 
                       <td className="py-3 px-3">
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                            emp.todayStatus === 'Present'
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                              : emp.todayStatus === 'Late' || emp.todayStatus === 'Half Day Leave'
-                              ? 'bg-orange-50 text-orange-700 border border-orange-200'
-                              : 'bg-red-50 text-red-600 border border-red-200'
-                          }`}
-                        >
-                          {emp.todayStatus}
-                        </span>
+                        {(() => {
+                          const effSt = getTodayStatusForEmp(emp);
+                          return (
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                effSt === 'Present'
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : effSt === 'Late' || effSt === 'Half Day Leave' || effSt === 'Half Day'
+                                  ? 'bg-orange-50 text-orange-700 border border-orange-200'
+                                  : effSt === 'Leave'
+                                  ? 'bg-yellow-50 text-yellow-800 border border-yellow-200'
+                                  : 'bg-red-50 text-red-600 border border-red-200'
+                              }`}
+                            >
+                              {effSt}
+                            </span>
+                          );
+                        })()}
                       </td>
 
                       <td className="py-3 px-3 font-mono font-bold text-[#172033]">
-                        {emp.todayCheckIn || '--:--'}
+                        {normalizeToIsoDateString(emp.todayDate) === todayIst && emp.todayCheckIn ? emp.todayCheckIn : '--:--'}
                       </td>
 
                       <td className="py-3 px-3 text-[#667085]">
-                        <span className="truncate max-w-[150px] block">{emp.todayLocation || 'MSIR HQ Campus'}</span>
+                        <span className="truncate max-w-[150px] block">
+                          {normalizeToIsoDateString(emp.todayDate) === todayIst && emp.todayLocation ? emp.todayLocation : '-'}
+                        </span>
                       </td>
 
                       <td className="py-3 px-3 text-right whitespace-nowrap space-x-1">
@@ -751,7 +947,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
               <span className="text-[10px] font-bold uppercase tracking-wider text-[#667085] flex items-center gap-1">
                 <Filter className="w-3 h-3" /> Type:
               </span>
-              {(['All', 'Leave', 'Permission', 'Regularization'] as const).map((cat) => (
+              {(['All', 'Leave', 'Permission', 'Regularization', 'Sunday Work'] as const).map((cat) => (
                 <button
                   key={cat}
                   onClick={() => setRequestTypeFilter(cat)}
@@ -784,8 +980,129 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
             </div>
           </div>
 
+          {/* Sunday Attendance Approvals & Comp Off Awarding Queue */}
+          {(requestTypeFilter === 'All' || requestTypeFilter === 'Sunday Work') && (
+            <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#E4EAF1] shadow-soft-xs space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E4EAF1]">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h4 className="font-extrabold text-[#172033] text-base">
+                      Weekly-Off / Sunday Attendance Approvals
+                    </h4>
+                    <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                      {pendingSundaysCount} Pending
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#667085] mt-0.5">
+                    Assigned team members who recorded complete Present punches on configured weekly-off days. Approving awards 1 Comp Off credit.
+                  </p>
+                </div>
+              </div>
+
+              {filteredPendingSundays.length === 0 ? (
+                <p className="text-xs text-[#667085]">
+                  No pending weekly-off Present attendance records awaiting decision for your assigned team.
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {filteredPendingSundays.map((cand) => (
+                    <div
+                      key={cand.key}
+                      className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-extrabold text-sm text-[#172033]">
+                            {cand.employeeName}
+                          </span>
+                          <span className="text-[11px] font-mono font-bold text-[#3D78C5] bg-[#EAF2FB] px-2 py-0.5 rounded-full">
+                            ID: {cand.employeeId}
+                          </span>
+                          <span className="text-[11px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">
+                            {cand.dayName || getDayLabelFromIso(cand.date)} {cand.date}
+                          </span>
+                        </div>
+                        <div className="text-[#667085] font-mono flex flex-wrap items-center gap-3">
+                          <span>Check-In: <strong className="text-[#172033]">{cand.checkIn}</strong></span>
+                          <span>Check-Out: <strong className="text-[#172033]">{cand.checkOut || '--:--'}</strong></span>
+                          <span>Hours: <strong className="text-[#123B66]">{cand.workingHours}</strong></span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenSundayActionModal('reject', cand)}
+                          className="px-3.5 py-2 rounded-xl text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors flex items-center gap-1"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          <span>Reject</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenSundayActionModal('approve', cand)}
+                          className="px-3.5 py-2 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 shadow-soft-xs transition-colors flex items-center gap-1"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Approve &amp; Award 1 Credit</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {filteredSundayHistory.length > 0 && (
+                <div className="pt-3 border-t border-[#E4EAF1] space-y-2 text-xs">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#667085] block">
+                    Team Weekly-Off Approval History &amp; Comp Off Credits ({filteredSundayHistory.length})
+                  </span>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {filteredSundayHistory.map((c) => (
+                      <div
+                        key={c.id}
+                        className="p-3 rounded-2xl bg-white border border-[#E4EAF1] flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-bold text-[#172033] block truncate">
+                            {c.employeeName} ({c.employeeId})
+                          </span>
+                          <span className="text-[11px] font-mono text-[#667085] block">
+                            {c.dayName || getDayLabelFromIso(c.earnedDate)} {c.earnedDate} • Ledger: {c.id}
+                          </span>
+                          <span className="text-[11px] text-[#667085] block truncate">
+                            {c.status === 'Rejected'
+                              ? `Rejected by ${c.rejectedBy || c.approvedBy}: ${c.rejectionReason || '-'}`
+                              : c.status === 'Used'
+                              ? `Used in Leave (${c.usedLeaveRequestId || c.usedDate || '-'})`
+                              : c.status === 'Paid'
+                              ? `Encashed ${c.payoutMonthKey || ''} (${formatPaiseAsINR(getCompOffCreditPaidPaise(c))})`
+                              : `Approved by ${c.approvedBy} • 1 Credit Available`}
+                          </span>
+                        </div>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${
+                            c.status === 'Available'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : c.status === 'Used'
+                              ? 'bg-slate-100 text-slate-700 border-slate-200'
+                              : c.status === 'Rejected'
+                              ? 'bg-red-50 text-red-700 border-red-200'
+                              : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                          }`}
+                        >
+                          {c.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Requests Queue */}
-          {filteredUnifiedRequests.length === 0 ? (
+          {requestTypeFilter !== 'Sunday Work' && filteredUnifiedRequests.length === 0 ? (
             <div className="bg-white rounded-3xl p-12 text-center border border-[#E4EAF1]">
               <CheckCircle2 className="w-12 h-12 text-emerald-500 mx-auto mb-2" />
               <h4 className="font-extrabold text-[#172033] text-base">
@@ -795,7 +1112,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                 All requests from employees reporting to <strong>{currentManagerName}</strong> are up to date.
               </p>
             </div>
-          ) : (
+          ) : requestTypeFilter !== 'Sunday Work' ? (
             <div className="space-y-4">
               {filteredUnifiedRequests.map((item) => {
                 const empBalances = getEmployeeLeaveBalances(item.employeeId);
@@ -983,7 +1300,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                 );
               })}
             </div>
-          )}
+          ) : null}
         </div>
       )}
 
@@ -1029,6 +1346,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                   {filteredAssignedEmployees.map((emp) => {
                     const counts = empMonthCountsMap[emp.employeeId] || {
                       presentDays: 0,
+                      workedOffDays: 0,
                       absentDays: 0,
                       halfDayLeaves: 0,
                       totalWorkingDays: 0,
@@ -1061,7 +1379,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                         <div className="flex items-center justify-between text-[11px] pt-2 border-t border-[#E4EAF1]">
                           <span className="text-[#667085]">{emp.department}</span>
                           <span className="font-mono font-bold text-[#123B66]">
-                            {counts.presentDays}P / {counts.halfDayLeaves}HD / {counts.absentDays}A
+                            {counts.presentDays}P{counts.workedOffDays > 0 ? ` (+${counts.workedOffDays}WO)` : ''} / {counts.halfDayLeaves}HD / {counts.absentDays}A
                           </span>
                         </div>
                       </div>
@@ -1084,11 +1402,13 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                     </thead>
                     <tbody className="divide-y divide-[#E4EAF1]/70">
                       {filteredAssignedEmployees.map((emp) => {
-                        const isPresent = emp.todayStatus === 'Present';
+                        const effStatus = getTodayStatusForEmp(emp);
+                        const isPresent = effStatus === 'Present';
                         const isHalfOrLate =
-                          emp.todayStatus === 'Half Day Leave' ||
-                          emp.todayStatus === 'Half Day' ||
-                          emp.todayStatus === 'Late';
+                          effStatus === 'Half Day Leave' ||
+                          effStatus === 'Half Day' ||
+                          effStatus === 'Late';
+                        const isLeave = effStatus === 'Leave';
                         const counts = empMonthCountsMap[emp.employeeId] || {
                           presentDays: 0,
                           absentDays: 0,
@@ -1132,15 +1452,17 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                                     ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                                     : isHalfOrLate
                                     ? 'bg-orange-50 text-orange-700 border border-orange-200'
+                                    : isLeave
+                                    ? 'bg-yellow-50 text-yellow-800 border border-yellow-200'
                                     : 'bg-red-50 text-red-600 border border-red-200'
                                 }`}
                               >
                                 {isPresent && <CheckCircle2 className="w-3 h-3 text-emerald-600" />}
                                 {isHalfOrLate && <Clock className="w-3 h-3 text-orange-600" />}
-                                {!isPresent && !isHalfOrLate && (
+                                {!isPresent && !isHalfOrLate && !isLeave && (
                                   <XCircle className="w-3 h-3 text-red-600" />
                                 )}
-                                {emp.todayStatus}
+                                {effStatus}
                               </span>
                             </td>
 
@@ -1149,6 +1471,11 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                                 <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
                                   {counts.presentDays}P
                                 </span>
+                                {counts.workedOffDays > 0 && (
+                                  <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                    +{counts.workedOffDays}WO
+                                  </span>
+                                )}
                                 <span className="px-2 py-0.5 rounded bg-orange-50 text-orange-700 border border-orange-200">
                                   {counts.halfDayLeaves}HD
                                 </span>
@@ -1279,7 +1606,11 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                 rows={3}
                 value={actionRemarks}
                 onChange={(e) => setActionRemarks(e.target.value)}
-                placeholder="Enter remarks for the audit trail and employee notification..."
+                placeholder={
+                  actionModal.type === 'sunday' && actionModal.action === 'reject'
+                    ? 'Enter mandatory rejection reason (minimum 3 characters)...'
+                    : 'Enter remarks for the audit trail and employee notification...'
+                }
                 className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs text-[#172033] focus:outline-none focus:border-[#3D78C5] font-medium"
               />
               <p className="text-[10px] text-[#667085] mt-1">
@@ -1287,19 +1618,31 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
               </p>
             </div>
 
+            {actionModalError && (
+              <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2 text-xs text-red-700">
+                <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+                <span className="font-semibold">{actionModalError}</span>
+              </div>
+            )}
+
             {/* Modal Actions */}
             <div className="flex items-center justify-end gap-2.5 mt-5 pt-3 border-t border-[#E4EAF1]">
               <button
                 type="button"
-                onClick={() => setActionModal(null)}
-                className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC] transition-colors"
+                disabled={isSubmittingAction}
+                onClick={() => {
+                  setActionModalError(null);
+                  setActionModal(null);
+                }}
+                className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC] transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isSubmittingAction}
                 onClick={handleConfirmAction}
-                className={`px-5 py-2.5 rounded-xl text-xs font-extrabold text-white shadow-soft-md transition-all flex items-center gap-1.5 ${
+                className={`px-5 py-2.5 rounded-xl text-xs font-extrabold text-white shadow-soft-md transition-all flex items-center gap-1.5 disabled:opacity-50 ${
                   actionModal.action === 'approve'
                     ? 'bg-emerald-600 hover:bg-emerald-700'
                     : 'bg-red-600 hover:bg-red-700'
@@ -1307,7 +1650,9 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
               >
                 {actionModal.action === 'approve' ? <Check className="w-4 h-4" /> : <X className="w-4 h-4" />}
                 <span>
-                  Confirm {actionModal.action === 'approve' ? 'Approval' : 'Rejection'}
+                  {isSubmittingAction
+                    ? 'Submitting...'
+                    : `Confirm ${actionModal.action === 'approve' ? 'Approval' : 'Rejection'}`}
                 </span>
               </button>
             </div>

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   X,
   Plus,
@@ -33,8 +33,9 @@ import {
   evaluateClaimRulesAndTotals,
   MANUAL_EXPENSE_CATEGORY_KEYS,
 } from '../../utils/claimsValidation';
-import { formatINR, multiplyINR } from '../../utils/claimsCurrency';
+import { computeBikeExpensePaise, formatINR, fromPaise } from '../../utils/claimsCurrency';
 import { uploadClaimReceiptFile } from '../../services/claimsStorageService';
+import { getIstDateString, getIstNowParts } from '../../utils/dateUtils';
 
 interface ClaimBuilderModalProps {
   isOpen: boolean;
@@ -68,7 +69,7 @@ const createEmptyExpense = (
 });
 
 const createEmptyVisit = (monthKey: string): SiteVisit => {
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getIstDateString();
   const defaultDate = todayStr.startsWith(monthKey) ? todayStr : `${monthKey}-01`;
   return {
     id: `VIS-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -91,6 +92,7 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
   const { user } = useAuth();
   const {
     companyId,
+    claimsEnabled,
     claimsSettings,
     claims,
     advances,
@@ -101,8 +103,8 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
   const [currentMonthDefault] = useState<string>(() => {
     if (initialClaim) return initialClaim.claimMonthKey;
     if (defaultMonthKey) return defaultMonthKey;
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const ist = getIstNowParts();
+    return `${ist.year}-${String(ist.month).padStart(2, '0')}`;
   });
 
   const [claimMonthKey, setClaimMonthKey] = useState<string>(currentMonthDefault);
@@ -135,6 +137,7 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
   const [validationErrorList, setValidationErrorList] = useState<string[]>([]);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
+  const isProcessingRef = useRef(false);
 
   const empId = user?.employeeId || '';
   const designation = user?.designation || 'Calibration Engineer';
@@ -272,7 +275,7 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
             if (merged.category === 'own_bike') {
               const km = Number(merged.kilometres || 0);
               merged.ratePerKm = claimsSettings.ownBikeRatePerKm;
-              merged.claimedAmount = multiplyINR(claimsSettings.ownBikeRatePerKm, km);
+              merged.claimedAmount = fromPaise(computeBikeExpensePaise(claimsSettings.ownBikeRatePerKm, km));
             }
             return merged;
           }),
@@ -300,6 +303,7 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
         expenseId: expId,
         file,
         uploadedBy: user?.name || empId,
+        claimsEnabled,
       });
       if (res.usedFallbackStorage && res.notice) {
         setUploadNotice(res.notice);
@@ -343,8 +347,10 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
   };
 
   const handleSaveDraft = async () => {
+    if (isProcessingRef.current || isProcessing) return;
     setErrorBanner(null);
     setValidationErrorList([]);
+    isProcessingRef.current = true;
     setIsProcessing(true);
     try {
       await saveClaimDraft(claimMonthKey, evaluated.visits);
@@ -352,14 +358,17 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
     } catch (err: any) {
       setErrorBanner(err?.message || 'Failed to save draft.');
     } finally {
+      isProcessingRef.current = false;
       setIsProcessing(false);
     }
   };
 
   const handleSubmit = async () => {
+    if (isProcessingRef.current || isProcessing) return;
     setErrorBanner(null);
     setValidationErrorList([]);
-    if (!deadlineStatus.canSubmit) {
+    const isResubmit = existingForMonth?.status === 'Returned';
+    if (!isResubmit && !deadlineStatus.canSubmit) {
       setErrorBanner(deadlineStatus.message);
       return;
     }
@@ -370,6 +379,7 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
       setValidationErrorList(evaluated.validationErrors);
       return;
     }
+    isProcessingRef.current = true;
     setIsProcessing(true);
     try {
       await submitMonthlyClaim(claimMonthKey, evaluated.visits);
@@ -377,6 +387,7 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
     } catch (err: any) {
       setErrorBanner(err?.message || 'Failed to submit claim.');
     } finally {
+      isProcessingRef.current = false;
       setIsProcessing(false);
     }
   };
@@ -1133,7 +1144,7 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
                                 </span>
                                 <input
                                   type="file"
-                                  accept="image/*,.pdf"
+                                  accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf"
                                   disabled={uploadingExpenseId === exp.id}
                                   onChange={(e) => {
                                     void handleUploadReceipt(visit.id, exp.id, e.target.files);

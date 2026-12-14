@@ -2,7 +2,8 @@ export type UserRole = 'employee' | 'admin' | 'manager';
 
 export interface UserProfile {
   id: string;
-  companyId?: string;
+  companyId: string;
+  authUid?: string;
   name: string;
   employeeId: string;
   designation: string;
@@ -11,14 +12,22 @@ export interface UserProfile {
   email: string;
   phone: string;
   manager: string;
+  managerEmployeeId?: string | null;
   joiningDate: string;
+  relievingDate?: string | null;
   avatarUrl: string;
   role: UserRole;
   shift: string;
   workLocation: string;
   geofenceEnabled?: boolean;
+  fieldWorkAuthorized?: boolean;
   assignedGeofence?: string;
+  grossSalary?: number;
+  grossSalaryPaise?: number | null;
+  moneyPrecisionVersion?: number;
   isManager?: boolean;
+  mustChangePassword?: boolean;
+  forcePasswordChange?: boolean;
 }
 
 export type LocationType = 'Office' | 'Client On-Site' | 'Field Work' | 'Work From Home';
@@ -83,7 +92,15 @@ export interface LeaveRequest {
   department?: string;
   avatarUrl?: string;
   category?: 'Leave' | 'Permission';
-  leaveType: 'Casual Leave' | 'Sick Leave' | 'Earned Leave' | 'Compensatory Off' | 'Maternity/Paternity' | 'Official Permission (1-2 Hours)';
+  leaveType:
+    | 'Casual Leave'
+    | 'Sick Leave'
+    | 'Earned Leave'
+    | 'Half Day Leave'
+    | 'Unpaid Leave (LOP)'
+    | 'Compensatory Off'
+    | 'Maternity/Paternity'
+    | 'Official Permission (1-2 Hours)';
   fromDate: string;
   toDate: string;
   permissionTime?: string;
@@ -143,6 +160,8 @@ export interface NotificationItem {
 export interface EmployeeDirectoryItem {
   id: string;
   companyId?: string;
+  authUid?: string;
+  role?: UserRole;
   employeeId: string;
   fullName: string;
   email: string;
@@ -150,11 +169,13 @@ export interface EmployeeDirectoryItem {
   department: string;
   designation: string;
   joiningDate: string;
+  relievingDate?: string | null;
   manager: string;
-  password?: string;
+  managerEmployeeId?: string | null;
   shift?: string;
   status: 'Active' | 'On Probation' | 'Inactive';
   avatarUrl: string;
+  todayDate?: string;
   todayStatus: AttendanceStatus;
   todayCheckIn?: string;
   todayCheckOut?: string;
@@ -170,8 +191,82 @@ export interface EmployeeDirectoryItem {
   isWithinGeofence?: boolean;
   geofenceDistance?: number;
   geofenceEnabled?: boolean;
+  fieldWorkAuthorized?: boolean;
   assignedGeofence?: string;
+  grossSalary?: number;
+  grossSalaryPaise?: number | null;
+  moneyPrecisionVersion?: number;
   isManager?: boolean;
+  mustChangePassword?: boolean;
+  forcePasswordChange?: boolean;
+}
+
+export interface CompanyHolidayConfig {
+  date: string; // YYYY-MM-DD
+  name: string;
+  type: 'National' | 'Regional' | 'Company';
+}
+
+export interface CompanyAttendanceSettings {
+  shiftStart: string;
+  shiftEnd: string;
+  gracePeriodMinutes: number;
+  graceCutoffMinutes?: number;
+  geofenceRadiusMeters: number;
+  autoCheckout: boolean;
+  weeklyOffDays: number[]; // 0=Sun..6=Sat
+  holidays: CompanyHolidayConfig[];
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface CompOffCredit {
+  id: string; // COMP_EARN_{employeeId}_{YYYY-MM-DD}
+  companyId: string;
+  employeeId: string;
+  employeeName: string;
+  managerEmployeeId?: string | null;
+  earnedDate: string; // YYYY-MM-DD (Configured Weekly Off)
+  dayName?: string;
+  weeklyOffDay?: number;
+  attendanceId: string;
+  status: 'Available' | 'Used' | 'Paid' | 'Rejected';
+  usedLeaveRequestId?: string;
+  usedDate?: string;
+  usedAt?: string;
+  payoutId?: string;
+  payoutMonthKey?: string;
+  paidAmount?: number;
+  paidAmountPaise?: number;
+  paidAt?: string;
+  moneyPrecisionVersion?: number;
+  approvedBy: string;
+  rejectedBy?: string;
+  rejectionReason?: string;
+  rejectedAt?: string;
+  createdAt: string;
+}
+
+export interface CompOffPayout {
+  id: string; // COMP_PAY_{YYYY-MM}_{employeeId}
+  companyId: string;
+  employeeId: string;
+  employeeName: string;
+  managerEmployeeId?: string | null;
+  monthKey: string; // YYYY-MM
+  grossSalary: number;
+  grossSalaryPaise?: number;
+  perDayRate: number;
+  perDayRatePaise?: number;
+  creditsPaidCount: number;
+  creditIds: string[];
+  totalPayoutAmount: number;
+  totalPayoutPaise?: number;
+  perCreditPaiseList?: number[];
+  moneyPrecisionVersion?: number;
+  remarks?: string;
+  generatedBy: string;
+  generatedAt: string;
 }
 
 export interface ReportFilter {

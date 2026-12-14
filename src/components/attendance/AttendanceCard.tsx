@@ -40,6 +40,27 @@ export const AttendanceCard: React.FC = () => {
 
   const [isLocationModalOpen, setIsLocationModalOpen] = useState<boolean>(false);
   const [locationModalMode, setLocationModalMode] = useState<'check-in' | 'check-out'>('check-in');
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const handleQuickCheckIn = async () => {
+    setActionError(null);
+    try {
+      await checkIn();
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to mark check-in.');
+    }
+  };
+
+  const handleQuickCheckOut = async () => {
+    setActionError(null);
+    try {
+      await checkOut();
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to mark check-out.');
+    }
+  };
+
+  const visibleError = actionError || locationError;
 
   return (
     <div className="bg-gradient-to-br from-[#123B66] via-[#164375] to-[#205796] rounded-3xl p-6 sm:p-8 text-white shadow-soft-lg relative overflow-hidden">
@@ -254,11 +275,22 @@ export const AttendanceCard: React.FC = () => {
             </div>
           )}
 
-          {/* Location fallback notice if permission was denied */}
-          {locationError && (
-            <div className="bg-amber-500/20 border border-amber-300/40 rounded-xl p-2.5 text-xs text-amber-200 flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 text-amber-300 flex-shrink-0" />
-              <span>{locationError}</span>
+          {/* Location / punch error alert */}
+          {visibleError && (
+            <div className="bg-red-500/20 border border-red-300/40 rounded-xl p-2.5 text-xs text-red-100 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-red-200 flex-shrink-0" />
+                <span>{visibleError}</span>
+              </div>
+              {actionError && (
+                <button
+                  type="button"
+                  onClick={() => setActionError(null)}
+                  className="text-red-100 hover:text-white text-[11px] font-bold underline"
+                >
+                  Dismiss
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -269,7 +301,11 @@ export const AttendanceCard: React.FC = () => {
             {!isCheckedIn ? (
               <div className="w-full sm:w-60 flex flex-col gap-2">
                 <button
-                  onClick={() => setIsLocationModalOpen(true)}
+                  onClick={() => {
+                    setActionError(null);
+                    setLocationModalMode('check-in');
+                    setIsLocationModalOpen(true);
+                  }}
                   disabled={isTrackingLocation}
                   className="w-full py-4 px-6 rounded-2xl font-extrabold text-base tracking-wide uppercase bg-gradient-to-r from-[#3D78C5] to-[#285da6] hover:from-[#4b86d1] hover:to-[#326ab5] text-white shadow-soft-xl hover:shadow-glow-blue border border-white/20 transform hover:-translate-y-0.5 active:translate-y-0 transition-all flex items-center justify-center gap-2.5 group disabled:opacity-75"
                 >
@@ -278,18 +314,19 @@ export const AttendanceCard: React.FC = () => {
                 </button>
 
                 <button
-                  onClick={() => checkIn()}
+                  onClick={handleQuickCheckIn}
                   disabled={isTrackingLocation}
-                  className="w-full py-2 px-4 rounded-xl text-xs font-semibold text-white/80 hover:text-white bg-white/10 hover:bg-white/15 border border-white/10 transition-colors flex items-center justify-center gap-1.5"
+                  className="w-full py-2 px-4 rounded-xl text-xs font-semibold text-white/80 hover:text-white bg-white/10 hover:bg-white/15 border border-white/10 transition-colors flex items-center justify-center gap-1.5 disabled:opacity-75"
                 >
                   <Clock className="w-3.5 h-3.5 text-[#F5C542]" />
-                  <span>Quick 1-Click Check In</span>
+                  <span>{isTrackingLocation ? 'Tracking GPS...' : 'Quick 1-Click Check In'}</span>
                 </button>
               </div>
             ) : !isCheckedOut ? (
               <div className="w-full sm:w-60 flex flex-col gap-2">
                 <button
                   onClick={() => {
+                    setActionError(null);
                     setLocationModalMode('check-out');
                     setIsLocationModalOpen(true);
                   }}
@@ -301,7 +338,7 @@ export const AttendanceCard: React.FC = () => {
                 </button>
 
                 <button
-                  onClick={() => checkOut()}
+                  onClick={handleQuickCheckOut}
                   disabled={isTrackingLocation}
                   className="w-full py-2 px-4 rounded-xl text-xs font-semibold text-white/80 hover:text-white bg-white/10 hover:bg-white/15 border border-white/10 transition-colors flex items-center justify-center gap-1.5 disabled:opacity-75"
                 >
@@ -349,6 +386,7 @@ export const AttendanceCard: React.FC = () => {
         initialLocation={locationModalMode === 'check-out' ? (checkOutLocation || checkInLocation) : checkInLocation}
         employeeName={user?.name || 'Employee'}
         geofenceEnabled={user?.geofenceEnabled}
+        fieldWorkAuthorized={user?.fieldWorkAuthorized}
       />
     </div>
   );

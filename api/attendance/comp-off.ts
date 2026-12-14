@@ -1,0 +1,463 @@
+import type { VercelRequest, VercelResponse } from '@vercel/node';
+import {
+  appendAuditLogInTx,
+  getAdminDb,
+  getClientIp,
+  getIstNowParts,
+  normalizeOptionalEmployeeId,
+  requireVerifiedCaller,
+  sendJson,
+} from '../_lib/firebaseAdmin.js';
+import {
+  MAX_SINGLE_MONEY_PAISE,
+  MONEY_PRECISION_VERSION,
+  MoneyMismatchDiagnostic,
+  allocateCompOffPayoutPaise,
+  fromPaise,
+  readOptionalMoneyPaise,
+} from '../../src/utils/moneyEngine.js';
+import {
+  parseIsoDateParts,
+  parseMonthKey,
+  stripUndefinedDeep,
+} from '../claims/_shared.js';
+
+export type CompOffAction =
+  | 'earn_sunday'
+  | 'reject_sunday'
+  | 'earn_weekly_off'
+  | 'reject_weekly_off'
+  | 'generate_payout';
+
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const DEFAULT_WEEKLY_OFFS = [0, 6];
+const DEFAULT_HOLIDAYS_SET = new Set([
+  '2026-01-01', '2026-01-15', '2026-01-26', '2026-03-04', '2026-04-03',
+  '2026-04-14', '2026-05-01', '2026-08-15', '2026-09-17', '2026-10-02',
+  '2026-10-20', '2026-11-08', '2026-12-25',
+  '2027-01-01', '2027-01-15', '2027-01-26', '2027-03-22', '2027-03-26',
+  '2027-04-14', '2027-05-01', '2027-08-15', '2027-10-02', '2027-10-10',
+  '2027-10-29', '2027-12-25',
+]);
+
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+  if (req.method !== 'POST') {
+    return sendJson(res, 405, { error: 'Method not allowed.' });
+  }
+
+  let caller;
+  try {
+    caller = await requireVerifiedCaller(req, ['admin', 'manager']);
+  } catch (err: any) {
+    return sendJson(res, err?.statusCode || 401, {
+      error: err?.message || 'Forbidden',
+    });
+  }
+
+  const body = (req.body || {}) as Record<string, any>;
+  const action = String(body.action || '').trim() as CompOffAction;
+  const isDecisionAction =
+    action === 'earn_sunday' ||
+    action === 'reject_sunday' ||
+    action === 'earn_weekly_off' ||
+    action === 'reject_weekly_off';
+  if (!isDecisionAction && action !== 'generate_payout') {
+    return sendJson(res, 400, {
+      error: 'Invalid Comp Off action. Expected "earn_sunday", "reject_sunday", "earn_weekly_off", "reject_weekly_off", or "generate_payout".',
+    });
+  }
+
+  if (body.companyId && String(body.companyId).trim() !== caller.companyId) {
+    return sendJson(res, 403, { error: 'Forbidden: cross-company Comp Off access denied.' });
+  }
+
+  const db = getAdminDb();
+  const ist = getIstNowParts();
+  const actorName = String(caller.employeeDoc.fullName || caller.employeeId);
+  const actorLabel = `${actorName} (${caller.employeeId})`;
+  const nowIso = new Date().toISOString();
+
+  if (isDecisionAction) {
+    const isApprove = action === 'earn_sunday' || action === 'earn_weekly_off';
+    const employeeId = String(body.employeeId || '').trim();
+    const date = String(body.date || '').trim();
+    const rejectionReason = String(body.rejectionReason ?? body.reason ?? '').trim().slice(0, 400);
+    const parts = parseIsoDateParts(date);
+
+    if (!employeeId || !parts) {
+      return sendJson(res, 400, { error: 'Valid employeeId and weekly-off date (YYYY-MM-DD) are required.' });
+    }
+    if (date > ist.dateStr) {
+      return sendJson(res, 400, { error: `Cannot process weekly-off attendance for future date (${date}).` });
+    }
+
+    const dow = new Date(Date.UTC(parts.year, parts.month0, parts.day)).getUTCDay();
+    const dayName = WEEKDAY_NAMES[dow] || 'Weekly Off';
+
+    if (employeeId.toUpperCase() === caller.employeeId.toUpperCase()) {
+      return sendJson(res, 403, { error: 'Self-approval or self-rejection of weekly-off attendance is strictly prohibited.' });
+    }
+
+    if (!isApprove && rejectionReason.length < 3) {
+      return sendJson(res, 400, {
+        error: 'Rejection reason (minimum 3 characters) is required when rejecting weekly-off attendance.',
+      });
+    }
+
+    const creditId = `COMP_EARN_${employeeId}_${date}`;
+    const attId = `${employeeId}_${date}`;
+    const empRef = db.doc(`companies/${caller.companyId}/employees/${employeeId}`);
+    const attRef = db.doc(`companies/${caller.companyId}/attendance/${attId}`);
+    const creditRef = db.doc(`companies/${caller.companyId}/comp_off_ledger/${creditId}`);
+    const attSettingsRef = db.doc(`companies/${caller.companyId}/settings/attendance`);
+
+    try {
+      const outcome = await db.runTransaction(async (tx) => {
+        const [empSnap, attSnap, creditSnap, attSettingsSnap] = await Promise.all([
+          tx.get(empRef),
+          tx.get(attRef),
+          tx.get(creditRef),
+          tx.get(attSettingsRef),
+        ]);
+
+        const attSettings = attSettingsSnap.exists ? attSettingsSnap.data() : null;
+        const weeklyOffSet = Array.isArray(attSettings?.weeklyOffDays)
+          ? new Set<number>(
+              attSettings!.weeklyOffDays
+                .map((n: any) => Number(n))
+                .filter((n: number) => Number.isInteger(n) && n >= 0 && n <= 6)
+            )
+          : new Set<number>(DEFAULT_WEEKLY_OFFS);
+        const holidaySet = Array.isArray(attSettings?.holidays)
+          ? new Set<string>(
+              attSettings!.holidays
+                .map((h: any) => (typeof h === 'string' ? h.trim() : String(h?.date || '').trim()))
+                .filter(Boolean)
+            )
+          : DEFAULT_HOLIDAYS_SET;
+
+        if (holidaySet.has(date)) {
+          const err: any = new Error(
+            `Date ${date} is a declared holiday; Comp Off approval applies only to configured weekly-off days.`
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+        if (!weeklyOffSet.has(dow)) {
+          const err: any = new Error(
+            `Date ${date} (${dayName}) is not a configured weekly off for this company.`
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+
+        if (!empSnap.exists) {
+          const err: any = new Error(`Employee ${employeeId} not found in company.`);
+          err.statusCode = 404;
+          throw err;
+        }
+        const empData = empSnap.data()!;
+        const empMgrUpper = String(empData.managerEmployeeId || '').trim().toUpperCase();
+        if (caller.role === 'manager' && empMgrUpper !== caller.employeeId.trim().toUpperCase()) {
+          const err: any = new Error('Forbidden: Employee does not report to you.');
+          err.statusCode = 403;
+          throw err;
+        }
+
+        const joiningDate = String(empData.joiningDate || '').trim();
+        if (joiningDate && date < joiningDate) {
+          const err: any = new Error(
+            `Cannot process weekly-off attendance on ${date} prior to employee joining date (${joiningDate}).`
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+        const relievingDate = String(empData.relievingDate || '').trim();
+        if (relievingDate && date > relievingDate) {
+          const err: any = new Error(
+            `Cannot process weekly-off attendance on ${date} after employee relieving date (${relievingDate}).`
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+
+        if (creditSnap.exists) {
+          const existingStatus = String(creditSnap.data()?.status || 'processed');
+          const err: any = new Error(
+            `Duplicate weekly-off Comp Off decision prevented: record for ${employeeId} on ${dayName} ${date} is already ${existingStatus}.`
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+
+        if (!attSnap.exists) {
+          const err: any = new Error(
+            `No attendance record found for ${employeeId} on ${dayName} ${date}.`
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+        const attData = attSnap.data()!;
+        const checkInStr = String(attData.checkIn || '').trim();
+        const checkOutStr = String(attData.checkOut || '').trim();
+        if (
+          attData.status !== 'Present' ||
+          !checkInStr ||
+          !checkOutStr ||
+          checkOutStr === '-' ||
+          Boolean(attData.isIncomplete)
+        ) {
+          const err: any = new Error(
+            `Weekly-off attendance on ${date} must have "Present" status and verified check-in and check-out punches (found status="${String(attData.status || 'none')}").`
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const creditDoc = stripUndefinedDeep({
+          id: creditId,
+          companyId: caller.companyId,
+          employeeId,
+          employeeName: String(empData.fullName || employeeId),
+          managerEmployeeId: normalizeOptionalEmployeeId(empData.managerEmployeeId),
+          earnedDate: date,
+          dayName,
+          weeklyOffDay: dow,
+          attendanceId: attId,
+          status: isApprove ? 'Available' : 'Rejected',
+          approvedBy: actorLabel,
+          ...(isApprove
+            ? {}
+            : {
+                rejectedBy: actorLabel,
+                rejectionReason,
+                rejectedAt: nowIso,
+              }),
+          createdAt: nowIso,
+        });
+
+        tx.create(creditRef, creditDoc);
+
+        appendAuditLogInTx(tx, db, {
+          companyId: caller.companyId,
+          actorEmployeeId: caller.employeeId,
+          actorRole: caller.role,
+          action: isApprove ? 'COMP_OFF_CREDIT_EARNED' : 'COMP_OFF_CREDIT_REJECTED',
+          targetType: 'comp_off_ledger',
+          targetId: creditId,
+          ipAddress: getClientIp(req),
+          before: { attendanceStatus: attData.status, creditStatus: null },
+          after: { creditStatus: creditDoc.status, earnedDate: date },
+          details: {
+            employeeId,
+            earnedDate: date,
+            dayName,
+            attendanceId: attId,
+            ...(isApprove ? {} : { rejectionReason }),
+          },
+        });
+
+        return { credit: creditDoc };
+      });
+
+      return sendJson(res, 200, { success: true, credit: outcome.credit });
+    } catch (err: any) {
+      return sendJson(res, err?.statusCode || 500, {
+        error: err?.message || 'Failed to process weekly-off Comp Off decision.',
+      });
+    }
+  }
+
+  // action === 'generate_payout' (Company Admin only)
+  if (caller.role !== 'admin') {
+    return sendJson(res, 403, { error: 'Forbidden: Only Company Admin can generate Comp Off payouts.' });
+  }
+
+  const employeeId = String(body.employeeId || '').trim();
+  const monthKey = String(body.monthKey || '').trim();
+  const remarks = String(body.remarks || '').trim().slice(0, 400);
+  const parsedMonth = parseMonthKey(monthKey);
+
+  if (!employeeId || !parsedMonth) {
+    return sendJson(res, 400, { error: 'Valid employeeId and monthKey (YYYY-MM) are required.' });
+  }
+  if (employeeId.toUpperCase() === caller.employeeId.toUpperCase()) {
+    return sendJson(res, 403, { error: 'Self-transaction restricted: Administrators cannot generate Comp Off payouts for themselves.' });
+  }
+  const currentMonthKey = ist.dateStr.slice(0, 7);
+  if (monthKey > currentMonthKey) {
+    return sendJson(res, 400, {
+      error: `Cannot generate Comp Off payout for future month (${monthKey}).`,
+    });
+  }
+
+  const payoutId = `COMP_PAY_${monthKey}_${employeeId}`;
+  const empRef = db.doc(`companies/${caller.companyId}/employees/${employeeId}`);
+  const payoutRef = db.doc(`companies/${caller.companyId}/comp_off_payouts/${payoutId}`);
+
+  try {
+    const outcome = await db.runTransaction(async (tx) => {
+      const [empSnap, payoutSnap, ledgerSnap] = await Promise.all([
+        tx.get(empRef),
+        tx.get(payoutRef),
+        tx.get(
+          db
+            .collection(`companies/${caller.companyId}/comp_off_ledger`)
+            .where('employeeId', '==', employeeId)
+        ),
+      ]);
+
+      if (!empSnap.exists) {
+        const err: any = new Error(`Employee ${employeeId} not found in company.`);
+        err.statusCode = 404;
+        throw err;
+      }
+      const empData = empSnap.data()!;
+
+      if (payoutSnap.exists) {
+        const err: any = new Error(
+          `Duplicate Comp Off payout prevented: month-end payout for ${employeeId} (${monthKey}) already exists.`
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const mismatchDiagnostics: MoneyMismatchDiagnostic[] = [];
+      let grossPaise: number | undefined;
+      try {
+        grossPaise = readOptionalMoneyPaise(empData, 'grossSalaryPaise', 'grossSalary', {
+          contextLabel: `employee:${employeeId}`,
+          maxPaise: MAX_SINGLE_MONEY_PAISE,
+          onMismatch: (diag) => mismatchDiagnostics.push(diag),
+        });
+      } catch (salErr: any) {
+        const err: any = new Error(
+          `Employee ${employeeId} has an invalid monthly grossSalary configuration: ${salErr?.message || 'Corrupt salary value.'}`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+
+      if (grossPaise === undefined || grossPaise <= 0) {
+        const err: any = new Error(
+          `Employee ${employeeId} does not have an actual monthly grossSalary configured. Configure grossSalary in Employee Management before generating Comp Off payout.`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const monthEndCutoff = `${monthKey}-31`;
+      const eligibleCredits = ledgerSnap.docs
+        .map((d) => ({ ref: d.ref, data: d.data() }))
+        .filter(
+          (entry) =>
+            entry.data.status === 'Available' &&
+            !entry.data.usedLeaveRequestId &&
+            !entry.data.payoutId &&
+            String(entry.data.earnedDate || '') <= monthEndCutoff
+        )
+        .sort(
+          (a, b) =>
+            String(a.data.earnedDate || '').localeCompare(String(b.data.earnedDate || '')) ||
+            String(a.data.id || '').localeCompare(String(b.data.id || ''))
+        );
+
+      if (eligibleCredits.length === 0) {
+        const err: any = new Error(
+          `No unused Available Comp Off credits found for ${employeeId} on or before ${monthKey}.`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const alloc = allocateCompOffPayoutPaise(grossPaise, eligibleCredits.length);
+      const perDayRatePaise = alloc.nominalPerDayPaise;
+      const perDayRate = fromPaise(perDayRatePaise);
+      const totalPayoutPaise = alloc.totalPayoutPaise;
+      const totalPayoutAmount = fromPaise(totalPayoutPaise);
+
+      const creditIds: string[] = [];
+      for (let i = 0; i < eligibleCredits.length; i++) {
+        const entry = eligibleCredits[i];
+        const creditPaidPaise = alloc.perCreditPaiseList[i] ?? alloc.basePerCreditPaise;
+        creditIds.push(entry.data.id);
+        tx.update(entry.ref, {
+          status: 'Paid',
+          payoutId,
+          payoutMonthKey: monthKey,
+          paidAmount: fromPaise(creditPaidPaise),
+          paidAmountPaise: creditPaidPaise,
+          paidAt: nowIso,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
+        });
+      }
+
+      const payoutDoc = stripUndefinedDeep({
+        id: payoutId,
+        companyId: caller.companyId,
+        employeeId,
+        employeeName: String(empData.fullName || employeeId),
+        managerEmployeeId: normalizeOptionalEmployeeId(empData.managerEmployeeId),
+        monthKey,
+        grossSalary: fromPaise(grossPaise),
+        grossSalaryPaise: grossPaise,
+        perDayRate,
+        perDayRatePaise,
+        creditsPaidCount: eligibleCredits.length,
+        creditIds,
+        totalPayoutAmount,
+        totalPayoutPaise,
+        perCreditPaiseList: alloc.perCreditPaiseList,
+        moneyPrecisionVersion: MONEY_PRECISION_VERSION,
+        remarks:
+          remarks ||
+          `Month-end payout for ${eligibleCredits.length} unused Comp Off credit(s) @ ₹${perDayRate.toFixed(2)}/day (gross ÷ 30${alloc.remainderPaise > 0 ? ', aggregate rounding applied' : ''})`,
+        generatedBy: actorLabel,
+        generatedAt: nowIso,
+      });
+
+      tx.create(payoutRef, payoutDoc);
+
+      appendAuditLogInTx(tx, db, {
+        companyId: caller.companyId,
+        actorEmployeeId: caller.employeeId,
+        actorRole: 'admin',
+        action: 'COMP_OFF_PAYOUT_GENERATED',
+        targetType: 'comp_off_payout',
+        targetId: payoutId,
+        ipAddress: getClientIp(req),
+        before: { availableCreditsCount: eligibleCredits.length, creditStatus: 'Available' },
+        after: {
+          creditsPaidCount: eligibleCredits.length,
+          creditStatus: 'Paid',
+          totalPayoutAmount,
+          totalPayoutPaise,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
+        },
+        details: {
+          employeeId,
+          monthKey,
+          grossSalary: fromPaise(grossPaise),
+          grossSalaryPaise: grossPaise,
+          perDayRate,
+          perDayRatePaise,
+          creditsPaidCount: eligibleCredits.length,
+          creditIds,
+          totalPayoutAmount,
+          totalPayoutPaise,
+          perCreditPaiseList: alloc.perCreditPaiseList,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
+          ...(mismatchDiagnostics.length > 0 ? { moneyMismatchDiagnostics: mismatchDiagnostics } : {}),
+        },
+      });
+
+      return { payout: payoutDoc };
+    });
+
+    return sendJson(res, 200, { success: true, payout: outcome.payout });
+  } catch (err: any) {
+    return sendJson(res, err?.statusCode || 500, {
+      error: err?.message || 'Failed to generate Comp Off payout.',
+    });
+  }
+}

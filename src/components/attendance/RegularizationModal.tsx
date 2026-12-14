@@ -33,8 +33,10 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
   const [category, setCategory] = useState<RegularizationRequest['category']>('Biometric Device Glitch');
   const [reason, setReason] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   React.useEffect(() => {
+    setSubmitError(null);
     if (defaultDate) {
       setDate(defaultDate);
     }
@@ -42,13 +44,14 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!reason.trim()) return;
 
+    setSubmitError(null);
     setIsSubmitting(true);
-    setTimeout(() => {
-      applyRegularization({
+    try {
+      await applyRegularization({
         employeeId: user?.employeeId || '',
         employeeName: user?.name || 'Staff Member',
         department: user?.department || 'Mechanical & Mass Calibration',
@@ -61,10 +64,13 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
         reason,
       });
 
-      setIsSubmitting(false);
       setReason('');
       onClose();
-    }, 300);
+    } catch (err: any) {
+      setSubmitError(err?.message || 'Unable to submit regularization request.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -186,6 +192,13 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
               className="w-full px-3.5 py-2.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm text-[#172033] focus:outline-none focus:border-[#3D78C5]"
             />
           </div>
+
+          {submitError && (
+            <div className="p-3 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2 text-xs text-red-700">
+              <AlertTriangle className="w-4 h-4 text-red-500 flex-shrink-0 mt-0.5" />
+              <span className="font-semibold">{submitError}</span>
+            </div>
+          )}
 
           <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#E4EAF1]">
             <button

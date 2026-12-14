@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   User,
   Clock,
@@ -23,42 +23,157 @@ import { useAuth } from '../context/AuthContext';
 import { useAttendance } from '../context/AttendanceContext';
 import { useClaims } from '../context/ClaimsContext';
 import { dbService } from '../services/dbService';
-import { DatabaseConfigModal } from '../components/common/DatabaseConfigModal';
+import { CompanyHolidayConfig } from '../types';
+import { DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
+import { DEFAULT_WEEKLY_OFF_DAYS } from '../utils/dateUtils';
 
 export const SettingsPage: React.FC = () => {
-  const { user, role, updateUserProfile } = useAuth();
-  const { addNotification, employees, leaveRequests, attendanceHistory, regularizationRequests } = useAttendance();
-  const { companyId, entitlement, claimsEnabled, updatePackageEntitlement } = useClaims();
+  const { user, role, companyId: authCompanyId, changeOwnPassword } = useAuth();
+  const { addNotification, employees, leaveRequests, attendanceHistory, regularizationRequests, refreshAttendanceSettings } = useAttendance();
+  const { companyId, entitlement, claimsEnabled } = useClaims();
 
-  const [activeTab, setActiveTab] = useState<'profile' | 'attendance' | 'notifications' | 'security' | 'appearance' | 'database' | 'package'>('attendance');
-  const [isDbModalOpen, setIsDbModalOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<'profile' | 'attendance' | 'notifications' | 'security' | 'appearance' | 'database' | 'package'>('profile');
   const [testResult, setTestResult] = useState<{ running: boolean; success?: boolean; message?: string } | null>(null);
+  const [currentPwd, setCurrentPwd] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+  const [pwdStatus, setPwdStatus] = useState<{ error?: string; success?: string; busy?: boolean } | null>(null);
 
   const dbStatus = dbService.getStatus();
 
   const handleTestDb = async () => {
     setTestResult({ running: true });
     try {
-      const res = await dbService.testConnection();
+      const res = await dbService.testConnection(
+        authCompanyId && user?.employeeId
+          ? { companyId: authCompanyId, role, employeeId: user.employeeId }
+          : undefined
+      );
       setTestResult({ running: false, success: res.success, message: res.message });
     } catch (err: any) {
       setTestResult({ running: false, success: false, message: err?.message || 'Connection test failed.' });
     }
   };
 
-  // Form states
+  const handlePasswordUpdate = async () => {
+    setPwdStatus({ busy: true });
+    try {
+      await changeOwnPassword(currentPwd, newPwd);
+      setCurrentPwd('');
+      setNewPwd('');
+      setPwdStatus({ success: 'Password updated securely via Firebase Auth.' });
+      addNotification('Password Updated', 'Your account password was changed.', 'system');
+    } catch (err: any) {
+      setPwdStatus({ error: err?.message || 'Unable to update password.' });
+    }
+  };
+
+  // Form states (company attendance policy loaded from companies/{companyId}/settings/attendance)
   const [gracePeriod, setGracePeriod] = useState('10');
   const [geofenceRadius, setGeofenceRadius] = useState('2000');
   const [autoCheckout, setAutoCheckout] = useState(true);
+  const [weeklyOffDays, setWeeklyOffDays] = useState<number[]>(DEFAULT_WEEKLY_OFF_DAYS);
+  const [holidays, setHolidays] = useState<CompanyHolidayConfig[]>(DEFAULT_COMPANY_HOLIDAYS);
+  const [newHolidayDate, setNewHolidayDate] = useState('');
+  const [newHolidayName, setNewHolidayName] = useState('');
+  const [newHolidayType, setNewHolidayType] = useState<'National' | 'Regional' | 'Company'>('Company');
   const [soundAlerts, setSoundAlerts] = useState(true);
   const [emailDigest, setEmailDigest] = useState(true);
   const [shiftStart, setShiftStart] = useState('09:00');
   const [shiftEnd, setShiftEnd] = useState('17:30');
-  const [twoFactorAuth, setTwoFactorAuth] = useState(true);
   const [timeFormat, setTimeFormat] = useState('12h');
+  const [settingsLoading, setSettingsLoading] = useState(false);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsFeedback, setSettingsFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
-  const handleSave = () => {
-    addNotification('Settings Saved', 'Your system preferences were updated successfully.', 'system');
+  const effectiveCompanyId = authCompanyId || companyId;
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!effectiveCompanyId) return;
+    setSettingsLoading(true);
+    dbService
+      .getAttendanceSettings(effectiveCompanyId)
+      .then((loaded) => {
+        if (cancelled || !loaded) return;
+        setShiftStart(loaded.shiftStart);
+        setShiftEnd(loaded.shiftEnd);
+        setGracePeriod(String(loaded.gracePeriodMinutes));
+        setGeofenceRadius(String(loaded.geofenceRadiusMeters));
+        setAutoCheckout(loaded.autoCheckout);
+        setWeeklyOffDays(loaded.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS);
+        setHolidays(loaded.holidays ?? DEFAULT_COMPANY_HOLIDAYS);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.warn('Unable to load company attendance settings:', err);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setSettingsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveCompanyId]);
+
+  const handleSave = async () => {
+    setSettingsFeedback(null);
+    if (activeTab === 'attendance' || role === 'admin') {
+      if (role !== 'admin') {
+        setSettingsFeedback({
+          type: 'error',
+          message: 'Only Company Admins can update company-wide attendance policies.',
+        });
+        return;
+      }
+      const graceNum = Number(gracePeriod);
+      const radiusNum = Number(geofenceRadius);
+      if (!Number.isFinite(graceNum) || graceNum < 0 || graceNum > 180) {
+        setSettingsFeedback({ type: 'error', message: 'Grace period must be between 0 and 180 minutes.' });
+        return;
+      }
+      if (!Number.isFinite(radiusNum) || radiusNum < 50 || radiusNum > 50000) {
+        setSettingsFeedback({ type: 'error', message: 'Geofence radius must be between 50 and 50,000 meters.' });
+        return;
+      }
+      setSettingsSaving(true);
+      try {
+        await dbService.saveAttendanceSettings(effectiveCompanyId, {
+          shiftStart,
+          shiftEnd,
+          gracePeriodMinutes: Math.round(graceNum),
+          geofenceRadiusMeters: Math.round(radiusNum),
+          autoCheckout,
+          weeklyOffDays: [...weeklyOffDays].sort((a, b) => a - b),
+          holidays: [...holidays].sort((a, b) => a.date.localeCompare(b.date)),
+          updatedBy: user?.employeeId || 'admin',
+        });
+        await refreshAttendanceSettings();
+        setSettingsFeedback({
+          type: 'success',
+          message: 'Company attendance settings, weekly offs, and holidays saved to Firestore.',
+        });
+        addNotification(
+          'Attendance Policy Saved',
+          'Company shift window, grace period, and geofence radius persisted to Firestore.',
+          'system'
+        );
+      } catch (err: any) {
+        setSettingsFeedback({
+          type: 'error',
+          message: err?.message || 'Unable to save attendance settings to Firestore.',
+        });
+      } finally {
+        setSettingsSaving(false);
+      }
+      return;
+    }
+
+    setSettingsFeedback({
+      type: 'success',
+      message: 'Your personal preferences were updated for this session.',
+    });
+    addNotification('Settings Saved', 'Your preferences were updated successfully.', 'system');
   };
 
   return (
@@ -78,8 +193,9 @@ export const SettingsPage: React.FC = () => {
         </div>
 
         <button
-          onClick={handleSave}
-          className="px-5 py-3 rounded-2xl font-extrabold text-xs sm:text-sm text-white bg-[#123B66] hover:bg-[#1b4e82] shadow-soft-xs transition-colors flex items-center justify-center gap-2 self-start sm:self-auto"
+          onClick={() => void handleSave()}
+          disabled={settingsSaving}
+          className="px-5 py-3 rounded-2xl font-extrabold text-xs sm:text-sm text-white bg-[#123B66] hover:bg-[#1b4e82] shadow-soft-xs transition-colors flex items-center justify-center gap-2 self-start sm:self-auto disabled:opacity-50"
         >
           <Save className="w-4 h-4 text-[#F5C542]" />
           <span>Save Changes</span>
@@ -92,13 +208,17 @@ export const SettingsPage: React.FC = () => {
         <div className="lg:col-span-3 bg-white rounded-3xl p-3 border border-[#E4EAF1] shadow-soft-xs space-y-1">
           {[
             { id: 'profile' as const, label: 'Profile Settings', icon: User },
-            { id: 'attendance' as const, label: 'Attendance Settings', icon: Clock },
+            ...(role === 'admin'
+              ? [{ id: 'attendance' as const, label: 'Attendance Settings', icon: Clock }]
+              : []),
             { id: 'notifications' as const, label: 'Notification Settings', icon: Bell },
             { id: 'security' as const, label: 'Security & Auth', icon: Shield },
             { id: 'appearance' as const, label: 'Appearance', icon: Palette },
-            { id: 'database' as const, label: 'Database & Sync', icon: Database },
             ...(role === 'admin'
-              ? [{ id: 'package' as const, label: 'Package & Modules', icon: Receipt }]
+              ? [
+                  { id: 'database' as const, label: 'Database & Sync', icon: Database },
+                  { id: 'package' as const, label: 'Package & Modules', icon: Receipt },
+                ]
               : []),
           ].map((item) => {
             const Icon = item.icon;
@@ -174,9 +294,17 @@ export const SettingsPage: React.FC = () => {
           {/* Attendance Settings */}
           {activeTab === 'attendance' && (
             <div className="space-y-6">
-              <h3 className="font-extrabold text-[#172033] text-lg pb-3 border-b border-[#E4EAF1]">
-                Attendance & Shift Policies
+              <h3 className="font-extrabold text-[#172033] text-lg pb-3 border-b border-[#E4EAF1] flex items-center justify-between">
+                <span>Attendance & Shift Policies</span>
+                {settingsLoading && (
+                  <span className="text-[11px] font-semibold text-[#667085]">Loading saved policy...</span>
+                )}
               </h3>
+              {role !== 'admin' && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 font-medium">
+                  View-only: company attendance thresholds are managed centrally by Company Admin.
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -186,8 +314,9 @@ export const SettingsPage: React.FC = () => {
                   <input
                     type="time"
                     value={shiftStart}
+                    disabled={role !== 'admin'}
                     onChange={(e) => setShiftStart(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5]"
+                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
                   />
                 </div>
 
@@ -198,8 +327,9 @@ export const SettingsPage: React.FC = () => {
                   <input
                     type="time"
                     value={shiftEnd}
+                    disabled={role !== 'admin'}
                     onChange={(e) => setShiftEnd(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5]"
+                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
                   />
                 </div>
 
@@ -210,11 +340,12 @@ export const SettingsPage: React.FC = () => {
                   <input
                     type="number"
                     value={gracePeriod}
+                    disabled={role !== 'admin'}
                     onChange={(e) => setGracePeriod(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5]"
+                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
                   />
                   <p className="text-[11px] text-[#667085] mt-1">
-                    Check-in after 10 mins (past 09:10 AM) automatically marks Half Day Leave.
+                    Check-in after grace cutoff ({gracePeriod || 10} mins past {shiftStart}) marks Half Day Leave.
                   </p>
                 </div>
 
@@ -225,11 +356,12 @@ export const SettingsPage: React.FC = () => {
                   <input
                     type="number"
                     value={geofenceRadius}
+                    disabled={role !== 'admin'}
                     onChange={(e) => setGeofenceRadius(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5]"
+                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
                   />
                   <p className="text-[11px] text-[#667085] mt-1">
-                    Mobile app permits check-in within this GPS radius.
+                    Mobile & browser check-in enforces this HQ geofence radius.
                   </p>
                 </div>
               </div>
@@ -247,10 +379,160 @@ export const SettingsPage: React.FC = () => {
                   <input
                     type="checkbox"
                     checked={autoCheckout}
+                    disabled={role !== 'admin'}
                     onChange={(e) => setAutoCheckout(e.target.checked)}
-                    className="w-5 h-5 rounded text-[#3D78C5] focus:ring-[#3D78C5]"
+                    className="w-5 h-5 rounded text-[#3D78C5] focus:ring-[#3D78C5] disabled:opacity-60"
                   />
                 </label>
+              </div>
+
+              {/* D4: Configurable Weekly Off Days */}
+              <div className="pt-4 border-t border-[#E4EAF1] space-y-3">
+                <div>
+                  <span className="text-xs font-bold text-[#172033] block">
+                    Configured Weekly Off Days
+                  </span>
+                  <span className="text-[11px] text-[#667085]">
+                    Applies across attendance calendars, leave working-day checks, payable days, and site allowance eligibility.
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {[
+                    { dow: 0, label: 'Sunday' },
+                    { dow: 1, label: 'Monday' },
+                    { dow: 2, label: 'Tuesday' },
+                    { dow: 3, label: 'Wednesday' },
+                    { dow: 4, label: 'Thursday' },
+                    { dow: 5, label: 'Friday' },
+                    { dow: 6, label: 'Saturday' },
+                  ].map((d) => {
+                    const active = weeklyOffDays.includes(d.dow);
+                    return (
+                      <button
+                        key={d.dow}
+                        type="button"
+                        disabled={role !== 'admin'}
+                        onClick={() =>
+                          setWeeklyOffDays((prev) =>
+                            prev.includes(d.dow)
+                              ? prev.filter((x) => x !== d.dow)
+                              : [...prev, d.dow].sort((a, b) => a - b)
+                          )
+                        }
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors disabled:opacity-60 ${
+                          active
+                            ? 'bg-[#123B66] text-white border-[#123B66]'
+                            : 'bg-white text-[#667085] border-[#E4EAF1] hover:bg-[#F8FAFC]'
+                        }`}
+                      >
+                        {d.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* D4: Configurable Company Holidays (2026, 2027 & Future Years) */}
+              <div className="pt-4 border-t border-[#E4EAF1] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-bold text-[#172033] block">
+                      Company Holidays Calendar ({holidays.length} configured)
+                    </span>
+                    <span className="text-[11px] text-[#667085]">
+                      Supports 2026, 2027 and any future year cleanly without hardcoded lockouts.
+                    </span>
+                  </div>
+                  {role === 'admin' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const existingDates = new Set(holidays.map((h) => h.date));
+                        const merged = [...holidays];
+                        for (const defH of DEFAULT_COMPANY_HOLIDAYS) {
+                          if (!existingDates.has(defH.date)) merged.push(defH);
+                        }
+                        setHolidays(merged.sort((a, b) => a.date.localeCompare(b.date)));
+                      }}
+                      className="px-3 py-1.5 rounded-xl text-[11px] font-bold text-[#123B66] bg-[#EAF2FB] hover:bg-[#d8e8fa] border border-[#CBE0F7]"
+                    >
+                      + Merge Default 2026–2027 Holidays
+                    </button>
+                  )}
+                </div>
+
+                {role === 'admin' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
+                    <input
+                      type="date"
+                      value={newHolidayDate}
+                      onChange={(e) => setNewHolidayDate(e.target.value)}
+                      className="px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-mono"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Holiday name (e.g. Pongal 2027)"
+                      value={newHolidayName}
+                      onChange={(e) => setNewHolidayName(e.target.value)}
+                      className="sm:col-span-2 px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl"
+                    />
+                    <div className="flex gap-2">
+                      <select
+                        value={newHolidayType}
+                        onChange={(e) => setNewHolidayType(e.target.value as any)}
+                        className="flex-1 px-2 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-semibold"
+                      >
+                        <option value="National">National</option>
+                        <option value="Regional">Regional</option>
+                        <option value="Company">Company</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!/^\d{4}-\d{2}-\d{2}$/.test(newHolidayDate) || !newHolidayName.trim()) return;
+                          setHolidays((prev) =>
+                            [
+                              ...prev.filter((h) => h.date !== newHolidayDate),
+                              { date: newHolidayDate, name: newHolidayName.trim(), type: newHolidayType },
+                            ].sort((a, b) => a.date.localeCompare(b.date))
+                          );
+                          setNewHolidayDate('');
+                          setNewHolidayName('');
+                        }}
+                        className="px-3 py-2 rounded-xl font-bold text-white bg-[#123B66] hover:bg-[#194c80]"
+                      >
+                        Add
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="max-h-56 overflow-y-auto border border-[#E4EAF1] rounded-2xl divide-y divide-[#E4EAF1]/70 bg-[#F8FAFC] text-xs">
+                  {holidays.length === 0 ? (
+                    <div className="p-3 text-center text-[#667085]">No holidays configured.</div>
+                  ) : (
+                    holidays.map((h) => (
+                      <div key={h.date} className="px-3.5 py-2 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span className="font-mono font-bold text-[#123B66]">{h.date}</span>
+                          <span className="font-semibold text-[#172033] truncate">{h.name}</span>
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-white border border-[#E4EAF1] text-[#667085]">
+                            {h.type}
+                          </span>
+                        </div>
+                        {role === 'admin' && (
+                          <button
+                            type="button"
+                            onClick={() => setHolidays((prev) => prev.filter((x) => x.date !== h.date))}
+                            className="text-[11px] font-bold text-red-600 hover:underline shrink-0"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -325,22 +607,14 @@ export const SettingsPage: React.FC = () => {
               <div className="space-y-4">
                 <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center justify-between">
                   <div>
-                    <span className="text-xs font-bold text-[#172033] block">Two-Factor Authentication (2FA)</span>
-                    <span className="text-xs text-[#667085]">Secured via Authenticator App & SMS OTP</span>
+                    <span className="text-xs font-bold text-[#172033] block">Session & Role Verification</span>
+                    <span className="text-xs text-[#667085]">
+                      Secured via Firebase Authentication ID Tokens & server-enforced Custom Claims
+                    </span>
                   </div>
                   <span className="text-xs font-bold px-3 py-1 rounded-full bg-emerald-50 text-emerald-700">
-                    Enabled
+                    Active
                   </span>
-                </div>
-
-                <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center justify-between">
-                  <div>
-                    <span className="text-xs font-bold text-[#172033] block">Biometric Hardware Passkey</span>
-                    <span className="text-xs text-[#667085]">TouchID / Windows Hello device registration</span>
-                  </div>
-                  <button className="text-xs font-bold text-[#3D78C5] hover:underline">
-                    Manage Passkeys
-                  </button>
                 </div>
 
                 <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
@@ -348,20 +622,32 @@ export const SettingsPage: React.FC = () => {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <input
                       type="password"
+                      value={currentPwd}
+                      onChange={(e) => setCurrentPwd(e.target.value)}
                       placeholder="Current password"
                       className="px-3 py-2 bg-white border border-[#E4EAF1] rounded-xl text-xs"
                     />
                     <input
                       type="password"
-                      placeholder="New strong password"
+                      value={newPwd}
+                      onChange={(e) => setNewPwd(e.target.value)}
+                      placeholder="New strong password (min 8 chars)"
                       className="px-3 py-2 bg-white border border-[#E4EAF1] rounded-xl text-xs"
                     />
                   </div>
+                  {pwdStatus?.error && (
+                    <p className="text-xs text-red-600 font-semibold mt-2">{pwdStatus.error}</p>
+                  )}
+                  {pwdStatus?.success && (
+                    <p className="text-xs text-emerald-700 font-semibold mt-2">{pwdStatus.success}</p>
+                  )}
                   <button
-                    onClick={() => alert('Password updated')}
-                    className="mt-3 px-4 py-1.5 rounded-xl bg-[#123B66] text-white text-xs font-bold"
+                    type="button"
+                    disabled={pwdStatus?.busy || !currentPwd || newPwd.length < 8}
+                    onClick={() => void handlePasswordUpdate()}
+                    className="mt-3 px-4 py-1.5 rounded-xl bg-[#123B66] text-white text-xs font-bold disabled:opacity-50"
                   >
-                    Update Password
+                    {pwdStatus?.busy ? 'Updating...' : 'Update Password'}
                   </button>
                 </div>
               </div>
@@ -423,8 +709,8 @@ export const SettingsPage: React.FC = () => {
             </div>
           )}
 
-          {/* Database & Sync Settings */}
-          {activeTab === 'database' && (
+          {/* Database & Sync Settings (Admin Only - Read-Only Security Status) */}
+          {activeTab === 'database' && role === 'admin' && (
             <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#E4EAF1]">
                 <div>
@@ -432,17 +718,13 @@ export const SettingsPage: React.FC = () => {
                     Cloud Database & Multi-Device Sync
                   </h3>
                   <p className="text-xs text-[#667085] mt-0.5">
-                    Real-time synchronization across laptops using Firebase Firestore and cloud storage.
+                    Real-time synchronization via tenant-isolated Firebase Firestore. Client database overrides are disabled for security.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setIsDbModalOpen(true)}
-                  className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-[#123B66] hover:bg-[#1a4a7f] transition-colors flex items-center gap-1.5 self-start sm:self-auto shadow-soft-xs"
-                >
-                  <Database className="w-4 h-4 text-[#F5C542]" />
-                  <span>Configure Database</span>
-                </button>
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 self-start sm:self-auto">
+                  <Lock className="w-3.5 h-3.5" />
+                  Config Managed by Server Env
+                </span>
               </div>
 
               {/* Status Card */}
@@ -536,7 +818,7 @@ export const SettingsPage: React.FC = () => {
             </div>
           )}
 
-          {/* Package & Modules Entitlement (Admin Only) */}
+          {/* Package & Modules Entitlement (Read-Only for Company Admin; Platform Managed) */}
           {activeTab === 'package' && role === 'admin' && (
             <div className="space-y-6">
               <div className="pb-3 border-b border-[#E4EAF1]">
@@ -544,18 +826,16 @@ export const SettingsPage: React.FC = () => {
                   Company Package & Feature Entitlement
                 </h3>
                 <p className="text-xs text-[#667085] mt-0.5">
-                  Control whether the optional Claims & Reimbursement module is active for Company ID: <strong className="text-[#123B66]">{companyId}</strong>.
+                  Subscription tier for Company ID: <strong className="text-[#123B66]">{companyId}</strong>. Package entitlements are locked and managed centrally by Aten Systems Platform Billing.
                 </p>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <button
-                  type="button"
-                  onClick={() => updatePackageEntitlement('HRMS Standard')}
-                  className={`p-5 rounded-2xl border text-left transition-all ${
+                <div
+                  className={`p-5 rounded-2xl border text-left ${
                     !claimsEnabled
                       ? 'border-[#123B66] bg-[#EAF2FB] ring-2 ring-[#123B66]/20'
-                      : 'border-[#E4EAF1] bg-[#F8FAFC] hover:bg-white'
+                      : 'border-[#E4EAF1] bg-[#F8FAFC] opacity-75'
                   }`}
                 >
                   <div className="flex items-center justify-between mb-2">
@@ -569,15 +849,13 @@ export const SettingsPage: React.FC = () => {
                   <p className="text-xs text-[#667085] leading-relaxed">
                     Core attendance, GPS geofencing, leave management, regularizations, and salary attendance reports. Claims module hidden & locked.
                   </p>
-                </button>
+                </div>
 
-                <button
-                  type="button"
-                  onClick={() => updatePackageEntitlement('HRMS + Claims')}
-                  className={`p-5 rounded-2xl border text-left transition-all ${
+                <div
+                  className={`p-5 rounded-2xl border text-left ${
                     claimsEnabled
                       ? 'border-[#123B66] bg-[#EAF2FB] ring-2 ring-[#123B66]/20'
-                      : 'border-[#E4EAF1] bg-[#F8FAFC] hover:bg-white'
+                      : 'border-[#E4EAF1] bg-[#F8FAFC] opacity-75'
                   }`}
                 >
                   <div className="flex items-center justify-between mb-2">
@@ -594,32 +872,44 @@ export const SettingsPage: React.FC = () => {
                   <p className="text-xs text-[#667085] leading-relaxed">
                     Full HRMS suite plus Monthly Expense Claims, Site Advances, Automatic Site Allowance, Multi-tier Approvals, Payments & Excel Reports.
                   </p>
-                </button>
+                </div>
               </div>
 
-              <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs text-[#667085]">
-                Last updated by <strong className="text-[#172033]">{entitlement.updatedBy}</strong> •{' '}
-                <span className="font-mono">{new Date(entitlement.updatedAt).toLocaleString()}</span>
+              <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs text-[#667085] flex items-center justify-between gap-3">
+                <span>
+                  Last updated by <strong className="text-[#172033]">{entitlement.updatedBy}</strong> •{' '}
+                  <span className="font-mono">{new Date(entitlement.updatedAt).toLocaleString()}</span>
+                </span>
+                <span className="inline-flex items-center gap-1 font-bold text-[#123B66]">
+                  <Lock className="w-3.5 h-3.5" /> Read-Only
+                </span>
               </div>
+            </div>
+          )}
+
+          {settingsFeedback && (
+            <div
+              className={`mt-5 p-3 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2 ${
+                settingsFeedback.type === 'error'
+                  ? 'bg-red-50 border-red-200 text-red-700'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              }`}
+            >
+              <span>{settingsFeedback.message}</span>
             </div>
           )}
 
           <div className="pt-6 mt-6 border-t border-[#E4EAF1] flex justify-end">
             <button
-              onClick={handleSave}
-              className="px-6 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#1a4a7f] transition-colors"
+              onClick={() => void handleSave()}
+              disabled={settingsSaving}
+              className="px-6 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#1a4a7f] transition-colors disabled:opacity-50"
             >
-              Save Section Preferences
+              {settingsSaving ? 'Saving...' : 'Save Section Preferences'}
             </button>
           </div>
         </div>
       </div>
-
-      {/* Cloud Database Connection Settings Modal */}
-      <DatabaseConfigModal
-        isOpen={isDbModalOpen}
-        onClose={() => setIsDbModalOpen(false)}
-      />
     </div>
   );
 };

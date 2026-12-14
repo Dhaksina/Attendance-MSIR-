@@ -14,10 +14,10 @@ export const buildDefaultEntitlement = (
 ): CompanyEntitlement => ({
   companyId,
   companyName: DEFAULT_COMPANY_NAME,
-  packageType: 'HRMS + Claims',
-  claimsEnabled: true,
+  packageType: 'HRMS Standard',
+  claimsEnabled: false,
   updatedAt: new Date().toISOString(),
-  updatedBy: 'System Initialization',
+  updatedBy: 'System Default (Fail-Closed)',
 });
 
 export const DEFAULT_EXPENSE_CATEGORIES: ExpenseCategoryConfig[] = [
@@ -52,7 +52,7 @@ export const DEFAULT_EXPENSE_CATEGORIES: ExpenseCategoryConfig[] = [
     localCap: null,
     outstationCap: null,
     capByDesignation: false,
-    notes: 'Reimbursed strictly by distance entered (₹4.50/km default). Separate petrol bills not permitted.',
+    notes: 'Reimbursed strictly by distance entered (₹4/km default). Separate petrol bills not permitted.',
   },
   {
     key: 'lodge_hotel',
@@ -191,7 +191,7 @@ export const buildDefaultClaimsSettings = (
   extraDesignations: string[] = []
 ): CompanyClaimsSettings => ({
   companyId,
-  ownBikeRatePerKm: 4.5,
+  ownBikeRatePerKm: 4,
   mealReceiptRequiredAbove: 350,
   submissionDeadlineDay: 3,
   allowLateSubmissionsWithException: true,

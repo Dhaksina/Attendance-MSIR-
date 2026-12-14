@@ -20,6 +20,7 @@ import {
   CalendarDisplayStatus,
   computeEmployeeMonthCalendar,
 } from '../../utils/employeeCalendarData';
+import { getIstNow } from '../../utils/dateUtils';
 
 interface EmployeeMonthlyCalendarViewProps {
   employee: EmployeeDirectoryItem;
@@ -56,9 +57,9 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
   employee,
   onBack,
 }) => {
-  const { attendanceHistory, leaveRequests, regularizationRequests } = useAttendance();
+  const { attendanceHistory, leaveRequests, regularizationRequests, attendanceCalendarPolicy } = useAttendance();
 
-  const [today] = useState(() => new Date());
+  const [today] = useState(() => getIstNow());
   const [selectedYear, setSelectedYear] = useState(() => today.getFullYear());
   const [selectedMonth, setSelectedMonth] = useState(() => today.getMonth());
   const [inspectedDay, setInspectedDay] = useState<CalendarDayCell | null>(null);
@@ -72,9 +73,10 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
         attendanceHistory,
         leaveRequests,
         regularizationRequests,
-        today
+        today,
+        attendanceCalendarPolicy
       ),
-    [employee, selectedYear, selectedMonth, attendanceHistory, leaveRequests, regularizationRequests, today]
+    [employee, selectedYear, selectedMonth, attendanceHistory, leaveRequests, regularizationRequests, today, attendanceCalendarPolicy]
   );
 
   const handlePrevMonth = () => {
@@ -95,7 +97,7 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
     }
   };
 
-  const years = [today.getFullYear() - 1, today.getFullYear(), today.getFullYear() + 1];
+  const years = [today.getFullYear() - 1, today.getFullYear(), today.getFullYear() + 1, today.getFullYear() + 2];
 
   return (
     <div className="space-y-5 animate-fade-in">
@@ -201,7 +203,14 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
           <p className="text-2xl font-black font-mono text-emerald-600 mt-1.5">
             {summary.presentDays}
           </p>
-          <span className="text-[11px] text-emerald-700">Verified Punches</span>
+          <span className="text-[11px] text-emerald-700">
+            Verified Punches
+            {summary.workedOffDays > 0 && (
+              <span className="block font-bold text-indigo-700">
+                +{summary.workedOffDays} Off/Hol Worked
+              </span>
+            )}
+          </span>
         </div>
 
         <div className="bg-white rounded-2xl p-4 border border-red-200 shadow-soft-xs">
@@ -234,7 +243,11 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
           <p className="text-2xl font-black font-mono text-[#123B66] mt-1.5">
             {summary.holidaysAndWeekends}
           </p>
-          <span className="text-[11px] text-[#667085]">Weekends &amp; Public</span>
+          <span className="text-[11px] text-[#667085]">
+            {summary.workedOffDays > 0
+              ? `${summary.workedOffDays} Worked • ${summary.totalWorkingHours}`
+              : `Logged: ${summary.totalWorkingHours}`}
+          </span>
         </div>
       </div>
 
@@ -309,11 +322,18 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
                 <span className="text-xs sm:text-sm font-extrabold leading-none">
                   {cell.day}
                 </span>
-                {cell.isToday && (
-                  <span className="hidden sm:inline-block text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-[#123B66] text-white tracking-wider leading-none">
-                    TODAY
-                  </span>
-                )}
+                <div className="flex items-center gap-1">
+                  {cell.workedOnOffDay && (
+                    <span className="hidden sm:inline-block text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-emerald-600 text-white tracking-wider leading-none">
+                      WORKED
+                    </span>
+                  )}
+                  {cell.isToday && (
+                    <span className="hidden sm:inline-block text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-[#123B66] text-white tracking-wider leading-none">
+                      TODAY
+                    </span>
+                  )}
+                </div>
               </div>
 
               {/* Bottom-Left Status & Optional Sub-label */}

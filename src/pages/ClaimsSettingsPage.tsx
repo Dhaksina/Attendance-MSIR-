@@ -25,6 +25,7 @@ import {
   LateSubmissionException,
 } from '../types/claims';
 import { formatINR } from '../utils/claimsCurrency';
+import { addDaysIso, getIstDateString, getIstNowParts } from '../utils/dateUtils';
 
 export const ClaimsSettingsPage: React.FC = () => {
   const { user } = useAuth();
@@ -33,7 +34,6 @@ export const ClaimsSettingsPage: React.FC = () => {
     companyId,
     entitlement,
     claimsSettings,
-    updatePackageEntitlement,
     updateClaimsSettings,
   } = useClaims();
 
@@ -49,29 +49,29 @@ export const ClaimsSettingsPage: React.FC = () => {
   const [employeeSearch, setEmployeeSearch] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [saveBanner, setSaveBanner] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
-  // Late submission exception form state
+  // Late submission exception form state (IST-anchored)
   const [excEmployeeId, setExcEmployeeId] = useState('');
   const [excClaimMonth, setExcClaimMonth] = useState(() => {
-    const now = new Date();
-    const prevMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    return `${prevMonth.getFullYear()}-${String(prevMonth.getMonth() + 1).padStart(2, '0')}`;
+    const ist = getIstNowParts();
+    const prevRef = new Date(Date.UTC(ist.year, ist.month0 - 1, 1));
+    return `${prevRef.getUTCFullYear()}-${String(prevRef.getUTCMonth() + 1).padStart(2, '0')}`;
   });
-  const [excExtendedDate, setExcExtendedDate] = useState(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 3);
-    return d.toISOString().split('T')[0];
-  });
+  const [excExtendedDate, setExcExtendedDate] = useState(() => addDaysIso(getIstDateString(), 3));
   const [excReason, setExcReason] = useState('');
 
   const handleSaveSettings = async () => {
     setIsSaving(true);
     setSaveBanner(null);
+    setSaveError(null);
     try {
       await updateClaimsSettings(draft);
       setEditedDraft(null);
       setSaveBanner('All company Claims policies, caps, and site allowance rates saved to Firestore.');
       setTimeout(() => setSaveBanner(null), 4000);
+    } catch (err: any) {
+      setSaveError(err?.message || 'Unable to save Claims settings.');
     } finally {
       setIsSaving(false);
     }
@@ -112,7 +112,7 @@ export const ClaimsSettingsPage: React.FC = () => {
       const existing = prev.employeeSiteAllowance[employeeId] || {
         employeeId,
         enabled: false,
-        dailyRate: 250,
+        dailyRate: 50,
       };
       return {
         ...prev,
@@ -209,48 +209,38 @@ export const ClaimsSettingsPage: React.FC = () => {
         </div>
       )}
 
-      {/* Company Package Entitlement Card */}
+      {saveError && (
+        <div className="bg-red-50 border border-red-200 text-red-900 p-4 rounded-2xl flex items-center gap-3 text-xs font-semibold animate-fade-in">
+          <AlertCircle className="w-5 h-5 text-red-600 shrink-0" />
+          <span>{saveError}</span>
+        </div>
+      )}
+
+      {/* Company Package Entitlement Card (Read-Only; Platform Provisioned) */}
       <div className="bg-gradient-to-r from-[#123B66] via-[#174679] to-[#245C99] rounded-3xl p-6 text-white shadow-soft-sm flex flex-col lg:flex-row lg:items-center justify-between gap-5">
         <div className="space-y-1.5">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-[#F5C542]" />
             <span className="text-[11px] font-bold uppercase tracking-wider text-[#F5C542]">
-              Active Software Subscription
+              Platform Software Entitlement (Read-Only)
             </span>
           </div>
           <h3 className="text-lg sm:text-xl font-extrabold">
-            Current Package: {entitlement.packageType}
+            Active Subscription: {entitlement.packageType}
           </h3>
           <p className="text-xs text-blue-100 max-w-xl">
-            Claims & Reimbursement is an optional add-on. Switching to <strong>HRMS Standard</strong> immediately hides Claims navigation and locks access across Employee, Manager, and Admin portals.
+            Package entitlements are managed exclusively through authorized platform provisioning. Company Admins cannot modify package add-on state from client screens.
           </p>
         </div>
 
-        <div className="flex items-center gap-2 bg-white/10 p-1.5 rounded-2xl border border-white/15 shrink-0 self-start lg:self-auto">
-          <button
-            type="button"
-            onClick={() => updatePackageEntitlement('HRMS Standard')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
-              entitlement.packageType === 'HRMS Standard'
-                ? 'bg-white text-[#123B66] shadow-soft-xs'
-                : 'text-white/80 hover:text-white'
-            }`}
-          >
-            <Lock className="w-3.5 h-3.5" />
-            <span>HRMS Standard</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => updatePackageEntitlement('HRMS + Claims')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
-              entitlement.packageType === 'HRMS + Claims'
-                ? 'bg-[#F5C542] text-[#172033] shadow-soft-xs'
-                : 'text-white/80 hover:text-white'
-            }`}
-          >
-            <Receipt className="w-3.5 h-3.5" />
-            <span>HRMS + Claims</span>
-          </button>
+        <div className="flex items-center gap-2 bg-white/10 px-4 py-2.5 rounded-2xl border border-white/15 shrink-0 self-start lg:self-auto">
+          <Lock className="w-4 h-4 text-[#F5C542]" />
+          <div className="text-xs">
+            <span className="font-extrabold block">{entitlement.packageType}</span>
+            <span className="text-[10px] text-blue-100">
+              {entitlement.claimsEnabled ? 'Claims Add-On Enabled' : 'Standard Only'}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -307,7 +297,7 @@ export const ClaimsSettingsPage: React.FC = () => {
                 className="w-full px-3.5 py-2.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-sm font-mono font-bold text-[#172033] focus:outline-none focus:border-[#3D78C5]"
               />
               <p className="text-[11px] text-[#667085] mt-1">
-                Default ₹4.50/km. Employees enter total kilometres; separate petrol bills are blocked.
+                Default ₹4/km. Employees enter total kilometres; separate petrol bills are blocked.
               </p>
             </div>
 
@@ -677,7 +667,7 @@ export const ClaimsSettingsPage: React.FC = () => {
                     const cfg = draft.employeeSiteAllowance[emp.employeeId] || {
                       employeeId: emp.employeeId,
                       enabled: false,
-                      dailyRate: 250,
+                      dailyRate: 50,
                     };
                     return (
                       <tr key={emp.employeeId} className="hover:bg-[#F8FAFC]">

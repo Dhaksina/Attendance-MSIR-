@@ -16,35 +16,70 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { useAttendance } from '../context/AttendanceContext';
-import { AttendanceStatus, DailyAttendanceRecord } from '../types';
+import { useAuth } from '../context/AuthContext';
+import { AttendanceStatus } from '../types';
 import { RegularizationModal } from '../components/attendance/RegularizationModal';
+import { getIstDateString, normalizeToIsoDateString } from '../utils/dateUtils';
+import { MONTH_NAMES, downloadFileBlob } from '../utils/monthlyAttendanceReport';
+import { sanitizeCsvCell } from '../utils/xlsxBuilder';
 
 export const AttendanceHistoryPage: React.FC = () => {
+  const { user } = useAuth();
   const { attendanceHistory, addNotification } = useAttendance();
   const [isRegModalOpen, setIsRegModalOpen] = useState(false);
 
   // Filter states
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
-  const [dateFilter, setDateFilter] = useState('All Months');
+  const [dateFilter, setDateFilter] = useState('All');
 
   // Pagination states
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 8;
 
-  // Filtered dataset
+  const empIdLower = (user?.employeeId || '').trim().toLowerCase();
+  const myHistory = useMemo(
+    () =>
+      attendanceHistory.filter(
+        (item) => !empIdLower || (item.employeeId && item.employeeId.trim().toLowerCase() === empIdLower)
+      ),
+    [attendanceHistory, empIdLower]
+  );
+
+  const monthOptions = useMemo(() => {
+    const keys = new Set<string>();
+    keys.add(getIstDateString().slice(0, 7));
+    myHistory.forEach((item) => {
+      const iso = normalizeToIsoDateString(item.date);
+      if (iso.length >= 7) keys.add(iso.slice(0, 7));
+    });
+    return Array.from(keys)
+      .sort()
+      .reverse()
+      .map((ym) => {
+        const [yStr, mStr] = ym.split('-');
+        const mLabel = MONTH_NAMES[Number(mStr) - 1] || mStr;
+        return { value: ym, label: `${mLabel} ${yStr}` };
+      });
+  }, [myHistory]);
+
+  // Filtered dataset (search + status + selected month)
   const filteredData = useMemo(() => {
-    return attendanceHistory.filter((item) => {
+    return myHistory.filter((item) => {
+      const normDate = normalizeToIsoDateString(item.date);
+      const q = searchTerm.toLowerCase().trim();
       const matchSearch =
-        item.date.includes(searchTerm) ||
-        item.dayName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        (item.note && item.note.toLowerCase().includes(searchTerm.toLowerCase()));
+        !q ||
+        item.date.includes(q) ||
+        item.dayName.toLowerCase().includes(q) ||
+        (item.note && item.note.toLowerCase().includes(q));
 
       const matchStatus = statusFilter === 'All' ? true : item.status === statusFilter;
+      const matchDate = dateFilter === 'All' ? true : normDate.startsWith(dateFilter);
 
-      return matchSearch && matchStatus;
+      return matchSearch && matchStatus && matchDate;
     });
-  }, [attendanceHistory, searchTerm, statusFilter]);
+  }, [myHistory, searchTerm, statusFilter, dateFilter]);
 
   // Paginated dataset
   const totalPages = Math.ceil(filteredData.length / itemsPerPage) || 1;
@@ -54,9 +89,35 @@ export const AttendanceHistoryPage: React.FC = () => {
   }, [filteredData, currentPage]);
 
   const handleExport = () => {
+    if (filteredData.length === 0) {
+      addNotification('Export Skipped', 'No attendance records match the selected filters.', 'system');
+      return;
+    }
+    const headers = ['Employee ID', 'Date', 'Day', 'Check In', 'Check Out', 'Working Hours', 'Status', 'Location', 'Notes'];
+    const lines = [headers.map(sanitizeCsvCell).join(',')];
+    for (const row of filteredData) {
+      lines.push(
+        [
+          row.employeeId || user?.employeeId || '-',
+          row.date,
+          row.dayName,
+          row.checkIn || '-',
+          row.checkOut || '-',
+          row.workingHours || '-',
+          row.status,
+          row.location || '-',
+          row.note || '-',
+        ]
+          .map(sanitizeCsvCell)
+          .join(',')
+      );
+    }
+    const csvContent = '\uFEFF' + lines.join('\r\n');
+    const filename = `Attendance_History_${user?.employeeId || 'Staff'}_${getIstDateString()}.csv`;
+    downloadFileBlob(csvContent, filename, 'text/csv;charset=utf-8;');
     addNotification(
-      'Export Initiated',
-      `Exported ${filteredData.length} attendance records to CSV/Excel format.`,
+      'Export Complete',
+      `Downloaded ${filteredData.length} attendance record(s) to CSV.`,
       'system'
     );
   };
@@ -174,6 +235,8 @@ export const AttendanceHistoryPage: React.FC = () => {
             >
               <option value="All">All Statuses</option>
               <option value="Present">Present</option>
+              <option value="Half Day Leave">Half Day Leave</option>
+              <option value="Half Day">Half Day</option>
               <option value="Late">Late</option>
               <option value="Absent">Absent</option>
               <option value="Leave">Leave</option>
@@ -186,12 +249,18 @@ export const AttendanceHistoryPage: React.FC = () => {
           <div className="sm:col-span-3">
             <select
               value={dateFilter}
-              onChange={(e) => setDateFilter(e.target.value)}
+              onChange={(e) => {
+                setDateFilter(e.target.value);
+                setCurrentPage(1);
+              }}
               className="w-full px-3 py-2.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium text-[#172033] focus:outline-none focus:border-[#3D78C5]"
             >
-              <option value="All Months">November 2026 (Current)</option>
-              <option value="Oct 2026">October 2026</option>
-              <option value="Sep 2026">September 2026</option>
+              <option value="All">All Months</option>
+              {monthOptions.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                </option>
+              ))}
             </select>
           </div>
         </div>
@@ -200,11 +269,13 @@ export const AttendanceHistoryPage: React.FC = () => {
           <span>
             Showing <span className="font-bold text-[#172033]">{filteredData.length}</span> recorded logs
           </span>
-          {(searchTerm || statusFilter !== 'All') && (
+          {(searchTerm || statusFilter !== 'All' || dateFilter !== 'All') && (
             <button
               onClick={() => {
                 setSearchTerm('');
                 setStatusFilter('All');
+                setDateFilter('All');
+                setCurrentPage(1);
               }}
               className="text-[#3D78C5] font-semibold hover:underline"
             >

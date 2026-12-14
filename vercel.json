@@ -1,0 +1,16 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/claims/payments",
+      "destination": "/api/claims/admin?op=payments"
+    },
+    {
+      "source": "/api/claims/site-allowance",
+      "destination": "/api/claims/admin?op=site-allowance"
+    },
+    {
+      "source": "/api/claims/settings",
+      "destination": "/api/claims/admin?op=settings"
+    }
+  ]
+}

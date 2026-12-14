@@ -20,6 +20,27 @@ import {
 } from 'lucide-react';
 import { useAttendance } from '../context/AttendanceContext';
 import { RegularizationRequest, LeaveRequest } from '../types';
+import { DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
+import {
+  DEFAULT_WEEKLY_OFF_DAYS,
+  getIstDateString,
+  getIstNowParts,
+  getWeekdayFromIso,
+  normalizeToIsoDateString,
+} from '../utils/dateUtils';
+import {
+  getCompOffCreditPaidPaise,
+  getCompOffPayoutAmountsPaise,
+  getEmployeeGrossSalaryPaise,
+} from '../utils/compOffHelpers';
+import { formatPaiseAsINR } from '../utils/moneyEngine';
+
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+function getDayLabelFromIso(iso?: string): string {
+  if (!iso) return 'Weekly Off';
+  const dow = getWeekdayFromIso(iso);
+  return dow >= 0 ? WEEKDAY_NAMES[dow] : 'Weekly Off';
+}
 
 export const AdminApprovalsPage: React.FC = () => {
   const {
@@ -30,9 +51,23 @@ export const AdminApprovalsPage: React.FC = () => {
     approveLeave,
     rejectLeave,
     getEmployeeLeaveBalances,
+    employees,
+    attendanceHistory,
+    compOffCredits,
+    compOffPayouts,
+    awardSundayCompOff,
+    rejectSundayCompOff,
+    generateCompOffPayout,
+    attendanceCalendarPolicy,
   } = useAttendance();
 
-  const [activeTab, setActiveTab] = useState<'leaves_permissions' | 'regularization'>('leaves_permissions');
+  const [activeTab, setActiveTab] = useState<'leaves_permissions' | 'regularization' | 'comp_off'>('leaves_permissions');
+  const [payoutEmpId, setPayoutEmpId] = useState<string>('');
+  const [payoutMonthKey, setPayoutMonthKey] = useState<string>(() => {
+    const ist = getIstNowParts();
+    return `${ist.year}-${String(ist.month).padStart(2, '0')}`;
+  });
+  const [compOffBusyKey, setCompOffBusyKey] = useState<string | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<'All' | 'Leave' | 'Permission'>('All');
   const [statusFilter, setStatusFilter] = useState<'All' | 'Pending' | 'Approved' | 'Rejected'>('Pending');
 
@@ -43,10 +78,18 @@ export const AdminApprovalsPage: React.FC = () => {
   // Rejection remark modal state
   const [rejectingItem, setRejectingItem] = useState<{
     id: string;
-    type: 'regularization' | 'leave' | 'permission';
+    type: 'regularization' | 'leave' | 'permission' | 'comp_off';
     name?: string;
+    employeeId?: string;
+    date?: string;
   } | null>(null);
   const [rejectRemark, setRejectRemark] = useState('');
+
+  // Async action loading & error feedback
+  const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [isSubmittingAction, setIsSubmittingAction] = useState(false);
+  const [processingRegId, setProcessingRegId] = useState<string | null>(null);
 
   const filteredRegularizations = regularizationRequests.filter((r) => {
     if (statusFilter === 'All') return true;
@@ -74,8 +117,17 @@ export const AdminApprovalsPage: React.FC = () => {
     (l) => l.status === 'Pending' && (l.category === 'Permission' || l.leaveType.toLowerCase().includes('permission'))
   ).length;
 
-  const handleApproveRegularization = (id: string) => {
-    approveRegularization(id, 'Approved by HR Administrator. Attendance regularized to Present.');
+  const handleApproveRegularization = async (id: string) => {
+    setActionBanner(null);
+    setProcessingRegId(id);
+    try {
+      await approveRegularization(id, 'Approved by HR Administrator. Attendance regularized to Present.');
+      setActionBanner({ type: 'success', message: `Regularization request ${id} approved.` });
+    } catch (err: any) {
+      setActionBanner({ type: 'error', message: err?.message || 'Unable to approve regularization request.' });
+    } finally {
+      setProcessingRegId(null);
+    }
   };
 
   const handleOpenApproveModal = (req: LeaveRequest) => {
@@ -83,20 +135,36 @@ export const AdminApprovalsPage: React.FC = () => {
     const defaultRemark = isPermission
       ? `Official Permission Approved by HR Administrator (${req.permissionTime || '2 Hours'}).`
       : `Leave Application Approved by HR Administrator. Deducted ${req.days} Day(s) from ${req.leaveType} balance.`;
+    setModalError(null);
     setApprovingLeave(req);
     setApprovalRemark(defaultRemark);
   };
 
-  const handleConfirmApproval = () => {
+  const handleConfirmApproval = async () => {
     if (!approvingLeave) return;
     const finalRemark = approvalRemark.trim() || 'Approved by HR Administrator.';
-    approveLeave(approvingLeave.id, finalRemark);
-    setApprovingLeave(null);
-    setApprovalRemark('');
+    setModalError(null);
+    setIsSubmittingAction(true);
+    try {
+      await approveLeave(approvingLeave.id, finalRemark);
+      setActionBanner({ type: 'success', message: `Leave request ${approvingLeave.id} approved.` });
+      setApprovingLeave(null);
+      setApprovalRemark('');
+    } catch (err: any) {
+      setModalError(err?.message || 'Unable to approve leave request.');
+    } finally {
+      setIsSubmittingAction(false);
+    }
   };
 
-  const handleConfirmReject = () => {
+  const handleConfirmReject = async () => {
     if (!rejectingItem) return;
+    const trimmedRemark = rejectRemark.trim();
+    if (rejectingItem.type === 'comp_off' && trimmedRemark.length < 3) {
+      setModalError('Rejection reason (minimum 3 characters) is required when rejecting weekly-off Comp Off.');
+      return;
+    }
+
     const fallbackRemark =
       rejectingItem.type === 'regularization'
         ? 'Discrepancy with access logs. Rejected by HR Administrator.'
@@ -104,16 +172,25 @@ export const AdminApprovalsPage: React.FC = () => {
           ? 'Permission request denied due to scheduling constraints. Rejected by Admin.'
           : 'Leave request not approved. Rejected by HR Administrator.';
 
-    const finalRemarks = rejectRemark.trim() || fallbackRemark;
-
-    if (rejectingItem.type === 'regularization') {
-      rejectRegularization(rejectingItem.id, finalRemarks);
-    } else {
-      rejectLeave(rejectingItem.id, finalRemarks);
+    const finalRemarks = trimmedRemark || fallbackRemark;
+    setModalError(null);
+    setIsSubmittingAction(true);
+    try {
+      if (rejectingItem.type === 'comp_off' && rejectingItem.employeeId && rejectingItem.date) {
+        await rejectSundayCompOff(rejectingItem.employeeId, rejectingItem.date, trimmedRemark);
+      } else if (rejectingItem.type === 'regularization') {
+        await rejectRegularization(rejectingItem.id, finalRemarks);
+      } else {
+        await rejectLeave(rejectingItem.id, finalRemarks);
+      }
+      setActionBanner({ type: 'success', message: `Request ${rejectingItem.id} rejected.` });
+      setRejectingItem(null);
+      setRejectRemark('');
+    } catch (err: any) {
+      setModalError(err?.message || 'Unable to reject request.');
+    } finally {
+      setIsSubmittingAction(false);
     }
-
-    setRejectingItem(null);
-    setRejectRemark('');
   };
 
   return (
@@ -156,6 +233,32 @@ export const AdminApprovalsPage: React.FC = () => {
         </div>
       </div>
 
+      {actionBanner && (
+        <div
+          className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-xs ${
+            actionBanner.type === 'error'
+              ? 'bg-red-50 border-red-200 text-red-700'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {actionBanner.type === 'error' ? (
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            )}
+            <span className="font-semibold">{actionBanner.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionBanner(null)}
+            className="p-1 rounded-lg hover:bg-black/5"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Main Switcher Tabs & Filter */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2 p-1.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-2xl w-fit">
@@ -189,6 +292,20 @@ export const AdminApprovalsPage: React.FC = () => {
                 {pendingRegCount}
               </span>
             )}
+          </button>
+
+          <button
+            onClick={() => setActiveTab('comp_off')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${activeTab === 'comp_off'
+              ? 'bg-[#123B66] text-white shadow-soft-xs'
+              : 'text-[#667085] hover:text-[#172033]'
+              }`}
+          >
+            <Sparkles className="w-4 h-4 text-[#F5C542]" />
+            <span>Comp Off Ledger & Payouts</span>
+            <span className="text-[10px] font-bold bg-emerald-600 text-white px-1.5 py-0.2 rounded-full">
+              {compOffCredits.filter((c) => c.status === 'Available').length}
+            </span>
           </button>
         </div>
 
@@ -319,13 +436,14 @@ export const AdminApprovalsPage: React.FC = () => {
                       {req.status === 'Pending' && (
                         <div className="flex items-center gap-2">
                           <button
-                            onClick={() =>
+                            onClick={() => {
+                              setModalError(null);
                               setRejectingItem({
                                 id: req.id,
                                 type: isPermission ? 'permission' : 'leave',
                                 name: req.employeeName,
-                              })
-                            }
+                              });
+                            }}
                             className="px-3.5 py-1.5 rounded-xl text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors"
                           >
                             Reject
@@ -671,23 +789,25 @@ export const AdminApprovalsPage: React.FC = () => {
                     {item.status === 'Pending' && (
                       <div className="flex items-center gap-2">
                         <button
-                          onClick={() =>
+                          onClick={() => {
+                            setModalError(null);
                             setRejectingItem({
                               id: item.id,
                               type: 'regularization',
                               name: item.employeeName,
-                            })
-                          }
+                            });
+                          }}
                           className="px-3.5 py-1.5 rounded-xl text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors"
                         >
                           Reject
                         </button>
                         <button
                           onClick={() => handleApproveRegularization(item.id)}
-                          className="px-4 py-1.5 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 shadow-soft-xs transition-colors flex items-center gap-1.5"
+                          disabled={processingRegId === item.id}
+                          className="px-4 py-1.5 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 shadow-soft-xs transition-colors flex items-center gap-1.5 disabled:opacity-50"
                         >
                           <Check className="w-3.5 h-3.5" />
-                          <span>Approve & Grant Present</span>
+                          <span>{processingRegId === item.id ? 'Approving...' : 'Approve & Grant Present'}</span>
                         </button>
                       </div>
                     )}
@@ -738,12 +858,289 @@ export const AdminApprovalsPage: React.FC = () => {
         </div>
       )}
 
+      {/* SECTION 3: Comp Off Credits, Weekly-Off Attendance & Month-End Cash Payouts (D1) */}
+      {activeTab === 'comp_off' && (
+        <div className="space-y-6">
+          <div className="bg-white rounded-3xl p-6 border border-[#E4EAF1] shadow-soft-xs space-y-4">
+            <h3 className="font-extrabold text-[#172033] text-base">
+              Verified Weekly-Off Attendance → Award or Reject Comp Off Credit
+            </h3>
+            {(() => {
+              const weeklyOffSet = new Set<number>(
+                attendanceCalendarPolicy?.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS
+              );
+              const holidaySet = new Set<string>(
+                (attendanceCalendarPolicy?.holidays ?? DEFAULT_COMPANY_HOLIDAYS).map((h) => h.date)
+              );
+              const todayIst = getIstDateString();
+              const empById = new Map(employees.map((e) => [e.employeeId.toLowerCase(), e]));
+              const decidedByKey = new Map(
+                compOffCredits.map((c) => [`${c.employeeId.toLowerCase()}_${normalizeToIsoDateString(c.earnedDate)}`, c])
+              );
+              const weeklyOffPresents = attendanceHistory.filter((r) => {
+                if (
+                  r.status !== 'Present' ||
+                  !r.checkIn ||
+                  !String(r.checkIn).trim() ||
+                  !r.checkOut ||
+                  !String(r.checkOut).trim() ||
+                  String(r.checkOut).trim() === '-' ||
+                  Boolean((r as any).isIncomplete) ||
+                  !r.employeeId
+                ) {
+                  return false;
+                }
+                const normDate = normalizeToIsoDateString(r.date);
+                if (!normDate || normDate > todayIst || holidaySet.has(normDate)) return false;
+                const dow = getWeekdayFromIso(normDate);
+                if (!weeklyOffSet.has(dow)) return false;
+                const emp = empById.get(r.employeeId.toLowerCase());
+                if (emp?.joiningDate && normDate < emp.joiningDate) return false;
+                if (emp?.relievingDate && normDate > emp.relievingDate) return false;
+                return true;
+              });
+              if (weeklyOffPresents.length === 0) {
+                return (
+                  <p className="text-xs text-[#667085]">
+                    No complete Present attendance punches recorded on configured weekly-off days yet.
+                  </p>
+                );
+              }
+              return (
+                <div className="space-y-2 text-xs">
+                  {weeklyOffPresents.map((rec) => {
+                    const normDate = normalizeToIsoDateString(rec.date);
+                    const key = `${rec.employeeId!.toLowerCase()}_${normDate}`;
+                    const decision = decidedByKey.get(key);
+                    const dayLabel = getDayLabelFromIso(normDate);
+                    return (
+                      <div
+                        key={rec.id}
+                        className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div>
+                          <span className="font-bold text-[#172033]">
+                            {rec.employeeName || rec.employeeId} ({rec.employeeId})
+                          </span>
+                          <span className="block text-[11px] text-[#667085] font-mono mt-0.5">
+                            {dayLabel} {normDate} • Check-In: {rec.checkIn} • Check-Out: {rec.checkOut} • {rec.workingHours || '-'}
+                          </span>
+                        </div>
+                        {decision?.status === 'Rejected' ? (
+                          <span className="px-3 py-1 rounded-full font-bold text-[11px] bg-red-50 text-red-700 border border-red-200">
+                            Rejected
+                          </span>
+                        ) : decision ? (
+                          <span className="px-3 py-1 rounded-full font-bold text-[11px] bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            {decision.status === 'Available' ? 'Credit Awarded' : `Credit (${decision.status})`}
+                          </span>
+                        ) : (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={compOffBusyKey === key}
+                              onClick={() => {
+                                setModalError(null);
+                                setRejectRemark('');
+                                setRejectingItem({
+                                  id: `COMP_${key}`,
+                                  type: 'comp_off',
+                                  name: `${rec.employeeName || rec.employeeId} (${dayLabel} ${normDate})`,
+                                  employeeId: rec.employeeId!,
+                                  date: normDate,
+                                });
+                              }}
+                              className="px-3 py-1.5 rounded-xl font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 disabled:opacity-50"
+                            >
+                              Reject
+                            </button>
+                            <button
+                              type="button"
+                              disabled={compOffBusyKey === key}
+                              onClick={async () => {
+                                setActionBanner(null);
+                                setCompOffBusyKey(key);
+                                try {
+                                  await awardSundayCompOff(rec.employeeId!, normDate);
+                                  setActionBanner({
+                                    type: 'success',
+                                    message: `Awarded 1 Comp Off credit to ${rec.employeeId} for ${dayLabel} ${normDate}.`,
+                                  });
+                                } catch (err: any) {
+                                  setActionBanner({
+                                    type: 'error',
+                                    message: err?.message || 'Unable to award Comp Off credit.',
+                                  });
+                                } finally {
+                                  setCompOffBusyKey(null);
+                                }
+                              }}
+                              className="px-3.5 py-1.5 rounded-xl font-bold text-white bg-[#123B66] hover:bg-[#194c80] disabled:opacity-50"
+                            >
+                              {compOffBusyKey === key ? 'Awarding...' : 'Award 1 Comp Off Credit'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+          </div>
+
+          <div className="bg-white rounded-3xl p-6 border border-[#E4EAF1] shadow-soft-xs space-y-4">
+            <div>
+              <h3 className="font-extrabold text-[#172033] text-base">
+                Generate Month-End Comp Off Payout (Gross Salary ÷ 30)
+              </h3>
+              <p className="text-xs text-[#667085] mt-0.5">
+                Encashes only unused Available credits using the employee&apos;s configured monthly gross salary. Used credits are strictly excluded.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs items-end">
+              <div>
+                <label className="font-bold text-[#172033] block mb-1">Employee</label>
+                <select
+                  value={payoutEmpId}
+                  onChange={(e) => setPayoutEmpId(e.target.value)}
+                  className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-semibold"
+                >
+                  <option value="">Select Employee...</option>
+                  {employees
+                    .filter((e) => e.role !== 'admin')
+                    .map((emp) => {
+                      const empGrossPaise = getEmployeeGrossSalaryPaise(emp);
+                      return (
+                        <option key={emp.employeeId} value={emp.employeeId}>
+                          {emp.fullName} ({emp.employeeId}) —{' '}
+                          {empGrossPaise !== undefined && empGrossPaise > 0
+                            ? formatPaiseAsINR(empGrossPaise)
+                            : 'No Gross Salary'}
+                        </option>
+                      );
+                    })}
+                </select>
+              </div>
+              <div>
+                <label className="font-bold text-[#172033] block mb-1">Payout Month (YYYY-MM)</label>
+                <input
+                  type="month"
+                  value={payoutMonthKey}
+                  onChange={(e) => setPayoutMonthKey(e.target.value)}
+                  className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-mono"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={!payoutEmpId || !payoutMonthKey || compOffBusyKey === 'payout'}
+                onClick={async () => {
+                  setActionBanner(null);
+                  setCompOffBusyKey('payout');
+                  try {
+                    const payout = await generateCompOffPayout(payoutEmpId, payoutMonthKey);
+                    const payoutAmounts = getCompOffPayoutAmountsPaise(payout);
+                    setActionBanner({
+                      type: 'success',
+                      message: `Comp Off payout ${payout.id} generated: ${formatPaiseAsINR(payoutAmounts.totalPayoutPaise)} for ${payout.creditsPaidCount} credit(s).`,
+                    });
+                  } catch (err: any) {
+                    setActionBanner({
+                      type: 'error',
+                      message: err?.message || 'Unable to generate Comp Off payout.',
+                    });
+                  } finally {
+                    setCompOffBusyKey(null);
+                  }
+                }}
+                className="px-4 py-2.5 rounded-xl font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {compOffBusyKey === 'payout' ? 'Processing...' : 'Generate Month-End Payout'}
+              </button>
+            </div>
+
+            {compOffCredits.length > 0 && (
+              <div className="pt-3 border-t border-[#E4EAF1] space-y-2 text-xs">
+                <span className="text-[11px] font-bold uppercase text-[#667085] block">
+                  Employee Comp Off Ledger &amp; Weekly-Off Decisions ({compOffCredits.length} record(s))
+                </span>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {compOffCredits.map((c) => (
+                    <div
+                      key={c.id}
+                      className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center justify-between gap-2"
+                    >
+                      <div>
+                        <span className="font-bold text-[#172033]">
+                          {c.employeeName} ({c.employeeId})
+                        </span>
+                        <span className="block text-[11px] text-[#667085] font-mono">
+                          {c.dayName || getDayLabelFromIso(c.earnedDate)}: {c.earnedDate}
+                          {c.usedDate ? ` • Used: ${c.usedDate}` : ''}
+                          {c.payoutMonthKey
+                            ? ` • Paid: ${c.payoutMonthKey} (${formatPaiseAsINR(getCompOffCreditPaidPaise(c))})`
+                            : ''}
+                          {c.status === 'Rejected' && c.rejectionReason ? ` • Rejected: ${c.rejectionReason}` : ''}
+                        </span>
+                      </div>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                          c.status === 'Available'
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : c.status === 'Used'
+                            ? 'bg-slate-100 text-slate-700 border-slate-200'
+                            : c.status === 'Rejected'
+                            ? 'bg-red-50 text-red-700 border-red-200'
+                            : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                        }`}
+                      >
+                        {c.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {compOffPayouts.length > 0 && (
+              <div className="pt-3 border-t border-[#E4EAF1] space-y-2 text-xs">
+                <span className="text-[11px] font-bold uppercase text-[#667085] block">
+                  Comp Off Payout History ({compOffPayouts.length})
+                </span>
+                {compOffPayouts.map((p) => {
+                  const pAmounts = getCompOffPayoutAmountsPaise(p);
+                  return (
+                    <div
+                      key={p.id}
+                      className="p-3 rounded-2xl bg-indigo-50/60 border border-indigo-200 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span>
+                        <strong>{p.employeeName} ({p.employeeId})</strong> • <span className="font-mono">{p.monthKey}</span> • {p.creditsPaidCount} credit(s) × {formatPaiseAsINR(pAmounts.perDayRatePaise)}
+                      </span>
+                      <span className="font-mono font-extrabold text-indigo-700">
+                        {formatPaiseAsINR(pAmounts.totalPayoutPaise)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Leave & Permission Approval Modal with Live Remaining Leave Calculation */}
       {approvingLeave && (() => {
         const isPermission =
           approvingLeave.category === 'Permission' ||
           approvingLeave.leaveType.toLowerCase().includes('permission');
+        const isCompOff = approvingLeave.leaveType.toLowerCase().includes('comp');
         const empBalances = getEmployeeLeaveBalances(approvingLeave.employeeId);
+        const empCompOffAvail = compOffCredits.filter(
+          (c) =>
+            c.employeeId.toLowerCase() === (approvingLeave.employeeId || '').toLowerCase() &&
+            c.status === 'Available'
+        ).length;
         const catKey: 'casualLeave' | 'sickLeave' | 'earnedLeave' =
           approvingLeave.leaveType === 'Sick Leave'
             ? 'sickLeave'
@@ -753,14 +1150,16 @@ export const AdminApprovalsPage: React.FC = () => {
         const activeCat = empBalances[catKey];
         const currentRemaining = isPermission
           ? empBalances.permissionsRemaining
+          : isCompOff
+          ? empCompOffAvail
           : activeCat.available;
         const deduction = isPermission ? 1 : approvingLeave.days;
         const projectedRemaining = isPermission
           ? Math.max(0, empBalances.permissionsRemaining - 1)
-          : Math.max(0, activeCat.available - approvingLeave.days);
+          : Math.max(0, currentRemaining - approvingLeave.days);
         const isSufficient = isPermission
           ? empBalances.permissionsRemaining >= 1
-          : activeCat.available >= approvingLeave.days;
+          : currentRemaining >= approvingLeave.days;
 
         return (
           <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in">
@@ -900,23 +1299,37 @@ export const AdminApprovalsPage: React.FC = () => {
                 />
               </div>
 
+              {modalError && (
+                <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2 text-xs text-red-700">
+                  <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+                  <span className="font-semibold">{modalError}</span>
+                </div>
+              )}
+
               {/* Modal Actions */}
               <div className="flex items-center justify-end gap-2.5 mt-5 pt-3 border-t border-[#E4EAF1]">
                 <button
                   type="button"
-                  onClick={() => setApprovingLeave(null)}
-                  className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC] transition-colors"
+                  disabled={isSubmittingAction}
+                  onClick={() => {
+                    setModalError(null);
+                    setApprovingLeave(null);
+                  }}
+                  className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC] transition-colors disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
+                  disabled={isSubmittingAction}
                   onClick={handleConfirmApproval}
-                  className="px-5 py-2.5 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 shadow-soft-md transition-all flex items-center gap-1.5"
+                  className="px-5 py-2.5 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 shadow-soft-md transition-all flex items-center gap-1.5 disabled:opacity-50"
                 >
                   <Check className="w-4 h-4" />
                   <span>
-                    Confirm & Approve ({isPermission ? '1 Slot' : `${approvingLeave.days} Day(s)`} Deducted)
+                    {isSubmittingAction
+                      ? 'Approving...'
+                      : `Confirm & Approve (${isPermission ? '1 Slot' : `${approvingLeave.days} Day(s)`} Deducted)`}
                   </span>
                 </button>
               </div>
@@ -937,7 +1350,14 @@ export const AdminApprovalsPage: React.FC = () => {
             </button>
 
             <h4 className="text-base font-extrabold text-[#172033]">
-              Reject {rejectingItem.type === 'permission' ? 'Permission' : rejectingItem.type === 'leave' ? 'Leave Application' : 'Attendance Regularization'}
+              Reject{' '}
+              {rejectingItem.type === 'comp_off'
+                ? 'Weekly-Off Comp Off Claim'
+                : rejectingItem.type === 'permission'
+                  ? 'Permission'
+                  : rejectingItem.type === 'leave'
+                    ? 'Leave Application'
+                    : 'Attendance Regularization'}
             </h4>
             <p className="text-xs text-[#667085] mt-1">
               Provide an official administrator remark or justification for this rejection to {rejectingItem.name || 'the employee'}.
@@ -956,20 +1376,32 @@ export const AdminApprovalsPage: React.FC = () => {
               />
             </div>
 
+            {modalError && (
+              <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2 text-xs text-red-700">
+                <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+                <span className="font-semibold">{modalError}</span>
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-2.5 mt-4 pt-3 border-t border-[#E4EAF1]">
               <button
                 type="button"
-                onClick={() => setRejectingItem(null)}
-                className="px-4 py-2 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC]"
+                disabled={isSubmittingAction}
+                onClick={() => {
+                  setModalError(null);
+                  setRejectingItem(null);
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC] disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isSubmittingAction}
                 onClick={handleConfirmReject}
-                className="px-5 py-2 rounded-xl text-xs font-bold text-white bg-red-600 hover:bg-red-700 transition-colors shadow-soft-xs"
+                className="px-5 py-2 rounded-xl text-xs font-bold text-white bg-red-600 hover:bg-red-700 transition-colors shadow-soft-xs disabled:opacity-50"
               >
-                Confirm Rejection
+                {isSubmittingAction ? 'Rejecting...' : 'Confirm Rejection'}
               </button>
             </div>
           </div>

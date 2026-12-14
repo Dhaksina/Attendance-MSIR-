@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   ShieldCheck,
   Lock,
@@ -7,127 +7,80 @@ import {
   Sparkles,
   Clock,
   Users,
-  Briefcase,
-  Shield,
   Eye,
   EyeOff,
   AlertCircle,
   CheckCircle2,
+  Building2,
 } from 'lucide-react';
-import { useAuth, detectRoleFromId, ROLE_PASSWORDS } from '../context/AuthContext';
+import { useAuth } from '../context/AuthContext';
+import { isFirebaseConfigured } from '../lib/firebase';
 import { UserRole } from '../types';
 
 interface LoginPageProps {
   onSuccess: (targetRole?: UserRole) => void;
 }
 
+const resolveInitialCompanyCode = (): string => {
+  if (typeof window === 'undefined') return 'MSIR';
+  try {
+    const urlParams = new URLSearchParams(window.location.search);
+    const qp = urlParams.get('c') || urlParams.get('company');
+    if (qp && /^[a-zA-Z0-9_-]{2,24}$/.test(qp.trim())) {
+      return qp.trim().toUpperCase();
+    }
+    const host = window.location.hostname.toLowerCase();
+    if (host.endsWith('.atenhr.com')) {
+      const sub = host.split('.')[0];
+      if (sub && sub !== 'app' && sub !== 'www') {
+        return sub.toUpperCase();
+      }
+    }
+    const savedCode = localStorage.getItem('aten_last_company_code');
+    if (savedCode && /^[a-zA-Z0-9_-]{2,24}$/.test(savedCode.trim())) {
+      return savedCode.trim().toUpperCase();
+    }
+  } catch {}
+  return 'MSIR';
+};
+
 export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
   const { login } = useAuth();
-  const [employeeIdOrEmail, setEmployeeIdOrEmail] = useState('');
+  const firebaseReady = isFirebaseConfigured();
+  const initialCompany = useMemo(() => resolveInitialCompanyCode(), []);
+  const [companyCode, setCompanyCode] = useState(initialCompany);
+  const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [rememberMe, setRememberMe] = useState(true);
   const [isLoading, setIsLoading] = useState(false);
 
-  // Dynamic role detection based on ID prefix
-  const detected = detectRoleFromId(employeeIdOrEmail);
-  const expectedPassword = ROLE_PASSWORDS[detected.roleType];
-
-  // Dynamically resolve employee avatar, name and status for live preview on login
-  const matchedEmployee = React.useMemo(() => {
-    const trimmed = employeeIdOrEmail.trim().toLowerCase();
-    if (!trimmed) return null;
-
-    let customAvatar: string | undefined = undefined;
-    try {
-      const caRaw = localStorage.getItem('msir_custom_avatars');
-      if (caRaw) {
-        const ca = JSON.parse(caRaw);
-        customAvatar = ca[trimmed.toUpperCase()] || ca[trimmed.toLowerCase()];
-      }
-    } catch {}
-
-    try {
-      const savedDirectory = localStorage.getItem('msir_employees_directory');
-      if (savedDirectory) {
-        const directoryList = JSON.parse(savedDirectory);
-        const match = directoryList.find(
-          (emp: any) =>
-            emp.employeeId?.toLowerCase() === trimmed ||
-            emp.email?.toLowerCase() === trimmed
-        );
-        if (match) {
-          return {
-            name: match.fullName,
-            designation: match.designation,
-            department: match.department,
-            avatarUrl: customAvatar || match.avatarUrl,
-            employeeId: match.employeeId,
-            isManager: Boolean(match.isManager),
-          };
-        }
-      }
-    } catch {}
-
-    if (trimmed === 'admin') {
-      return {
-        name: 'HR Administrator',
-        designation: 'Chief HR Administrator',
-        department: 'People Operations & HR',
-        avatarUrl:
-          customAvatar ||
-          'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?w=400&auto=format&fit=crop&q=80',
-        employeeId: 'ADMIN',
-        isManager: false,
-      };
-    }
-
-    return null;
-  }, [employeeIdOrEmail]);
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
 
-    // Validate custom employee password if created in employee directory
-    let hasCustomPassword = false;
-    let customPasswordMatches = false;
-    try {
-      const savedDirectory = localStorage.getItem('msir_employees_directory');
-      if (savedDirectory) {
-        const directoryList = JSON.parse(savedDirectory);
-        const match = directoryList.find(
-          (emp: any) =>
-            emp.employeeId?.toLowerCase() === employeeIdOrEmail.trim().toLowerCase() ||
-            emp.email?.toLowerCase() === employeeIdOrEmail.trim().toLowerCase()
-        );
-        if (match?.password) {
-          hasCustomPassword = true;
-          customPasswordMatches =
-            password.trim() === match.password || password.trim() === expectedPassword;
-        }
-      }
-    } catch {}
-
-    if (hasCustomPassword) {
-      if (!customPasswordMatches) {
-        setErrorMessage('Incorrect password for this employee account. Please verify credentials.');
-        return;
-      }
-    } else if (password.trim() !== expectedPassword) {
-      setErrorMessage(
-        `Incorrect password for ${detected.roleLabel}. Please verify credentials.`
-      );
+    const cleanedCompany = companyCode.trim().toUpperCase();
+    const cleanedId = loginId.trim();
+    if (!cleanedCompany || !cleanedId || !password) {
+      setErrorMessage('Company Code, User ID, and Password are required.');
       return;
     }
 
     setIsLoading(true);
     try {
-      const resolvedRole = await login(employeeIdOrEmail, password.trim());
-      onSuccess(resolvedRole);
+      const result = await login({
+        companyCode: cleanedCompany,
+        loginId: cleanedId,
+        password,
+        rememberMe,
+      });
+      try {
+        localStorage.setItem('aten_last_company_code', cleanedCompany);
+      } catch {}
+      onSuccess(result.role);
     } catch (err: any) {
-      setErrorMessage(err.message || 'Authentication failed. Please verify credentials.');
+      setErrorMessage(err?.message || 'Invalid credentials or inactive account.');
     } finally {
       setIsLoading(false);
     }
@@ -136,13 +89,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
   return (
     <div className="min-h-screen w-full bg-[#F8FAFC] flex items-center justify-center p-4 sm:p-6 lg:p-8">
       <div className="w-full max-w-5xl bg-white rounded-3xl shadow-soft-xl border border-[#E4EAF1] overflow-hidden grid grid-cols-1 lg:grid-cols-12 min-h-[640px]">
-        {/* Left Column: Premium Blue Gradient with Graphic & HR Value Proposition */}
+        {/* Left Column */}
         <div className="lg:col-span-5 bg-gradient-to-br from-[#123B66] via-[#164577] to-[#2561A0] p-8 sm:p-10 flex flex-col justify-between text-white relative overflow-hidden">
-          {/* Subtle geometric background glow rings */}
           <div className="absolute top-0 right-0 -mr-16 -mt-16 w-64 h-64 bg-[#3D78C5]/30 rounded-full blur-3xl pointer-events-none" />
           <div className="absolute bottom-0 left-0 -ml-16 -mb-16 w-64 h-64 bg-[#F5C542]/15 rounded-full blur-2xl pointer-events-none" />
 
-          {/* Top Brand Tag */}
           <div className="relative z-10">
             <div className="flex items-center gap-3">
               <img
@@ -161,179 +112,108 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
                 Empowering teams with precision attendance & unified workflows.
               </h2>
               <p className="text-sm text-white/80 leading-relaxed pt-1">
-                Seamless geofenced check-ins, automated leave approvals, and executive analytics designed for high-performance workplaces.
+                Verified ID authentication, geofenced check-ins, and company-isolated workforce analytics.
               </p>
             </div>
           </div>
 
-          {/* HR Highlights Card Mock */}
           <div className="relative z-10 my-8 bg-white/10 backdrop-blur-md rounded-2xl p-4 border border-white/15 space-y-3">
             <div className="flex items-center justify-between text-xs">
               <div className="flex items-center gap-2">
                 <Clock className="w-4 h-4 text-[#F5C542]" />
-                <span className="font-semibold text-white">Biometric Geofence</span>
+                <span className="font-semibold text-white">Verified Shift & GPS</span>
               </div>
-              <span className="text-emerald-300 font-bold text-[11px]">99.8% Accuracy</span>
+              <span className="text-emerald-300 font-bold text-[11px]">Server Enforced</span>
             </div>
-
             <div className="flex items-center justify-between text-xs">
               <div className="flex items-center gap-2">
                 <Users className="w-4 h-4 text-sky-300" />
-                <span className="font-semibold text-white">Realtime Workforce</span>
+                <span className="font-semibold text-white">Multi-Tenant Isolation</span>
               </div>
-              <span className="text-white/80 font-mono text-[11px]">248 Active Staff</span>
+              <span className="text-white/80 font-mono text-[11px]">Firebase Auth</span>
             </div>
-
             <div className="flex items-center justify-between text-xs">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                <span className="font-semibold text-white">SOC-2 Type II Certified</span>
+                <span className="font-semibold text-white">Zero Client Secrets</span>
               </div>
-              <span className="text-white/80 text-[11px]">Compliant</span>
+              <span className="text-white/80 text-[11px]">Custom Claims</span>
             </div>
           </div>
 
-          {/* Bottom Footer Info */}
           <div className="relative z-10 text-xs text-white/60 flex items-center justify-between">
             <span>© 2026 Aten Systems Inc.</span>
-            <span>Version 4.2 LTS</span>
+            <span>Secured Auth v5.0</span>
           </div>
         </div>
 
-        {/* Right Column: Clean, Elegant Single Login Form */}
+        {/* Right Column: ID + Password Login Form (No email required) */}
         <div className="lg:col-span-7 p-8 sm:p-12 lg:p-14 flex flex-col justify-center bg-white">
           <div className="max-w-md w-full mx-auto space-y-6">
             <div>
               <h3 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight">
-                Welcome Back
+                Sign In to Your Portal
               </h3>
               <p className="text-sm text-[#667085] mt-1.5 leading-relaxed">
-                Enter your Employee ID or Admin username to sign in to your workplace account.
+                Enter your <strong>Company Code</strong>, <strong>Employee ID</strong> (or <code className="text-[#123B66] font-mono">admin</code> for Company Admin), and password.
               </p>
-            </div>
-
-            {/* Dynamic Role Detection & Employee Profile Status Banner */}
-            <div
-              className={`p-3.5 rounded-2xl border transition-all ${
-                detected.roleType === 'admin'
-                  ? 'bg-purple-50/70 border-purple-200'
-                  : detected.roleType === 'manager' || matchedEmployee?.isManager
-                  ? 'bg-indigo-50/70 border-indigo-200'
-                  : 'bg-blue-50/70 border-blue-200'
-              }`}
-            >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  {detected.roleType === 'admin' ? (
-                    <Shield className="w-4 h-4 text-purple-600" />
-                  ) : detected.roleType === 'manager' || matchedEmployee?.isManager ? (
-                    <Briefcase className="w-4 h-4 text-indigo-600" />
-                  ) : (
-                    <User className="w-4 h-4 text-[#123B66]" />
-                  )}
-                  <span
-                    className={`text-xs font-bold ${
-                      detected.roleType === 'admin'
-                        ? 'text-purple-800'
-                        : detected.roleType === 'manager' || matchedEmployee?.isManager
-                        ? 'text-indigo-800'
-                        : 'text-[#123B66]'
-                    }`}
-                  >
-                    {matchedEmployee?.isManager ? 'Manager & Approver' : detected.roleLabel}
-                  </span>
-                </div>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white border border-slate-200 shadow-soft-2xs text-[#172033]">
-                  {detected.roleType === 'admin'
-                    ? 'HR Administrator'
-                    : detected.roleType === 'manager' || matchedEmployee?.isManager
-                    ? 'Manager & Approver'
-                    : 'Employee Portal'}
-                </span>
-              </div>
-
-              {/* Matched Employee Avatar & Verified Identity Box */}
-              {matchedEmployee ? (
-                <div className="mt-2.5 pt-2.5 border-t border-slate-200/60 flex items-center gap-3">
-                  <div className="relative flex-shrink-0">
-                    <img
-                      src={matchedEmployee.avatarUrl}
-                      alt={matchedEmployee.name}
-                      className="w-11 h-11 rounded-2xl object-cover border-2 border-white shadow-soft-sm ring-1 ring-black/5"
-                    />
-                    <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-white ring-1 ring-emerald-500/20" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <p className="text-xs font-extrabold text-[#172033] truncate">
-                        {matchedEmployee.name}
-                      </p>
-                      <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded bg-white border border-slate-200 text-[#123B66]">
-                        {matchedEmployee.employeeId}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-[#667085] truncate">
-                      {matchedEmployee.designation} • {matchedEmployee.department}
-                    </p>
-                    <p className="text-[10px] text-emerald-700 font-semibold flex items-center gap-1 mt-0.5">
-                      <CheckCircle2 className="w-3 h-3 text-emerald-600 flex-shrink-0" />
-                      <span>Verified account • Photo synced from Employee Portal</span>
-                    </p>
-                  </div>
-                </div>
-              ) : (
-                <p className="text-[11px] text-[#667085] mt-1 leading-snug">
-                  {detected.roleType === 'admin'
-                    ? 'Full administrative access: workforce management, leave approvals, and organization settings.'
-                    : 'Employee access: GPS check-in/out, leave requests, and personal attendance.'}
-                </p>
-              )}
             </div>
 
             <form onSubmit={handleSubmit} className="space-y-4 pt-1">
               <div>
                 <label className="text-xs font-bold text-[#172033] block mb-1.5">
-                  Employee ID / Username
+                  Company Code
+                </label>
+                <div className="relative">
+                  <Building2 className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#667085]" />
+                  <input
+                    type="text"
+                    value={companyCode}
+                    onChange={(e) => {
+                      setCompanyCode(e.target.value.toUpperCase());
+                      if (errorMessage) setErrorMessage(null);
+                    }}
+                    placeholder="e.g. MSIR"
+                    required
+                    autoComplete="organization"
+                    className="w-full pl-10 pr-4 py-3 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-sm font-mono font-semibold text-[#172033] placeholder-[#94A3B8] focus:outline-none focus:border-[#3D78C5] focus:bg-white transition-all uppercase"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-[#172033] block mb-1.5">
+                  Employee ID / Admin ID
                 </label>
                 <div className="relative">
                   <User className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#667085]" />
                   <input
                     type="text"
-                    value={employeeIdOrEmail}
-                    onChange={(e) => setEmployeeIdOrEmail(e.target.value)}
-                    placeholder="Enter Employee ID or Username"
+                    value={loginId}
+                    onChange={(e) => {
+                      setLoginId(e.target.value);
+                      if (errorMessage) setErrorMessage(null);
+                    }}
+                    placeholder="Enter Employee ID or 'admin'"
                     required
-                    className="w-full pl-10 pr-28 py-3 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-sm font-semibold text-[#172033] placeholder-[#94A3B8] focus:outline-none focus:border-[#3D78C5] focus:bg-white transition-all uppercase"
+                    autoComplete="username"
+                    className="w-full pl-10 pr-4 py-3 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-sm font-semibold text-[#172033] placeholder-[#94A3B8] focus:outline-none focus:border-[#3D78C5] focus:bg-white transition-all"
                   />
-                  <div className="absolute right-2.5 top-1/2 -translate-y-1/2">
-                    <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${detected.badgeColor}`}
-                    >
-                      {detected.roleType === 'admin'
-                        ? 'ADMIN'
-                        : detected.roleType === 'manager' || matchedEmployee?.isManager
-                        ? 'MANAGER'
-                        : 'EMPLOYEE'}
-                    </span>
-                  </div>
                 </div>
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-bold text-[#172033]">
-                    Password
-                  </label>
-                  <a
-                    href="#forgot"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      alert('Please contact your System Administrator to reset your password.');
-                    }}
+                  <label className="text-xs font-bold text-[#172033]">Password</label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      alert('Please contact your Company Administrator to issue a temporary password reset.')
+                    }
                     className="text-xs font-semibold text-[#3D78C5] hover:underline"
                   >
                     Forgot password?
-                  </a>
+                  </button>
                 </div>
                 <div className="relative">
                   <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#667085]" />
@@ -346,6 +226,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
                     }}
                     placeholder="Enter your password"
                     required
+                    autoComplete="current-password"
                     className={`w-full pl-10 pr-10 py-3 bg-[#F8FAFC] border rounded-xl text-sm font-mono text-[#172033] placeholder-[#94A3B8] focus:outline-none focus:bg-white transition-all ${
                       errorMessage
                         ? 'border-red-400 focus:border-red-500 ring-1 ring-red-300'
@@ -363,13 +244,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
                 </div>
               </div>
 
-              {/* Error Message Alert */}
-              {errorMessage && (
+              {(!firebaseReady || errorMessage) && (
                 <div className="p-3 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2.5 text-xs text-red-700 animate-fade-in">
                   <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
-                  <div className="flex-1">
-                    <p className="font-semibold">{errorMessage}</p>
-                  </div>
+                  <p className="font-semibold flex-1">
+                    {!firebaseReady
+                      ? 'Firebase environment configuration is missing. Contact your administrator to configure VITE_FIREBASE_* variables.'
+                      : errorMessage}
+                  </p>
                 </div>
               )}
 
@@ -385,41 +267,25 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
                 </label>
                 <span className="text-[11px] text-emerald-700 font-medium flex items-center gap-1">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                  Password Protection Active
+                  Token Auth Enforced
                 </span>
               </div>
 
               <button
                 type="submit"
-                disabled={isLoading}
-                className="w-full py-3.5 px-6 rounded-xl font-bold text-sm text-white bg-[#3D78C5] hover:bg-[#2e68b3] active:bg-[#20559b] shadow-soft-md hover:shadow-soft-lg transition-all flex items-center justify-center gap-2 disabled:opacity-75"
+                disabled={isLoading || !firebaseReady}
+                className="w-full py-3.5 px-6 rounded-xl font-bold text-sm text-white bg-[#123B66] hover:bg-[#1b4e84] shadow-soft-md transition-all flex items-center justify-center gap-2 disabled:opacity-75"
               >
                 {isLoading ? (
-                  <span>Authenticating...</span>
+                  <span>Verifying Credentials...</span>
                 ) : (
                   <>
-                    <span>
-                      Sign In as{' '}
-                      {detected.roleType === 'admin'
-                        ? 'HR Administrator'
-                        : detected.roleType === 'manager'
-                        ? 'Manager'
-                        : 'Employee'}
-                    </span>
+                    <span>Sign In Securely</span>
                     <ArrowRight className="w-4 h-4" />
                   </>
                 )}
               </button>
             </form>
-
-            <div className="pt-4 border-t border-[#E4EAF1] text-center">
-              <p className="text-xs text-[#667085]">
-                Need corporate SSO access?{' '}
-                <span className="text-[#3D78C5] font-semibold cursor-pointer hover:underline">
-                  Sign in with Okta / Google Workspace
-                </span>
-              </p>
-            </div>
           </div>
         </div>
       </div>

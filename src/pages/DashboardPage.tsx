@@ -15,6 +15,8 @@ import { AttendanceCard } from '../components/attendance/AttendanceCard';
 import { AttendanceStatCards } from '../components/attendance/AttendanceStatCards';
 import { WeeklyAttendanceChart } from '../components/attendance/WeeklyAttendanceChart';
 import { PageId } from '../types';
+import { formatIstDisplayDate, getIstNow, getIstNowParts, normalizeToIsoDateString } from '../utils/dateUtils';
+import { calculateEmployeeMonthlyAttendance, formatMinutesToHoursText } from '../utils/monthlyAttendanceReport';
 
 interface DashboardPageProps {
   onNavigate: (page: PageId) => void;
@@ -22,9 +24,55 @@ interface DashboardPageProps {
 
 export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
   const { user } = useAuth();
-  const { attendanceHistory, leaveRequests } = useAttendance();
+  const { attendanceHistory, leaveRequests, regularizationRequests, employees, attendanceCalendarPolicy } = useAttendance();
 
-  const todayDateString = 'Thursday, 08 Oct 2026';
+  const istNow = getIstNow();
+  const istParts = getIstNowParts();
+  const todayDateString = formatIstDisplayDate(istParts.dateStr);
+  const currentMonthPrefix = `${istParts.year}-${String(istParts.month).padStart(2, '0')}`;
+  const empIdLower = (user?.employeeId || '').trim().toLowerCase();
+
+  const myHistory = React.useMemo(
+    () =>
+      attendanceHistory.filter(
+        (r) => !empIdLower || (r.employeeId && r.employeeId.trim().toLowerCase() === empIdLower)
+      ),
+    [attendanceHistory, empIdLower]
+  );
+
+  const monthSummary = React.useMemo(() => {
+    const selfEmp = employees.find((e) => e.employeeId.toLowerCase() === empIdLower);
+    if (!selfEmp) return null;
+    return calculateEmployeeMonthlyAttendance(
+      selfEmp,
+      istParts.year,
+      istParts.month0,
+      leaveRequests,
+      regularizationRequests,
+      myHistory,
+      istNow,
+      attendanceCalendarPolicy
+    );
+  }, [employees, empIdLower, istParts.year, istParts.month0, leaveRequests, regularizationRequests, myHistory, istNow, attendanceCalendarPolicy]);
+
+  const monthRecords = myHistory.filter((r) =>
+    normalizeToIsoDateString(r.date).startsWith(currentMonthPrefix)
+  );
+  const presentDaysCount = monthSummary
+    ? monthSummary.daysPresent
+    : monthRecords.filter((r) => r.status === 'Present').length;
+  const absentDaysCount = monthSummary
+    ? monthSummary.daysAbsent
+    : monthRecords.filter((r) => r.status === 'Absent').length;
+  const lateOrHalfDaysCount = monthSummary
+    ? monthSummary.lateArrivals + monthSummary.halfDays
+    : monthRecords.filter(
+        (r) => r.status === 'Late' || r.status === 'Half Day Leave' || r.status === 'Half Day'
+      ).length;
+  const loggedHoursText = monthSummary
+    ? monthSummary.totalWorkingHours
+    : formatMinutesToHoursText(monthRecords.reduce((sum, r) => sum + (r.workingMinutes || 0), 0));
+  const workingDaysCount = monthSummary ? monthSummary.totalWorkingDays : 0;
 
   return (
     <div className="space-y-6 sm:space-y-8 animate-fade-in pb-12">
@@ -79,10 +127,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
           </button>
         </div>
         <AttendanceStatCards
-          presentDays={attendanceHistory.filter((r) => r.status === 'Present').length}
-          absentDays={attendanceHistory.filter((r) => r.status === 'Absent').length}
-          lateDays={attendanceHistory.filter((r) => r.status === 'Late').length}
-          workingHours={`${(attendanceHistory.filter((r) => r.status === 'Present').length * 8.5).toFixed(0)}h`}
+          presentDays={presentDaysCount}
+          absentDays={absentDaysCount}
+          lateDays={lateOrHalfDaysCount}
+          workingHours={loggedHoursText}
+          totalWorkingDays={workingDaysCount}
         />
       </div>
 
@@ -115,38 +164,44 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
           </div>
 
           <div className="space-y-3 mt-4">
-            {attendanceHistory.slice(0, 3).map((record) => (
-              <div
-                key={record.id}
-                onClick={() => onNavigate('attendance-history')}
-                className="p-3.5 rounded-2xl bg-[#F8FAFC] hover:bg-[#F1F5F9] border border-[#E4EAF1] cursor-pointer transition-colors flex items-center justify-between gap-3"
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold text-[#172033]">{record.date}</span>
-                    <span className="text-[10px] text-[#667085]">({record.dayName})</span>
-                  </div>
-                  <p className="text-xs text-[#667085] mt-0.5">
-                    {record.checkIn ? `${record.checkIn} - ${record.checkOut || 'Active'}` : 'No punch recorded'}
-                    {record.workingHours ? ` • ${record.workingHours}` : ''}
-                  </p>
-                </div>
-
-                <span
-                  className={`text-xs font-bold px-2.5 py-1 rounded-full ${
-                    record.status === 'Present'
-                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                      : record.status === 'Late'
-                      ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                      : record.status === 'Leave'
-                      ? 'bg-blue-50 text-blue-700 border border-blue-200'
-                      : 'bg-red-50 text-red-600 border border-red-200'
-                  }`}
-                >
-                  {record.status}
-                </span>
+            {myHistory.length === 0 ? (
+              <div className="p-5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-center text-xs text-[#667085]">
+                No attendance punches recorded yet. Check in above to start logging attendance.
               </div>
-            ))}
+            ) : (
+              myHistory.slice(0, 3).map((record) => (
+                <div
+                  key={record.id}
+                  onClick={() => onNavigate('attendance-history')}
+                  className="p-3.5 rounded-2xl bg-[#F8FAFC] hover:bg-[#F1F5F9] border border-[#E4EAF1] cursor-pointer transition-colors flex items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold text-[#172033]">{record.date}</span>
+                      <span className="text-[10px] text-[#667085]">({record.dayName})</span>
+                    </div>
+                    <p className="text-xs text-[#667085] mt-0.5">
+                      {record.checkIn ? `${record.checkIn} - ${record.checkOut || 'Active'}` : 'No punch recorded'}
+                      {record.workingHours && record.workingHours !== '-' ? ` • ${record.workingHours}` : ''}
+                    </p>
+                  </div>
+
+                  <span
+                    className={`text-xs font-bold px-2.5 py-1 rounded-full ${
+                      record.status === 'Present'
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : record.status === 'Late' || record.status === 'Half Day Leave' || record.status === 'Half Day'
+                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                        : record.status === 'Leave'
+                        ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                        : 'bg-red-50 text-red-600 border border-red-200'
+                    }`}
+                  >
+                    {record.status}
+                  </span>
+                </div>
+              ))
+            )}
           </div>
         </div>
 
@@ -172,7 +227,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
           </div>
 
           <div className="space-y-3 mt-4">
-            {leaveRequests.slice(0, 3).map((req) => (
+            {leaveRequests
+              .filter((r) => !empIdLower || (r.employeeId && r.employeeId.trim().toLowerCase() === empIdLower))
+              .slice(0, 3)
+              .map((req) => (
               <div
                 key={req.id}
                 className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center justify-between gap-3"

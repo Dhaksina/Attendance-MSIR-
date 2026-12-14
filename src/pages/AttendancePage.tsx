@@ -14,11 +14,14 @@ import {
   FileCheck,
 } from 'lucide-react';
 import { useAttendance } from '../context/AttendanceContext';
+import { useAuth } from '../context/AuthContext';
+import { getIstDateString, normalizeToIsoDateString } from '../utils/dateUtils';
 import { AttendanceCard } from '../components/attendance/AttendanceCard';
 import { AttendanceCalendar } from '../components/attendance/AttendanceCalendar';
 import { RegularizationModal } from '../components/attendance/RegularizationModal';
 
 export const AttendancePage: React.FC = () => {
+  const { user } = useAuth();
   const {
     isCheckedIn,
     isCheckedOut,
@@ -31,6 +34,18 @@ export const AttendancePage: React.FC = () => {
     checkInLocation,
     checkOutLocation,
   } = useAttendance();
+
+  const todayIst = getIstDateString();
+  const empIdLower = (user?.employeeId || '').trim().toLowerCase();
+  const todayRecord = attendanceHistory.find(
+    (r) =>
+      normalizeToIsoDateString(r.date) === todayIst &&
+      (!empIdLower || (r.employeeId && r.employeeId.trim().toLowerCase() === empIdLower))
+  );
+  const myRegularizations = regularizationRequests.filter(
+    (r) => !empIdLower || (r.employeeId && r.employeeId.trim().toLowerCase() === empIdLower)
+  );
+  const effectiveTodayStatus = todayRecord?.status || (isCheckedIn ? todayStatus : 'Pending');
 
   const [currentTime, setCurrentTime] = useState<string>('');
   const [currentDateFormatted, setCurrentDateFormatted] = useState<string>('');
@@ -127,14 +142,16 @@ export const AttendancePage: React.FC = () => {
           <span className={`text-[11px] font-semibold mt-0.5 block ${
             !isCheckedIn
               ? 'text-[#667085]'
-              : attendanceHistory[0]?.status === 'Half Day Leave' || attendanceHistory[0]?.status === 'Half Day'
+              : effectiveTodayStatus === 'Half Day Leave' || effectiveTodayStatus === 'Half Day' || effectiveTodayStatus === 'Late'
               ? 'text-orange-600 font-bold'
               : 'text-emerald-600'
           }`}>
             {!isCheckedIn
               ? 'Not checked in'
-              : attendanceHistory[0]?.status === 'Half Day Leave' || attendanceHistory[0]?.status === 'Half Day'
+              : effectiveTodayStatus === 'Half Day Leave' || effectiveTodayStatus === 'Half Day'
               ? 'Half Day Leave (Late > 09:10 AM)'
+              : effectiveTodayStatus === 'Late'
+              ? 'Late Arrival'
               : 'On Time (Shift 09:00 AM)'}
           </span>
         </div>
@@ -162,21 +179,37 @@ export const AttendancePage: React.FC = () => {
         <div className="bg-white p-4 rounded-2xl border border-[#E4EAF1] shadow-soft-xs">
           <span className="text-xs text-[#667085] font-medium block">Break Duration</span>
           <span className="text-lg font-extrabold font-mono text-amber-600 mt-1 block">
-            45m
+            {todayRecord?.breakDuration && todayRecord.breakDuration !== '-' ? todayRecord.breakDuration : '0m'}
           </span>
           <span className="text-[11px] text-[#667085] font-medium mt-0.5 block">
-            Allowance: 60m total
+            Shift: 09:00 AM - 05:30 PM IST
           </span>
         </div>
 
         <div className="bg-white p-4 rounded-2xl border border-[#E4EAF1] shadow-soft-xs col-span-2 sm:col-span-1">
           <span className="text-xs text-[#667085] font-medium block">Attendance Status</span>
-          <span className="text-lg font-extrabold text-emerald-600 mt-1 flex items-center gap-1.5">
+          <span
+            className={`text-lg font-extrabold mt-1 flex items-center gap-1.5 ${
+              effectiveTodayStatus === 'Half Day Leave' || effectiveTodayStatus === 'Half Day' || effectiveTodayStatus === 'Late'
+                ? 'text-orange-600'
+                : isCheckedIn
+                ? 'text-emerald-600'
+                : 'text-[#667085]'
+            }`}
+          >
             <CheckCircle2 className="w-5 h-5" />
-            <span>{isCheckedIn ? 'Present' : 'Pending'}</span>
+            <span>
+              {isCheckedIn
+                ? effectiveTodayStatus === 'Half Day Leave' || effectiveTodayStatus === 'Half Day'
+                  ? 'Half Day Leave'
+                  : effectiveTodayStatus === 'Late'
+                  ? 'Late'
+                  : 'Present'
+                : 'Pending'}
+            </span>
           </span>
           <span className="text-[11px] text-[#667085] font-medium mt-0.5 block">
-            Biometric match 100%
+            {checkInLocation ? 'GPS verified punch' : 'Awaiting punch'}
           </span>
         </div>
       </div>
@@ -211,7 +244,12 @@ export const AttendancePage: React.FC = () => {
         </div>
 
         <div className="space-y-3">
-          {regularizationRequests.slice(0, 3).map((item) => (
+          {myRegularizations.length === 0 ? (
+            <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs text-[#667085] text-center">
+              No regularization requests submitted yet.
+            </div>
+          ) : (
+            myRegularizations.slice(0, 3).map((item) => (
             <div
               key={item.id}
               className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex flex-col md:flex-row md:items-center justify-between gap-4"
@@ -256,7 +294,7 @@ export const AttendancePage: React.FC = () => {
                 </span>
               </div>
             </div>
-          ))}
+          )))}
         </div>
       </div>
 
@@ -264,7 +302,7 @@ export const AttendancePage: React.FC = () => {
       <RegularizationModal
         isOpen={isRegModalOpen}
         onClose={() => setIsRegModalOpen(false)}
-        defaultDate="2026-09-18"
+        defaultDate={todayIst}
       />
     </div>
   );

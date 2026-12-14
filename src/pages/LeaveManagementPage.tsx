@@ -16,15 +16,43 @@ import {
 import { useAttendance } from '../context/AttendanceContext';
 import { useAuth } from '../context/AuthContext';
 import { LeaveRequest } from '../types';
+import { DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
+import {
+  countWorkingDaysIso,
+  DEFAULT_WEEKLY_OFF_DAYS,
+  getIstDateString,
+  getWeekdayFromIso,
+  isWeekendIso,
+} from '../utils/dateUtils';
+import {
+  getCompOffCreditPaidPaise,
+  getCompOffPayoutAmountsPaise,
+} from '../utils/compOffHelpers';
+import { formatPaiseAsINR } from '../utils/moneyEngine';
+
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+function getDayLabelFromIso(iso?: string): string {
+  if (!iso) return 'Weekly Off';
+  const dow = getWeekdayFromIso(iso);
+  return dow >= 0 ? WEEKDAY_NAMES[dow] : 'Weekly Off';
+}
 
 export const LeaveManagementPage: React.FC = () => {
-  const { leaveBalances, leaveRequests, applyLeave, cancelLeaveRequest } = useAttendance();
+  const {
+    leaveBalances,
+    leaveRequests,
+    applyLeave,
+    cancelLeaveRequest,
+    compOffCredits,
+    compOffPayouts,
+    attendanceCalendarPolicy,
+  } = useAttendance();
   const { user } = useAuth();
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [requestCategory, setRequestCategory] = useState<'Leave' | 'Permission'>('Leave');
   const [leaveType, setLeaveType] = useState<LeaveRequest['leaveType']>('Casual Leave');
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getIstDateString();
   const [fromDate, setFromDate] = useState(todayStr);
   const [toDate, setToDate] = useState(todayStr);
   const [permFrom, setPermFrom] = useState('02:30 PM');
@@ -32,28 +60,92 @@ export const LeaveManagementPage: React.FC = () => {
   const [reason, setReason] = useState('');
   const [fileName, setFileName] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
 
-  // Calculate day difference
-  const calculateDays = (start: string, end: string) => {
-    const s = new Date(start);
-    const e = new Date(end);
-    const diff = Math.ceil((e.getTime() - s.getTime()) / (1000 * 3600 * 24)) + 1;
-    return Math.max(1, diff || 1);
+  const holidayDateSet = React.useMemo(() => {
+    const activeHolidays = attendanceCalendarPolicy?.holidays ?? DEFAULT_COMPANY_HOLIDAYS;
+    return new Set(activeHolidays.map((h) => h.date));
+  }, [attendanceCalendarPolicy?.holidays]);
+
+  const weeklyOffDays = attendanceCalendarPolicy?.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS;
+
+  const myCompOffCredits = React.useMemo(
+    () =>
+      compOffCredits
+        .filter((c) => c.employeeId.toLowerCase() === (user?.employeeId || '').toLowerCase())
+        .sort((a, b) => (b.earnedDate || '').localeCompare(a.earnedDate || '')),
+    [compOffCredits, user?.employeeId]
+  );
+
+  const myCompOffPayouts = React.useMemo(
+    () =>
+      compOffPayouts
+        .filter((p) => p.employeeId.toLowerCase() === (user?.employeeId || '').toLowerCase())
+        .sort((a, b) => (b.monthKey || '').localeCompare(a.monthKey || '')),
+    [compOffPayouts, user?.employeeId]
+  );
+
+  const availableCompOffCount = myCompOffCredits.filter((c) => c.status === 'Available').length;
+
+  // Calculate actual working days (excludes configured weekly offs & company holidays; Half Day = 0.5 day)
+  const dateRangeInvalid = Boolean(fromDate && toDate && toDate < fromDate);
+  const isHalfDayLeave = leaveType === 'Half Day Leave';
+  const calculatedDays = React.useMemo(() => {
+    if (!fromDate) return 0;
+    if (isHalfDayLeave) {
+      if (isWeekendIso(fromDate, weeklyOffDays) || holidayDateSet.has(fromDate)) return 0;
+      return 0.5;
+    }
+    const effectiveTo = toDate || fromDate;
+    if (effectiveTo < fromDate) return 0;
+    return countWorkingDaysIso(fromDate, effectiveTo, holidayDateSet, weeklyOffDays);
+  }, [fromDate, toDate, isHalfDayLeave, holidayDateSet, weeklyOffDays]);
+
+  const getBalanceAvailable = (typeName: 'Casual Leave' | 'Sick Leave' | 'Earned Leave') => {
+    const match = leaveBalances.find((b) => b.type === typeName);
+    return match ? match.available : 0;
   };
 
-  const calculatedDays = calculateDays(fromDate, toDate);
-
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!reason.trim()) return;
+    if (!reason.trim()) {
+      setSubmitError('Please provide a reason for your request.');
+      return;
+    }
+    if (!fromDate) {
+      setSubmitError('Please select a valid start date.');
+      return;
+    }
+    if (user?.joiningDate && fromDate < user.joiningDate) {
+      setSubmitError(`Cannot apply leave prior to your joining date (${user.joiningDate}).`);
+      return;
+    }
+    const effectiveEnd = requestCategory === 'Permission' || isHalfDayLeave ? fromDate : toDate || fromDate;
+    if (user?.relievingDate && effectiveEnd > user.relievingDate) {
+      setSubmitError(`Cannot apply leave after your relieving date (${user.relievingDate}).`);
+      return;
+    }
+    if (requestCategory === 'Leave') {
+      if (!isHalfDayLeave && dateRangeInvalid) {
+        setSubmitError('End date ("To Date") cannot be earlier than start date ("From Date").');
+        return;
+      }
+      if (calculatedDays <= 0) {
+        setSubmitError('Selected date range contains only weekends or company holidays (0 working days).');
+        return;
+      }
+    }
 
+    setSubmitError(null);
     setIsSubmitting(true);
-    setTimeout(() => {
-      applyLeave({
+    try {
+      await applyLeave({
         category: requestCategory,
         leaveType: requestCategory === 'Permission' ? 'Official Permission (1-2 Hours)' : leaveType,
         fromDate,
-        toDate: requestCategory === 'Permission' ? fromDate : toDate,
+        toDate: requestCategory === 'Permission' || isHalfDayLeave ? fromDate : toDate,
         permissionTime: requestCategory === 'Permission' ? `${permFrom} - ${permTo}` : undefined,
         days: requestCategory === 'Permission' ? 0.25 : calculatedDays,
         reason,
@@ -63,11 +155,26 @@ export const LeaveManagementPage: React.FC = () => {
         department: user?.department || 'General',
         avatarUrl: user?.avatarUrl,
       });
-      setIsSubmitting(false);
       setIsModalOpen(false);
       setReason('');
       setFileName('');
-    }, 350);
+    } catch (err: any) {
+      setSubmitError(err?.message || 'Unable to submit leave request.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleCancelLeave = async (id: string) => {
+    setPageError(null);
+    setCancellingId(id);
+    try {
+      await cancelLeaveRequest(id);
+    } catch (err: any) {
+      setPageError(err?.message || 'Unable to cancel leave request.');
+    } finally {
+      setCancellingId(null);
+    }
   };
 
   const getStatusBadge = (status: LeaveRequest['status']) => {
@@ -98,6 +205,10 @@ export const LeaveManagementPage: React.FC = () => {
     }
   };
 
+  const myLeaveRequests = leaveRequests.filter(
+    (req) => !user?.employeeId || !req.employeeId || req.employeeId.toLowerCase() === user.employeeId.toLowerCase()
+  );
+
   return (
     <div className="space-y-6 sm:space-y-8 animate-fade-in pb-12">
       {/* Top Header */}
@@ -115,13 +226,32 @@ export const LeaveManagementPage: React.FC = () => {
         </div>
 
         <button
-          onClick={() => setIsModalOpen(true)}
+          onClick={() => {
+            setSubmitError(null);
+            setIsModalOpen(true);
+          }}
           className="px-5 py-3 rounded-2xl font-extrabold text-xs sm:text-sm text-white bg-[#3D78C5] hover:bg-[#2c65af] shadow-soft-md hover:shadow-soft-lg transition-all flex items-center justify-center gap-2"
         >
           <Plus className="w-4 h-4" />
           <span>Apply Leave</span>
         </button>
       </div>
+
+      {pageError && (
+        <div className="p-3.5 bg-red-50 border border-red-200 rounded-2xl flex items-center justify-between gap-3 text-xs text-red-700">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+            <span className="font-semibold">{pageError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPageError(null)}
+            className="p-1 rounded-lg hover:bg-red-100 text-red-700"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Leave Balance Cards (Casual 8, Sick 5, Earned 12) */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-6">
@@ -174,6 +304,91 @@ export const LeaveManagementPage: React.FC = () => {
         ))}
       </div>
 
+      {/* Comp Off Credits & Month-End Payout Ledger (D1) */}
+      <div className="bg-white rounded-3xl p-6 border border-[#E4EAF1] shadow-soft-xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#E4EAF1]/70">
+          <div>
+            <h3 className="font-bold text-[#172033] text-base">Compensatory Off (Weekly-Off / Sunday Work) Ledger</h3>
+            <p className="text-xs text-[#667085] mt-0.5">
+              1 credit earned per approved configured weekly-off attendance; unused credits encashed at month-end (monthly gross ÷ 30).
+            </p>
+          </div>
+          <div className="flex items-center gap-2 text-xs">
+            <span className="px-3 py-1 rounded-full font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono">
+              Available Credits: {availableCompOffCount}
+            </span>
+            <span className="px-3 py-1 rounded-full font-bold bg-blue-50 text-[#123B66] border border-blue-200 font-mono">
+              Total Earned: {myCompOffCredits.filter((c) => c.status !== 'Rejected').length}
+            </span>
+          </div>
+        </div>
+
+        {myCompOffCredits.length === 0 ? (
+          <p className="text-xs text-[#667085]">No Comp Off credits recorded yet.</p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            {myCompOffCredits.map((credit) => (
+              <div
+                key={credit.id}
+                className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center justify-between gap-3"
+              >
+                <div>
+                  <span className="font-mono font-bold text-[#123B66] block">
+                    {credit.dayName || getDayLabelFromIso(credit.earnedDate)} {credit.earnedDate}
+                  </span>
+                  <span className="text-[11px] text-[#667085] block mt-0.5">
+                    {credit.status === 'Used'
+                      ? `Used on ${credit.usedDate || '-'}`
+                      : credit.status === 'Paid'
+                      ? `Paid in ${credit.payoutMonthKey || '-'} (${formatPaiseAsINR(getCompOffCreditPaidPaise(credit))})`
+                      : credit.status === 'Rejected'
+                      ? `Rejected by ${credit.rejectedBy || credit.approvedBy}: ${credit.rejectionReason || 'No reason provided'}`
+                      : `Approved by ${credit.approvedBy}`}
+                  </span>
+                </div>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full font-bold text-[10px] border ${
+                    credit.status === 'Available'
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : credit.status === 'Used'
+                      ? 'bg-slate-100 text-slate-700 border-slate-200'
+                      : credit.status === 'Rejected'
+                      ? 'bg-red-50 text-red-700 border-red-200'
+                      : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                  }`}
+                >
+                  {credit.status}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {myCompOffPayouts.length > 0 && (
+          <div className="pt-3 border-t border-[#E4EAF1]/70 space-y-2">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-[#667085] block">
+              Month-End Comp Off Cash Payout History
+            </span>
+            {myCompOffPayouts.map((p) => {
+              const pAmounts = getCompOffPayoutAmountsPaise(p);
+              return (
+                <div
+                  key={p.id}
+                  className="px-3.5 py-2.5 rounded-xl bg-indigo-50/60 border border-indigo-200 flex items-center justify-between text-xs"
+                >
+                  <span className="font-semibold text-[#172033]">
+                    Month <strong className="font-mono">{p.monthKey}</strong> • {p.creditsPaidCount} credit(s) × {formatPaiseAsINR(pAmounts.perDayRatePaise)} (Gross {formatPaiseAsINR(pAmounts.grossSalaryPaise)} ÷ 30)
+                  </span>
+                  <span className="font-mono font-extrabold text-indigo-700">
+                    {formatPaiseAsINR(pAmounts.totalPayoutPaise)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {/* Leave Policy Notice Card */}
       <div className="p-4 sm:p-5 rounded-2xl bg-[#EAF2FB]/60 border border-[#CBE0F7] flex items-start gap-3.5">
         <Sparkles className="w-5 h-5 text-[#3D78C5] flex-shrink-0 mt-0.5" />
@@ -208,7 +423,7 @@ export const LeaveManagementPage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E4EAF1]/70">
-              {leaveRequests.map((req) => {
+              {myLeaveRequests.map((req) => {
                 const isPermission = req.category === 'Permission' || req.leaveType.toLowerCase().includes('permission');
                 return (
                   <tr key={req.id} className="hover:bg-[#F8FAFC] transition-colors">
@@ -251,7 +466,11 @@ export const LeaveManagementPage: React.FC = () => {
                           isPermission ? 'bg-amber-50 text-amber-800' : 'bg-[#EAF2FB] text-[#3D78C5]'
                         }`}
                       >
-                        {isPermission ? '2 Hours' : `${req.days} ${req.days === 1 ? 'day' : 'days'}`}
+                        {isPermission
+                          ? req.permissionTime || '1-2 Hours'
+                          : req.days === 0.5
+                          ? '0.5 day'
+                          : `${req.days} ${req.days === 1 ? 'day' : 'days'}`}
                       </span>
                     </td>
 
@@ -272,10 +491,11 @@ export const LeaveManagementPage: React.FC = () => {
                   <td className="py-4 px-4 text-right whitespace-nowrap">
                     {req.status === 'Pending' ? (
                       <button
-                        onClick={() => cancelLeaveRequest(req.id)}
-                        className="text-xs font-semibold text-red-600 hover:text-red-700 hover:underline"
+                        onClick={() => handleCancelLeave(req.id)}
+                        disabled={cancellingId === req.id}
+                        className="text-xs font-semibold text-red-600 hover:text-red-700 hover:underline disabled:opacity-50"
                       >
-                        Cancel
+                        {cancellingId === req.id ? 'Cancelling...' : 'Cancel'}
                       </button>
                     ) : (
                       <span className="text-xs text-[#667085]">
@@ -352,13 +572,28 @@ export const LeaveManagementPage: React.FC = () => {
                     <label className="text-xs font-bold text-[#172033] block mb-1.5">Leave Type</label>
                     <select
                       value={leaveType}
-                      onChange={(e) => setLeaveType(e.target.value as any)}
+                      onChange={(e) => {
+                        const next = e.target.value as LeaveRequest['leaveType'];
+                        setLeaveType(next);
+                        if (next === 'Half Day Leave') {
+                          setToDate(fromDate);
+                        }
+                      }}
                       className="w-full px-3.5 py-2.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium text-[#172033] focus:outline-none focus:border-[#3D78C5]"
                     >
-                      <option value="Casual Leave">Casual Leave (8 Available)</option>
-                      <option value="Sick Leave">Sick Leave (5 Available)</option>
-                      <option value="Earned Leave">Earned Leave (12 Available)</option>
+                      <option value="Casual Leave">
+                        Casual Leave ({getBalanceAvailable('Casual Leave')} Available)
+                      </option>
+                      <option value="Sick Leave">
+                        Sick Leave ({getBalanceAvailable('Sick Leave')} Available)
+                      </option>
+                      <option value="Earned Leave">
+                        Earned Leave ({getBalanceAvailable('Earned Leave')} Available)
+                      </option>
+                      <option value="Half Day Leave">Half Day Leave (0.5 Day)</option>
+                      <option value="Unpaid Leave (LOP)">Unpaid Leave (LOP)</option>
                       <option value="Compensatory Off">Compensatory Off</option>
+                      <option value="Maternity/Paternity">Maternity/Paternity</option>
                     </select>
                   </div>
 
@@ -368,7 +603,13 @@ export const LeaveManagementPage: React.FC = () => {
                       <input
                         type="date"
                         value={fromDate}
-                        onChange={(e) => setFromDate(e.target.value)}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setFromDate(v);
+                          if (isHalfDayLeave || toDate < v) {
+                            setToDate(v);
+                          }
+                        }}
                         required
                         className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs font-medium text-[#172033] focus:outline-none focus:border-[#3D78C5]"
                       />
@@ -377,17 +618,21 @@ export const LeaveManagementPage: React.FC = () => {
                       <label className="text-xs font-bold text-[#172033] block mb-1.5">To Date</label>
                       <input
                         type="date"
-                        value={toDate}
+                        value={isHalfDayLeave ? fromDate : toDate}
+                        min={fromDate}
+                        disabled={isHalfDayLeave}
                         onChange={(e) => setToDate(e.target.value)}
                         required
-                        className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs font-medium text-[#172033] focus:outline-none focus:border-[#3D78C5]"
+                        className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs font-medium text-[#172033] focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
                       />
                     </div>
                   </div>
 
                   <div className="p-3 rounded-xl bg-[#EAF2FB] text-xs text-[#123B66] font-medium flex items-center justify-between">
-                    <span>Calculated Working Days:</span>
-                    <span className="font-bold font-mono text-sm">{calculatedDays} Day(s)</span>
+                    <span>Calculated Working Days (excl. weekends/holidays):</span>
+                    <span className="font-bold font-mono text-sm">
+                      {calculatedDays} Day{calculatedDays === 1 ? '' : 's'}
+                    </span>
                   </div>
                 </>
               ) : (
@@ -480,6 +725,13 @@ export const LeaveManagementPage: React.FC = () => {
                   </label>
                 </div>
               </div>
+
+              {submitError && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2 text-xs text-red-700">
+                  <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+                  <span className="font-semibold">{submitError}</span>
+                </div>
+              )}
 
               <div className="flex items-center justify-end gap-3 pt-3">
                 <button

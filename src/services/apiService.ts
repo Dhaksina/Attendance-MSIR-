@@ -8,6 +8,7 @@ import {
   TaskItem,
   NotificationItem,
 } from '../types';
+import { getIstDateString } from '../utils/dateUtils';
 import {
   currentUserMock,
   initialAttendanceHistory,
@@ -29,25 +30,13 @@ export interface ApiResponse<T> {
 }
 
 export const apiService = {
-  // Authentication
-  async login(credentials: { employeeIdOrEmail: string; password?: string }): Promise<ApiResponse<UserProfile>> {
-    await delay(300);
-    const { detectRoleFromId, ROLE_PASSWORDS } = await import('../context/AuthContext');
-    const detected = detectRoleFromId(credentials.employeeIdOrEmail);
-    const expected = ROLE_PASSWORDS[detected.roleType];
-
-    if (credentials.password && credentials.password !== expected) {
-      return {
-        success: false,
-        data: currentUserMock,
-        message: `Incorrect password for ${detected.roleLabel}. Please verify credentials.`,
-      };
-    }
-
+  // Authentication (Mock stub deprecated in favor of AuthContext /api/auth/login)
+  async login(_credentials: { employeeIdOrEmail: string; password?: string }): Promise<ApiResponse<UserProfile>> {
+    await delay(100);
     return {
-      success: true,
+      success: false,
       data: currentUserMock,
-      message: 'Logged in successfully',
+      message: 'Use AuthContext login() backed by /api/auth/login.',
     };
   },
 
@@ -136,7 +125,7 @@ export const apiService = {
       ...payload,
       id: `LR-${Math.floor(1000 + Math.random() * 9000)}`,
       status: 'Pending',
-      appliedDate: new Date().toISOString().split('T')[0],
+      appliedDate: getIstDateString(),
     };
     return {
       success: true,

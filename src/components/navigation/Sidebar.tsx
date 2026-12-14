@@ -22,6 +22,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useAttendance } from '../../context/AttendanceContext';
 import { useClaims } from '../../context/ClaimsContext';
 import { getAssignedEmployeesForManager } from '../../utils/managerScope';
+import { getPendingSundayAttendanceApprovals } from '../../utils/compOffHelpers';
 
 interface SidebarProps {
   currentPage: PageId;
@@ -30,14 +31,30 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({ currentPage, onNavigate }) => {
   const { user, role, logout } = useAuth();
-  const { employees, isCheckedIn, isCheckedOut, pendingRegularizationCount, leaveRequests, regularizationRequests } = useAttendance();
+  const {
+    employees,
+    isCheckedIn,
+    isCheckedOut,
+    pendingRegularizationCount,
+    leaveRequests,
+    regularizationRequests,
+    attendanceHistory,
+    compOffCredits,
+    attendanceCalendarPolicy,
+  } = useAttendance();
   const { claimsEnabled, claims } = useClaims();
   const pendingLeaveCount = leaveRequests.filter((l) => l.status === 'Pending').length;
   const totalPendingApprovals = pendingRegularizationCount + pendingLeaveCount;
 
-  // Count pending requests only for employees assigned to this manager
+  // Count pending requests only for employees assigned to this manager (by immutable employeeId)
+  const employeeMetaById = new Map(
+    employees.map((e) => [
+      e.employeeId.toLowerCase(),
+      { joiningDate: e.joiningDate, relievingDate: e.relievingDate, status: e.status },
+    ])
+  );
   const assignedEmployeeIds = new Set(
-    getAssignedEmployeesForManager(employees, user?.name || '').map((e) => e.employeeId.toLowerCase())
+    getAssignedEmployeesForManager(employees, user?.employeeId || '').map((e) => e.employeeId.toLowerCase())
   );
   const managerPendingLeaves = leaveRequests.filter(
     (l) => l.status === 'Pending' && l.employeeId && assignedEmployeeIds.has(l.employeeId.toLowerCase())
@@ -45,7 +62,19 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentPage, onNavigate }) => 
   const managerPendingRegs = regularizationRequests.filter(
     (r) => r.status === 'Pending' && r.employeeId && assignedEmployeeIds.has(r.employeeId.toLowerCase())
   ).length;
-  const managerTotalPending = managerPendingLeaves + managerPendingRegs;
+  const managerPendingSundays =
+    role === 'manager'
+      ? getPendingSundayAttendanceApprovals({
+          attendanceHistory,
+          compOffCredits,
+          allowedEmployeeIds: assignedEmployeeIds,
+          excludeEmployeeId: user?.employeeId,
+          weeklyOffDays: attendanceCalendarPolicy?.weeklyOffDays,
+          holidays: attendanceCalendarPolicy?.holidays,
+          employeeById: employeeMetaById,
+        }).length
+      : 0;
+  const managerTotalPending = managerPendingLeaves + managerPendingRegs + managerPendingSundays;
 
   const managerPendingClaims = claimsEnabled
     ? claims.filter(

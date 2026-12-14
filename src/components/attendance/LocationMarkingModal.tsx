@@ -25,6 +25,7 @@ interface LocationMarkingModalProps {
   initialLocation?: CheckInLocation | null;
   employeeName?: string;
   geofenceEnabled?: boolean;
+  fieldWorkAuthorized?: boolean;
   mode?: 'check-in' | 'check-out';
 }
 
@@ -35,90 +36,94 @@ export const LocationMarkingModal: React.FC<LocationMarkingModalProps> = ({
   initialLocation,
   employeeName = 'Employee',
   geofenceEnabled = true,
+  fieldWorkAuthorized = false,
   mode = 'check-in',
 }) => {
+  const canUseFieldCategories = geofenceEnabled === false || fieldWorkAuthorized === true;
+
   const [locationType, setLocationType] = useState<LocationType>('Office');
   const [selectedPreset, setSelectedPreset] = useState<string>('MSIR HQ');
   const [customSiteName, setCustomSiteName] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
-  
-  // Coordinates state
-  const [lat, setLat] = useState<number>(initialLocation?.latitude || OFFICE_GEOFENCE.latitude);
-  const [lng, setLng] = useState<number>(initialLocation?.longitude || OFFICE_GEOFENCE.longitude);
-  const [accuracy, setAccuracy] = useState<number>(initialLocation?.accuracy || 12);
-  const [address, setAddress] = useState<string>(
-    initialLocation?.address || OFFICE_GEOFENCE.address
-  );
-  
-  const [isLocating, setIsLocating] = useState<boolean>(false);
-  const [statusMessage, setStatusMessage] = useState<string>('GPS Lock Acquired');
-  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
-  // Calibration client presets in Chennai / Tamil Nadu industrial corridors
+  // Live GPS coordinates state (never initialized from office fallback or presets)
+  const [lat, setLat] = useState<number | null>(null);
+  const [lng, setLng] = useState<number | null>(null);
+  const [accuracy, setAccuracy] = useState<number | null>(null);
+  const [address, setAddress] = useState<string>('Acquiring live GPS location...');
+  const [gpsAcquired, setGpsAcquired] = useState<boolean>(false);
+  const [gpsError, setGpsError] = useState<string | null>(null);
+
+  const [isLocating, setIsLocating] = useState<boolean>(false);
+  const [statusMessage, setStatusMessage] = useState<string>('Waiting for live device GPS...');
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  // Descriptive site labels only — never override live device GPS coordinates
   const locationPresets = [
     {
       id: 'MSIR HQ',
       label: 'Science & Industrial Resources HQ',
       type: 'Office' as LocationType,
-      lat: OFFICE_GEOFENCE.latitude,
-      lng: OFFICE_GEOFENCE.longitude,
-      address: OFFICE_GEOFENCE.address,
+      requiresFieldAuth: false,
     },
     {
       id: 'Hyundai',
       label: 'Hyundai Motors India - Plant 2',
       type: 'Client On-Site' as LocationType,
-      lat: 12.9815,
-      lng: 79.9723,
-      address: 'Hyundai Motor India Ltd, Sriperumbudur Industrial Corridor, Chennai',
+      requiresFieldAuth: true,
     },
     {
       id: 'Ashok Leyland',
       label: 'Ashok Leyland Engine Test Facility',
       type: 'Client On-Site' as LocationType,
-      lat: 13.2084,
-      lng: 80.3228,
-      address: 'Ashok Leyland Manufacturing Unit, Ennore, Chennai',
+      requiresFieldAuth: true,
     },
     {
       id: 'TVS Hosur',
       label: 'TVS Motor Facility - Calibration Bay',
       type: 'Field Work' as LocationType,
-      lat: 12.7409,
-      lng: 77.8253,
-      address: 'TVS Motor Company Plant, SIPCOT Industrial Complex, Hosur',
+      requiresFieldAuth: true,
     },
     {
       id: 'Remote',
       label: 'Remote / Work From Home',
       type: 'Work From Home' as LocationType,
-      lat: 12.9716,
-      lng: 80.2184,
-      address: 'Approved Work From Home Location (Chennai Region)',
+      requiresFieldAuth: true,
     },
   ];
 
-  // Detect live GPS
+  // Detect fresh live device GPS without falling back to fake HQ coordinates
   const detectLiveGPS = () => {
+    setGpsError(null);
+    setSubmitError(null);
     if (typeof window === 'undefined' || !('geolocation' in navigator)) {
-      setStatusMessage('Geolocation unavailable on this device. Using calibrated office geofence.');
+      const msg = 'Geolocation is not supported by this browser. Enable GPS to mark attendance.';
+      setGpsAcquired(false);
+      setLat(null);
+      setLng(null);
+      setGpsError(msg);
+      setStatusMessage(msg);
       return;
     }
 
     setIsLocating(true);
-    setStatusMessage('Querying satellite GPS coordinates...');
+    setStatusMessage('Querying live satellite/device GPS coordinates...');
 
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
-        const detectedLat = Number(pos.coords.latitude.toFixed(5));
-        const detectedLng = Number(pos.coords.longitude.toFixed(5));
-        const detectedAcc = Math.round(pos.coords.accuracy || 15);
+        const detectedLat = Number(pos.coords.latitude.toFixed(6));
+        const detectedLng = Number(pos.coords.longitude.toFixed(6));
+        const detectedAcc = Math.max(1, Math.round(pos.coords.accuracy || 15));
 
         setLat(detectedLat);
         setLng(detectedLng);
         setAccuracy(detectedAcc);
+        setGpsAcquired(true);
+        setGpsError(null);
+        setAddress(`GPS Position: ${detectedLat.toFixed(5)}° N, ${detectedLng.toFixed(5)}° E`);
 
-        // Reverse geocode
+        // Optional human-readable reverse geocode
         try {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), 3500);
@@ -140,7 +145,7 @@ export const LocationMarkingModal: React.FC<LocationMarkingModalProps> = ({
             }
           }
         } catch {
-          setAddress(`GPS Position: ${detectedLat}° N, ${detectedLng}° E`);
+          // Keep GPS coordinate string cleanly
         }
 
         setIsLocating(false);
@@ -148,72 +153,129 @@ export const LocationMarkingModal: React.FC<LocationMarkingModalProps> = ({
       },
       (err) => {
         setIsLocating(false);
-        if (err.code === 1) {
-          setStatusMessage('Location permission denied. You can select an approved client preset below.');
-        } else {
-          setStatusMessage('GPS timeout. Fallback to calibrated site perimeter.');
-        }
+        setGpsAcquired(false);
+        setLat(null);
+        setLng(null);
+        setAccuracy(null);
+        const msg =
+          err.code === 1
+            ? 'Location permission denied. Allow browser location access and click Re-detect GPS.'
+            : 'Unable to acquire live GPS signal. Move to an area with GPS reception and retry.';
+        setGpsError(msg);
+        setStatusMessage(msg);
       },
-      { enableHighAccuracy: true, timeout: 8000, maximumAge: 0 }
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
     );
   };
 
   useEffect(() => {
     if (isOpen) {
-      if (!initialLocation) {
-        detectLiveGPS();
-      } else {
-        setLat(initialLocation.latitude);
-        setLng(initialLocation.longitude);
-        setAccuracy(initialLocation.accuracy || 12);
-        setAddress(initialLocation.address);
-        setLocationType(initialLocation.locationType || 'Office');
+      setSubmitError(null);
+      setGpsError(null);
+      setGpsAcquired(false);
+      setLat(null);
+      setLng(null);
+      if (!canUseFieldCategories) {
+        setLocationType('Office');
+        setSelectedPreset('MSIR HQ');
+      } else if (initialLocation?.locationType) {
+        setLocationType(initialLocation.locationType);
       }
+      detectLiveGPS();
     }
-  }, [isOpen]);
+  }, [isOpen, mode, canUseFieldCategories]);
+
+  const handleSelectCategory = (nextType: LocationType) => {
+    if (nextType !== 'Office' && !canUseFieldCategories) {
+      setSubmitError(
+        'Client On-Site, Field Work, and Remote check-ins require HR Admin field-work authorization.'
+      );
+      return;
+    }
+    setSubmitError(null);
+    setLocationType(nextType);
+    if (nextType === 'Office') {
+      setSelectedPreset('MSIR HQ');
+    }
+  };
 
   const handleSelectPreset = (preset: typeof locationPresets[0]) => {
+    if (preset.requiresFieldAuth && !canUseFieldCategories) {
+      setSubmitError(
+        `"${preset.label}" requires field-work authorization. Restricted accounts must punch within office HQ.`
+      );
+      return;
+    }
+    // Preset sets site label & category ONLY — live device GPS coordinates remain untouched
+    setSubmitError(null);
     setSelectedPreset(preset.id);
     setLocationType(preset.type);
-    setLat(preset.lat);
-    setLng(preset.lng);
-    setAddress(preset.address);
     setCustomSiteName(preset.label);
-    setStatusMessage(`Marked preset: ${preset.label}`);
   };
 
   const handleConfirm = async () => {
-    setIsSubmitting(true);
-    const resolvedAddress = customSiteName ? `${customSiteName} - ${address}` : address;
+    setSubmitError(null);
+    if (!gpsAcquired || lat === null || lng === null) {
+      setSubmitError('Live device GPS coordinates are required before submitting.');
+      return;
+    }
     const geo = verifyGeofence(lat, lng);
+    if (!geo.isValid) {
+      setSubmitError('Invalid GPS coordinates detected. Please re-detect GPS.');
+      return;
+    }
+    if (!canUseFieldCategories && locationType !== 'Office') {
+      setSubmitError('Unauthorized work category. Only Office HQ punches are permitted for your account.');
+      return;
+    }
+    if (!canUseFieldCategories && !geo.isWithin) {
+      setSubmitError(
+        `Outside permitted office geofence (${geo.distance}m away, max ${geo.permittedRadius}m).`
+      );
+      return;
+    }
 
-    const isCompliant = geofenceEnabled === false ? true : geo.isWithin;
+    setIsSubmitting(true);
+    try {
+      const resolvedAddress = customSiteName ? `${customSiteName} - ${address}` : address;
+      const finalLocation: Partial<CheckInLocation> = {
+        latitude: lat,
+        longitude: lng,
+        accuracy: accuracy || 15,
+        address: resolvedAddress,
+        city: address.includes('Hosur') ? 'Hosur' : 'Chennai',
+        locationType,
+        siteName: customSiteName || selectedPreset,
+        notes,
+        source: 'GPS (High Accuracy)',
+        mapsUrl: `https://www.google.com/maps?q=${lat},${lng}`,
+        isWithinGeofence: geo.isWithin,
+        geofenceDistance: geo.distance,
+        permittedRadius: geo.permittedRadius,
+      };
 
-    const finalLocation: Partial<CheckInLocation> = {
-      latitude: lat,
-      longitude: lng,
-      accuracy,
-      address: resolvedAddress,
-      city: address.includes('Hosur') ? 'Hosur' : 'Chennai',
-      locationType,
-      siteName: customSiteName || selectedPreset,
-      notes,
-      source: selectedPreset === 'MSIR HQ' ? 'Office Geofence' : 'Manual Pinpoint',
-      mapsUrl: `https://www.google.com/maps?q=${lat},${lng}`,
-      isWithinGeofence: isCompliant,
-      geofenceDistance: geo.distance,
-      permittedRadius: geo.permittedRadius,
-    };
-
-    await onConfirm(finalLocation);
-    setIsSubmitting(false);
-    onClose();
+      await onConfirm(finalLocation);
+      onClose();
+    } catch (err: any) {
+      setSubmitError(err?.message || 'Unable to verify punch location with server.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   if (!isOpen) return null;
 
-  // OpenStreetMap embed URL with exact pin marker
-  const mapEmbedUrl = `https://www.openstreetmap.org/export/embed.html?bbox=${lng - 0.007}%2C${lat - 0.007}%2C${lng + 0.007}%2C${lat + 0.007}&layer=mapnik&marker=${lat}%2C${lng}`;
+  const hasValidGps = gpsAcquired && lat !== null && lng !== null;
+  const liveGeo = hasValidGps ? verifyGeofence(lat, lng) : null;
+  const isBlockedByPolicy =
+    !hasValidGps ||
+    isLocating ||
+    (!canUseFieldCategories && (locationType !== 'Office' || !liveGeo?.isWithin));
+
+  // OpenStreetMap embed URL ONLY when live GPS is acquired
+  const mapEmbedUrl = hasValidGps
+    ? `https://www.openstreetmap.org/export/embed.html?bbox=${lng - 0.007}%2C${lat - 0.007}%2C${lng + 0.007}%2C${lat + 0.007}&layer=mapnik&marker=${lat}%2C${lng}`
+    : '';
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in">
@@ -273,54 +335,80 @@ export const LocationMarkingModal: React.FC<LocationMarkingModalProps> = ({
                   <RefreshCw className={`w-3 h-3 ${isLocating ? 'animate-spin' : ''}`} />
                   <span>Re-detect GPS</span>
                 </button>
-                <a
-                  href={`https://www.google.com/maps?q=${lat},${lng}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-xs font-semibold text-[#667085] hover:text-[#172033] flex items-center gap-1"
-                >
-                  <span>Google Maps</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
+                {hasValidGps && (
+                  <a
+                    href={`https://www.google.com/maps?q=${lat},${lng}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-xs font-semibold text-[#667085] hover:text-[#172033] flex items-center gap-1"
+                  >
+                    <span>Google Maps</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
               </div>
             </div>
 
-            {/* Embedded Live Map */}
+            {/* Embedded Live Map or Required GPS Prompt */}
             <div className="relative w-full h-56 sm:h-64 rounded-2xl overflow-hidden border border-[#E4EAF1] shadow-soft-inner bg-slate-100">
-              <iframe
-                title="Punch Location Map"
-                src={mapEmbedUrl}
-                className="w-full h-full border-0 pointer-events-auto"
-                loading="lazy"
-              />
+              {hasValidGps ? (
+                <>
+                  <iframe
+                    title="Punch Location Map"
+                    src={mapEmbedUrl}
+                    className="w-full h-full border-0 pointer-events-auto"
+                    loading="lazy"
+                  />
 
-              {/* Floating Pin Overlay Card */}
-              <div className="absolute bottom-2.5 left-2.5 right-2.5 bg-white/95 backdrop-blur-md p-2.5 rounded-xl border border-[#E4EAF1] shadow-soft-md flex items-center justify-between gap-2 text-xs">
-                <div className="min-w-0 flex-1">
-                  <p className="font-bold text-[#172033] truncate flex items-center gap-1.5">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse flex-shrink-0" />
-                    <span className="truncate">{address}</span>
-                  </p>
-                  <p className="text-[10px] text-[#667085] font-mono mt-0.5">
-                    {lat.toFixed(4)}° N, {lng.toFixed(4)}° E • Accuracy ±{accuracy}m
-                  </p>
+                  {/* Floating Pin Overlay Card */}
+                  <div className="absolute bottom-2.5 left-2.5 right-2.5 bg-white/95 backdrop-blur-md p-2.5 rounded-xl border border-[#E4EAF1] shadow-soft-md flex items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0 flex-1">
+                      <p className="font-bold text-[#172033] truncate flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse flex-shrink-0" />
+                        <span className="truncate">{address}</span>
+                      </p>
+                      <p className="text-[10px] text-[#667085] font-mono mt-0.5">
+                        {lat!.toFixed(4)}° N, {lng!.toFixed(4)}° E • Accuracy ±{accuracy || 15}m
+                      </p>
+                    </div>
+                    <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200 whitespace-nowrap">
+                      GPS Verified
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-2.5 bg-slate-50">
+                  <AlertCircle className={`w-8 h-8 ${gpsError ? 'text-red-500' : 'text-[#3D78C5] animate-pulse'}`} />
+                  <p className="text-xs font-bold text-[#172033] max-w-md">{statusMessage}</p>
+                  <button
+                    type="button"
+                    onClick={detectLiveGPS}
+                    disabled={isLocating}
+                    className="px-4 py-1.5 rounded-xl text-xs font-bold text-white bg-[#123B66] hover:bg-[#1a4a7f] disabled:opacity-50"
+                  >
+                    {isLocating ? 'Detecting GPS...' : 'Retry Live GPS'}
+                  </button>
                 </div>
-                <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200 whitespace-nowrap">
-                  GPS Active
-                </span>
-              </div>
+              )}
             </div>
           </div>
 
           {/* Location Type Selector */}
           <div className="space-y-2">
-            <label className="text-xs font-bold uppercase tracking-wider text-[#667085] block">
-              1. Select Work Location Category
-            </label>
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-bold uppercase tracking-wider text-[#667085] block">
+                1. Select Work Location Category
+              </label>
+              {!canUseFieldCategories && (
+                <span className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                  Field / Remote Categories Locked (HQ Policy)
+                </span>
+              )}
+            </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               <button
                 type="button"
-                onClick={() => setLocationType('Office')}
+                onClick={() => handleSelectCategory('Office')}
                 className={`p-3 rounded-2xl border text-left transition-all flex flex-col items-center sm:items-start text-center sm:text-left gap-1.5 ${
                   locationType === 'Office'
                     ? 'border-[#3D78C5] bg-[#EAF2FB] text-[#123B66] shadow-soft-xs ring-2 ring-[#3D78C5]/20'
@@ -336,8 +424,9 @@ export const LocationMarkingModal: React.FC<LocationMarkingModalProps> = ({
 
               <button
                 type="button"
-                onClick={() => setLocationType('Client On-Site')}
-                className={`p-3 rounded-2xl border text-left transition-all flex flex-col items-center sm:items-start text-center sm:text-left gap-1.5 ${
+                disabled={!canUseFieldCategories}
+                onClick={() => handleSelectCategory('Client On-Site')}
+                className={`p-3 rounded-2xl border text-left transition-all flex flex-col items-center sm:items-start text-center sm:text-left gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed ${
                   locationType === 'Client On-Site'
                     ? 'border-[#3D78C5] bg-[#EAF2FB] text-[#123B66] shadow-soft-xs ring-2 ring-[#3D78C5]/20'
                     : 'border-[#E4EAF1] bg-white hover:bg-[#F8FAFC] text-[#667085]'
@@ -346,14 +435,17 @@ export const LocationMarkingModal: React.FC<LocationMarkingModalProps> = ({
                 <Factory className={`w-5 h-5 ${locationType === 'Client On-Site' ? 'text-[#3D78C5]' : 'text-[#667085]'}`} />
                 <div>
                   <span className="text-xs font-bold block">Client Site</span>
-                  <span className="text-[10px] text-[#667085] block">Factory Unit</span>
+                  <span className="text-[10px] text-[#667085] block">
+                    {canUseFieldCategories ? 'Factory Unit' : 'Auth Required'}
+                  </span>
                 </div>
               </button>
 
               <button
                 type="button"
-                onClick={() => setLocationType('Field Work')}
-                className={`p-3 rounded-2xl border text-left transition-all flex flex-col items-center sm:items-start text-center sm:text-left gap-1.5 ${
+                disabled={!canUseFieldCategories}
+                onClick={() => handleSelectCategory('Field Work')}
+                className={`p-3 rounded-2xl border text-left transition-all flex flex-col items-center sm:items-start text-center sm:text-left gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed ${
                   locationType === 'Field Work'
                     ? 'border-[#3D78C5] bg-[#EAF2FB] text-[#123B66] shadow-soft-xs ring-2 ring-[#3D78C5]/20'
                     : 'border-[#E4EAF1] bg-white hover:bg-[#F8FAFC] text-[#667085]'
@@ -362,14 +454,17 @@ export const LocationMarkingModal: React.FC<LocationMarkingModalProps> = ({
                 <Car className={`w-5 h-5 ${locationType === 'Field Work' ? 'text-[#3D78C5]' : 'text-[#667085]'}`} />
                 <div>
                   <span className="text-xs font-bold block">Field Visit</span>
-                  <span className="text-[10px] text-[#667085] block">Mobile Lab</span>
+                  <span className="text-[10px] text-[#667085] block">
+                    {canUseFieldCategories ? 'Mobile Lab' : 'Auth Required'}
+                  </span>
                 </div>
               </button>
 
               <button
                 type="button"
-                onClick={() => setLocationType('Work From Home')}
-                className={`p-3 rounded-2xl border text-left transition-all flex flex-col items-center sm:items-start text-center sm:text-left gap-1.5 ${
+                disabled={!canUseFieldCategories}
+                onClick={() => handleSelectCategory('Work From Home')}
+                className={`p-3 rounded-2xl border text-left transition-all flex flex-col items-center sm:items-start text-center sm:text-left gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed ${
                   locationType === 'Work From Home'
                     ? 'border-[#3D78C5] bg-[#EAF2FB] text-[#123B66] shadow-soft-xs ring-2 ring-[#3D78C5]/20'
                     : 'border-[#E4EAF1] bg-white hover:bg-[#F8FAFC] text-[#667085]'
@@ -378,33 +473,39 @@ export const LocationMarkingModal: React.FC<LocationMarkingModalProps> = ({
                 <Home className={`w-5 h-5 ${locationType === 'Work From Home' ? 'text-[#3D78C5]' : 'text-[#667085]'}`} />
                 <div>
                   <span className="text-xs font-bold block">Remote</span>
-                  <span className="text-[10px] text-[#667085] block">WFH Approved</span>
+                  <span className="text-[10px] text-[#667085] block">
+                    {canUseFieldCategories ? 'WFH Approved' : 'Auth Required'}
+                  </span>
                 </div>
               </button>
             </div>
           </div>
 
-          {/* Quick Facility / Client Presets */}
+          {/* Site Label Presets (labels ONLY; never override GPS coordinates) */}
           <div className="space-y-2">
             <label className="text-xs font-bold uppercase tracking-wider text-[#667085] block">
-              2. Quick Location Marking Presets
+              2. Site / Client Assignment Label (Live GPS Coordinates Preserved)
             </label>
             <div className="flex flex-wrap gap-2">
-              {locationPresets.map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => handleSelectPreset(preset)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all flex items-center gap-1.5 ${
-                    selectedPreset === preset.id
-                      ? 'bg-[#123B66] text-white border-[#123B66] shadow-soft-xs'
-                      : 'bg-[#F8FAFC] text-[#172033] border-[#E4EAF1] hover:bg-[#EAF2FB]'
-                  }`}
-                >
-                  <MapPin className="w-3.5 h-3.5" />
-                  <span>{preset.label}</span>
-                </button>
-              ))}
+              {locationPresets.map((preset) => {
+                const locked = preset.requiresFieldAuth && !canUseFieldCategories;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    disabled={locked}
+                    onClick={() => handleSelectPreset(preset)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed ${
+                      selectedPreset === preset.id
+                        ? 'bg-[#123B66] text-white border-[#123B66] shadow-soft-xs'
+                        : 'bg-[#F8FAFC] text-[#172033] border-[#E4EAF1] hover:bg-[#EAF2FB]'
+                    }`}
+                  >
+                    <MapPin className="w-3.5 h-3.5" />
+                    <span>{preset.label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -439,29 +540,39 @@ export const LocationMarkingModal: React.FC<LocationMarkingModalProps> = ({
 
           {/* Geofence Compliance Banner */}
           {(() => {
-            const geo = verifyGeofence(lat, lng);
-            const isOfficePunch = locationType === 'Office';
-            const isExempted = geofenceEnabled === false;
+            if (!liveGeo) {
+              return (
+                <div className="p-3.5 rounded-2xl border border-red-200 bg-red-50 text-red-900 flex items-center gap-2.5 text-xs">
+                  <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0" />
+                  <div>
+                    <p className="font-bold">Live Device GPS Required</p>
+                    <p className="text-[11px]">
+                      {gpsError || 'Acquire live browser GPS coordinates before checking in or out.'}
+                    </p>
+                  </div>
+                </div>
+              );
+            }
 
-            if (isExempted) {
+            if (canUseFieldCategories) {
               return (
                 <div className="p-3.5 rounded-2xl border border-purple-200 bg-purple-50/80 text-purple-900 flex items-center justify-between gap-3 text-xs">
                   <div className="flex items-center gap-2.5">
                     <ShieldCheck className="w-5 h-5 flex-shrink-0 text-purple-600" />
                     <div>
                       <div className="flex items-center gap-2">
-                        <p className="font-bold">Geofence Policy: Exempted Account</p>
+                        <p className="font-bold">Field-Work / Geofence Policy: Authorized</p>
                         <span className="font-mono text-[11px] font-bold text-purple-700">
-                          ({geo.distance}m from HQ Center)
+                          ({liveGeo.distance}m from HQ Center)
                         </span>
                       </div>
                       <p className="text-[11px] text-purple-800">
-                        This employee account is configured as Geofence Exempted. You can check in from field, client site, or remote locations without distance warnings.
+                        This employee is authorized for field / client-site check-ins using verified live device GPS.
                       </p>
                     </div>
                   </div>
                   <span className="text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-1 rounded-full whitespace-nowrap bg-purple-100 text-purple-800 border border-purple-300">
-                    Policy Exempted
+                    Field Authorized
                   </span>
                 </div>
               );
@@ -470,72 +581,78 @@ export const LocationMarkingModal: React.FC<LocationMarkingModalProps> = ({
             return (
               <div
                 className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-xs ${
-                  geo.isWithin || !isOfficePunch
+                  liveGeo.isWithin
                     ? 'bg-emerald-50/80 border-emerald-200 text-emerald-900'
-                    : 'bg-amber-50/90 border-amber-300 text-amber-900'
+                    : 'bg-red-50/90 border-red-300 text-red-900'
                 }`}
               >
                 <div className="flex items-center gap-2.5">
                   <ShieldCheck
                     className={`w-5 h-5 flex-shrink-0 ${
-                      geo.isWithin || !isOfficePunch ? 'text-emerald-600' : 'text-amber-600'
+                      liveGeo.isWithin ? 'text-emerald-600' : 'text-red-600'
                     }`}
                   />
                   <div>
                     <div className="flex items-center gap-2">
                       <p className="font-bold">
-                        {geo.isWithin
-                          ? 'Within Office Geofence Perimeter'
-                          : isOfficePunch
-                          ? 'Outside Permitted Office Geofence'
-                          : `${locationType} Attendance Log`}
+                        {liveGeo.isWithin ? 'Within Office Geofence Perimeter' : 'Outside Permitted Office Geofence'}
                       </p>
                       <span className="font-mono text-[11px] font-bold">
-                        ({geo.distance}m from HQ Center)
+                        ({liveGeo.distance}m from HQ Center)
                       </span>
                     </div>
                     <p className="text-[11px] opacity-90">
-                      {geo.isWithin
-                        ? `Permitted office radius: ≤ ${geo.permittedRadius}m. Geofence verification passed.`
-                        : isOfficePunch
-                        ? `Caution: Check-in point is ${geo.distance}m away (permitted radius ≤ ${geo.permittedRadius}m). Manager review may be flagged.`
-                        : `Authorized out-of-office location. Permitted radius for campus is ${geo.permittedRadius}m.`}
+                      {liveGeo.isWithin
+                        ? `Permitted office radius: ≤ ${liveGeo.permittedRadius}m. Geofence verification passed.`
+                        : `Punch blocked: distance is ${liveGeo.distance}m (permitted ≤ ${liveGeo.permittedRadius}m). Move inside office perimeter.`}
                     </p>
                   </div>
                 </div>
                 <span
                   className={`text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-1 rounded-full whitespace-nowrap ${
-                    geo.isWithin
+                    liveGeo.isWithin
                       ? 'bg-emerald-100 text-emerald-800'
-                      : isOfficePunch
-                      ? 'bg-amber-100 text-amber-800'
-                      : 'bg-blue-100 text-blue-800'
+                      : 'bg-red-100 text-red-800'
                   }`}
                 >
-                  {geo.isWithin ? 'Verified In-Bounds' : isOfficePunch ? 'Out of Range' : 'Field Authorized'}
+                  {liveGeo.isWithin ? 'Verified In-Bounds' : 'Out of Range'}
                 </span>
               </div>
             );
           })()}
+
+          {submitError && (
+            <div className="p-3 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2 text-xs text-red-700">
+              <AlertCircle className="w-4 h-4 text-red-500 flex-shrink-0 mt-0.5" />
+              <span className="font-semibold">{submitError}</span>
+            </div>
+          )}
         </div>
 
         {/* Modal Actions */}
         <div className="p-4 sm:p-5 bg-[#F8FAFC] border-t border-[#E4EAF1] flex items-center justify-end gap-3">
           <button
             type="button"
+            disabled={isSubmitting}
             onClick={onClose}
-            className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#EAF2FB] hover:text-[#123B66] transition-colors"
+            className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#EAF2FB] hover:text-[#123B66] transition-colors disabled:opacity-50"
           >
             Cancel
           </button>
           <button
             type="button"
             onClick={handleConfirm}
-            disabled={isSubmitting}
+            disabled={isSubmitting || isBlockedByPolicy}
             className="px-6 py-2.5 rounded-xl text-xs font-extrabold text-white bg-gradient-to-r from-[#123B66] to-[#1e5894] hover:from-[#194c80] hover:to-[#256bb3] shadow-soft-md hover:shadow-glow-blue transition-all flex items-center gap-2 disabled:opacity-50"
           >
             <CheckCircle2 className="w-4 h-4 text-[#F5C542]" />
-            <span>{mode === 'check-out' ? 'Confirm & Mark Check Out' : 'Confirm & Mark Check In'}</span>
+            <span>
+              {isSubmitting
+                ? 'Verifying GPS...'
+                : mode === 'check-out'
+                  ? 'Confirm & Mark Check Out'
+                  : 'Confirm & Mark Check In'}
+            </span>
           </button>
         </div>
       </div>

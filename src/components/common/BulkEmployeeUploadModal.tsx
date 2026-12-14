@@ -13,37 +13,57 @@ import {
   FileText,
 } from 'lucide-react';
 import { EmployeeDirectoryItem } from '../../types';
-import { dbService } from '../../services/dbService';
+
+interface ImportRowError {
+  employeeId: string;
+  reason: string;
+}
+
+interface ImportBatchResult {
+  created?: Array<{ employeeId: string; fullName: string; tempPassword?: string }>;
+  errors?: ImportRowError[];
+}
 
 interface BulkEmployeeUploadModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onImportComplete: (importedEmployees: EmployeeDirectoryItem[]) => void;
+  existingManagers?: Array<{ employeeId: string; fullName: string; designation?: string }>;
+  onImportComplete: (importedEmployees: EmployeeDirectoryItem[]) => Promise<ImportBatchResult | void> | void;
 }
 
-const SAMPLE_CSV = `FullName,EmployeeId,Designation,Department,Email,Phone,Role,Manager,Shift,Password
-Karthik Raman,EMP41001,Senior Mass Calibration Engineer,Mechanical & Mass Calibration,karthik.r@msircalibration.com,+91 98765 00001,Employee,Dr. S. Narayanan,General Shift,msirindia1
-Dr. S. Narayanan,M1001,Technical Director (Calibration),Mechanical & Mass Calibration,narayanan.s@msircalibration.com,+91 98765 00002,Manager,Executive Management,General Shift,msirindia1
-Priya Sundaram,EMP41002,Quality Manager (ISO/IEC 17025),Quality Assurance & NABL Accreditation,priya.s@msircalibration.com,+91 98765 00003,Manager,Executive Management,General Shift,msirindia1
-Vignesh Kumar,EMP41003,Thermal & Temperature Calibration Engineer,Thermal & Temperature Calibration,vignesh.k@msircalibration.com,+91 98765 00004,Employee,Dr. S. Narayanan,General Shift,msirindia1
-Ananya Iyer,EMP41004,Electro-Technical Metrology Specialist,Electro-Technical Calibration,ananya.i@msircalibration.com,+91 98765 00005,Employee,Dr. S. Narayanan,General Shift,msirindia1
-Manoj Balaji,EMP41005,Dimensional Metrology Specialist,Dimensional Metrology & Calibration,manoj.b@msircalibration.com,+91 98765 00006,Employee,Dr. S. Narayanan,General Shift,msirindia1
-Suresh Kumar,EMP41006,Pressure & Vacuum Calibration Technician,Pressure & Vacuum Calibration,suresh.k@msircalibration.com,+91 98765 00007,Employee,Dr. S. Narayanan,General Shift,msirindia1
+const SAMPLE_CSV = `FullName,EmployeeId,Designation,Department,Email,Phone,Role,ManagerEmployeeId,Shift
+Karthik Raman,EMP41001,Senior Mass Calibration Engineer,Mechanical & Mass Calibration,karthik.r@msircalibration.com,+91 98765 00001,Employee,M1001,General Shift
+Dr. S. Narayanan,M1001,Technical Director (Calibration),Mechanical & Mass Calibration,narayanan.s@msircalibration.com,+91 98765 00002,Manager,,General Shift
 `;
 
 export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = ({
   isOpen,
   onClose,
+  existingManagers = [],
   onImportComplete,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [parsedEmployees, setParsedEmployees] = useState<EmployeeDirectoryItem[]>([]);
+  const [parseErrors, setParseErrors] = useState<ImportRowError[]>([]);
+  const [importSummary, setImportSummary] = useState<{
+    createdCount: number;
+    errors: ImportRowError[];
+  } | null>(null);
   const [csvText, setCsvText] = useState('');
   const [mode, setMode] = useState<'upload' | 'paste'>('upload');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
 
   if (!isOpen) return null;
+
+  const resetAndClose = () => {
+    setParsedEmployees([]);
+    setParseErrors([]);
+    setImportSummary(null);
+    setErrorMsg(null);
+    setCsvText('');
+    onClose();
+  };
 
   const downloadSampleTemplate = () => {
     const blob = new Blob([SAMPLE_CSV], { type: 'text/csv;charset=utf-8;' });
@@ -58,6 +78,8 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
 
   const parseCsvContent = (content: string) => {
     setErrorMsg(null);
+    setImportSummary(null);
+    setParseErrors([]);
     const lines = content.trim().split(/\r?\n/).filter((l) => l.trim().length > 0);
     if (lines.length < 2) {
       setErrorMsg('CSV file is empty or missing headers.');
@@ -82,58 +104,105 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
     const emailIdx = getColIndex(['email', 'mail', 'workemail']);
     const phoneIdx = getColIndex(['phone', 'mobile', 'contact']);
     const roleIdx = getColIndex(['role', 'ismanager', 'type']);
-    const mgrIdx = getColIndex(['manager', 'reportingmanager', 'managername']);
+    const mgrIdx = getColIndex(['manageremployeeid', 'manager', 'reportingmanager', 'managername']);
     const shiftIdx = getColIndex(['shift', 'shiftname']);
-    const passIdx = getColIndex(['password', 'pwd']);
 
     const employees: EmployeeDirectoryItem[] = [];
+    const skippedRows: ImportRowError[] = [];
+    const seenIds = new Set<string>();
+    const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 
-    rows.forEach((line, index) => {
-      // Split by comma ignoring commas inside quotes
+    // Pre-pass: collect managers declared inside the CSV itself so preview resolution works by ID or fullName
+    const batchManagers: Array<{ employeeId: string; fullName: string }> = [...existingManagers];
+    rows.forEach((line) => {
       const values = line.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/).map((v) => v.trim().replace(/^"|"$/g, ''));
-      if (values.length < 2) return;
+      const fullName = (nameIdx !== -1 ? values[nameIdx] : values[0] || '').trim();
+      const employeeId = (idIdx !== -1 ? values[idIdx] : values[1] || '').trim().toUpperCase();
+      const roleStr = roleIdx !== -1 ? values[roleIdx].toLowerCase() : '';
+      const isManager = roleStr === 'manager' || roleStr === 'true' || roleStr === 'yes';
+      if (fullName && employeeId && isManager) {
+        batchManagers.push({ employeeId, fullName });
+      }
+    });
 
-      const fullName = nameIdx !== -1 ? values[nameIdx] : values[0] || `Employee ${index + 1}`;
-      const rawId = idIdx !== -1 ? values[idIdx] : values[1] || `EMP${41001 + index}`;
+    rows.forEach((line, idx) => {
+      const rowNum = idx + 2;
+      const values = line.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/).map((v) => v.trim().replace(/^"|"$/g, ''));
+      if (values.length < 2) {
+        skippedRows.push({ employeeId: `Row ${rowNum}`, reason: 'Too few CSV columns.' });
+        return;
+      }
+
+      const fullName = (nameIdx !== -1 ? values[nameIdx] : values[0] || '').trim();
+      const rawId = (idIdx !== -1 ? values[idIdx] : values[1] || '').trim();
       const employeeId = rawId.toUpperCase();
+      if (!fullName || !employeeId || employeeId === 'ADMIN') {
+        skippedRows.push({
+          employeeId: employeeId || `Row ${rowNum}`,
+          reason: 'Missing Full Name or invalid Employee ID (ADMIN reserved).',
+        });
+        return;
+      }
+      if (seenIds.has(employeeId)) {
+        skippedRows.push({ employeeId, reason: `Duplicate Employee ID in CSV at row ${rowNum}.` });
+        return;
+      }
+      seenIds.add(employeeId);
+
       const designation = desigIdx !== -1 ? values[desigIdx] : 'Staff Specialist';
       const department = deptIdx !== -1 ? values[deptIdx] : 'General';
-      const email = emailIdx !== -1 ? values[emailIdx] : `${employeeId.toLowerCase()}@atenhr.com`;
-      const phone = phoneIdx !== -1 ? values[phoneIdx] : '+91 98765 00000';
+      const email = emailIdx !== -1 ? values[emailIdx] : '';
+      const phone = phoneIdx !== -1 ? values[phoneIdx] : '';
       const roleStr = roleIdx !== -1 ? values[roleIdx].toLowerCase() : '';
-      const isManager =
-        roleStr.includes('manager') ||
-        roleStr === 'true' ||
-        roleStr === 'yes' ||
-        designation.toLowerCase().includes('director') ||
-        designation.toLowerCase().includes('manager');
-      const manager = mgrIdx !== -1 ? values[mgrIdx] : isManager ? 'Executive Board' : 'Reporting Manager';
+      const isManager = roleStr === 'manager' || roleStr === 'true' || roleStr === 'yes';
+      const rawManagerRef = mgrIdx !== -1 ? values[mgrIdx].trim() : '';
+
+      // Best-effort client preview resolution by ID or Name (authoritative resolution runs server-side)
+      let previewMgrId: string | null = rawManagerRef || null;
+      let previewMgrLabel = rawManagerRef || 'Executive Management';
+      if (rawManagerRef) {
+        const byId = batchManagers.find((m) => m.employeeId.toUpperCase() === rawManagerRef.toUpperCase());
+        const normalizedTarget = rawManagerRef.replace(/\s*\([^)]*\)\s*$/, '').trim().replace(/\s+/g, ' ').toLowerCase();
+        const byName = batchManagers.filter(
+          (m) => m.fullName.trim().replace(/\s+/g, ' ').toLowerCase() === normalizedTarget
+        );
+        if (byId) {
+          previewMgrId = byId.employeeId;
+          previewMgrLabel = `${byId.fullName} (${byId.employeeId})`;
+        } else if (byName.length === 1) {
+          previewMgrId = byName[0].employeeId;
+          previewMgrLabel = `${byName[0].fullName} (${byName[0].employeeId})`;
+        }
+      }
+
       const shift = shiftIdx !== -1 ? values[shiftIdx] : 'General Shift (09:00 AM - 05:30 PM)';
-      const password = passIdx !== -1 && values[passIdx] ? values[passIdx] : 'msirindia1';
 
       employees.push({
-        id: `emp-${employeeId.toLowerCase()}`,
+        id: employeeId,
         employeeId,
         fullName,
         designation,
         department,
         email,
         phone,
-        manager,
+        manager: previewMgrLabel,
+        managerEmployeeId: previewMgrId,
         isManager,
+        role: isManager ? 'manager' : 'employee',
         status: 'Active',
         shift,
         todayStatus: 'Absent',
-        joiningDate: new Date().toISOString().split('T')[0],
+        joiningDate: todayIst,
         geofenceEnabled: true,
         assignedGeofence: 'Science & Industrial Resources (Chromepet, Tambaram • 2km)',
-        password,
         avatarUrl: `https://ui-avatars.com/api/?name=${encodeURIComponent(fullName)}&background=${isManager ? '123B66' : '3D78C5'}&color=fff`,
       });
     });
 
+    setParseErrors(skippedRows);
     if (employees.length === 0) {
-      setErrorMsg('No valid employee records found in the provided CSV.');
+      setParsedEmployees([]);
+      setErrorMsg('No valid unique employee records found in CSV (EmployeeId & FullName required).');
       return;
     }
 
@@ -143,6 +212,10 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.csv')) {
+      setErrorMsg('Please upload a UTF-8 .csv file.');
+      return;
+    }
 
     const reader = new FileReader();
     reader.onload = (event) => {
@@ -154,17 +227,24 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
 
   const handleImport = async () => {
     if (parsedEmployees.length === 0) return;
+    setErrorMsg(null);
+    setImportSummary(null);
     setIsProcessing(true);
 
     try {
-      // 1. Bulk save to database if connected
-      await dbService.bulkSaveEmployees(parsedEmployees);
+      const result = await onImportComplete(parsedEmployees);
+      const serverErrors = result && Array.isArray(result.errors) ? result.errors : [];
+      const createdCount = result && Array.isArray(result.created) ? result.created.length : parsedEmployees.length;
+      const combinedErrors = [...parseErrors, ...serverErrors];
 
-      // 2. Pass to parent callback
-      onImportComplete(parsedEmployees);
-      onClose();
+      if (combinedErrors.length > 0) {
+        setImportSummary({ createdCount, errors: combinedErrors });
+        return;
+      }
+
+      resetAndClose();
     } catch (err: any) {
-      setErrorMsg(err.message || 'Failed to import employees.');
+      setErrorMsg(err?.message || 'Failed to import employees.');
     } finally {
       setIsProcessing(false);
     }
@@ -172,9 +252,9 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
 
   return (
     <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in overflow-y-auto">
-      <div className="bg-white rounded-3xl p-6 sm:p-8 max-w-3xl w-full border border-[#E4EAF1] shadow-soft-2xl relative my-8">
+      <div className="bg-white rounded-3xl p-6 sm:p-8 max-w-3xl w-full border border-[#E4EAF1] shadow-soft-2xl relative my-8 max-h-[90vh] overflow-y-auto">
         <button
-          onClick={onClose}
+          onClick={resetAndClose}
           className="absolute top-6 right-6 p-2 rounded-full bg-[#F8FAFC] text-[#667085] hover:bg-[#EAF2FB] transition-colors"
         >
           <X className="w-5 h-5" />
@@ -233,15 +313,15 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
             >
               <FileSpreadsheet className="w-12 h-12 text-[#3D78C5] mx-auto mb-3" />
               <p className="text-sm font-extrabold text-[#172033]">
-                Click or drag & drop your CSV or Excel file here
+                Click or drag & drop your CSV file here
               </p>
               <p className="text-xs text-[#667085] mt-1">
-                Supports columns: FullName, EmployeeId, Designation, Department, Email, Phone, Role, Manager, Password
+                Supports CSV columns: FullName, EmployeeId, Designation, Department, Email, Phone, Role, ManagerEmployeeId
               </p>
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".csv,.txt,.xlsx"
+                accept=".csv,.txt"
                 onChange={handleFileChange}
                 className="hidden"
               />
@@ -270,6 +350,44 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
           <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-xl flex items-center gap-2 text-xs text-red-700">
             <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
             <span>{errorMsg}</span>
+          </div>
+        )}
+
+        {parseErrors.length > 0 && !importSummary && (
+          <div className="mt-4 p-3.5 bg-amber-50 border border-amber-200 rounded-2xl text-xs text-amber-900 space-y-1.5">
+            <p className="font-bold flex items-center gap-1.5">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>{parseErrors.length} CSV row(s) skipped during parsing:</span>
+            </p>
+            <ul className="space-y-1 max-h-32 overflow-y-auto pl-5 list-disc">
+              {parseErrors.map((err, i) => (
+                <li key={`${err.employeeId}-${i}`}>
+                  <strong className="font-mono">{err.employeeId}:</strong> {err.reason}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {importSummary && (
+          <div className="mt-4 p-4 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-extrabold flex items-center gap-1.5">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                Import completed with {importSummary.errors.length} per-row error(s)
+              </span>
+              <span className="font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                {importSummary.createdCount} Created
+              </span>
+            </div>
+            <div className="max-h-44 overflow-y-auto bg-white border border-red-200 rounded-xl divide-y divide-red-100">
+              {importSummary.errors.map((err, i) => (
+                <div key={`${err.employeeId}-${i}`} className="px-3 py-2 flex items-start justify-between gap-3">
+                  <span className="font-mono font-bold text-red-800 shrink-0">{err.employeeId}</span>
+                  <span className="text-red-700 text-right">{err.reason}</span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 
@@ -307,7 +425,7 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
                         </span>
                       </div>
                       <span className="text-[11px] text-[#667085]">
-                        {emp.designation} • {emp.department}
+                        {emp.designation} • {emp.department} {!emp.isManager && emp.manager ? `• Mgr: ${emp.manager}` : ''}
                       </span>
                     </div>
                   </div>
@@ -337,10 +455,10 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
 
           <div className="flex items-center gap-2.5">
             <button
-              onClick={onClose}
+              onClick={resetAndClose}
               className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC]"
             >
-              Cancel
+              {importSummary ? 'Close' : 'Cancel'}
             </button>
             <button
               disabled={parsedEmployees.length === 0 || isProcessing}

@@ -23,10 +23,11 @@ import {
   ExternalLink,
   FileSpreadsheet,
 } from 'lucide-react';
-import { departmentStatsMock } from '../data/mockData';
 import { useAttendance } from '../context/AttendanceContext';
 import { PageId, EmployeeDirectoryItem } from '../types';
 import { EmployeeLocationModal } from '../components/attendance/EmployeeLocationModal';
+import { getIstDateString, getIstNow, getIstNowParts, normalizeToIsoDateString } from '../utils/dateUtils';
+import { calculateAllEmployeesMonthlyAttendance, MONTH_NAMES } from '../utils/monthlyAttendanceReport';
 
 interface AdminDashboardPageProps {
   onNavigate: (page: PageId) => void;
@@ -35,7 +36,10 @@ interface AdminDashboardPageProps {
 export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNavigate }) => {
   const {
     employees,
+    attendanceHistory,
+    leaveRequests,
     regularizationRequests,
+    attendanceCalendarPolicy,
     approveRegularization,
     rejectRegularization,
     pendingRegularizationCount,
@@ -44,25 +48,90 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
 
   const [selectedDept, setSelectedDept] = useState('All');
   const [locationModalEmployee, setLocationModalEmployee] = useState<EmployeeDirectoryItem | null>(null);
+  const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
 
-  const totalStaff = employees.length;
-  const presentToday = employees.filter((e) => e.todayStatus === 'Present').length;
-  const absentToday = employees.filter((e) => e.todayStatus === 'Absent').length;
-  const onLeaveToday = employees.filter((e) => e.todayStatus === 'Leave').length;
-  const lateToday = employees.filter((e) => e.todayStatus === 'Late').length;
+  const handleRegDecision = async (id: string, decision: 'approve' | 'reject') => {
+    setActionBanner(null);
+    setBusyId(id);
+    try {
+      if (decision === 'approve') {
+        await approveRegularization(id, 'Approved by HR Administrator');
+        setActionBanner({ type: 'success', message: `Regularization ${id} approved.` });
+      } else {
+        await rejectRegularization(id, 'Discrepancy with access log.');
+        setActionBanner({ type: 'success', message: `Regularization ${id} rejected.` });
+      }
+    } catch (err: any) {
+      setActionBanner({ type: 'error', message: err?.message || `Unable to ${decision} regularization.` });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDeactivateEmployee = async (emp: EmployeeDirectoryItem) => {
+    const todayIst = getIstDateString();
+    if (
+      !window.confirm(
+        `Deactivate & relieve ${emp.fullName} (ID: ${emp.employeeId}) as of ${todayIst}? Login access will be revoked while audit history is preserved.`
+      )
+    ) {
+      return;
+    }
+    setActionBanner(null);
+    setBusyId(emp.id);
+    try {
+      await deleteEmployee(emp.id, { relievingDate: todayIst });
+      setActionBanner({ type: 'success', message: `${emp.fullName} deactivated (relieving date: ${todayIst}).` });
+    } catch (err: any) {
+      setActionBanner({ type: 'error', message: err?.message || 'Unable to deactivate employee.' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const todayIst = getIstDateString();
+  const istNow = getIstNow();
+  const istParts = getIstNowParts();
+
+  const getEffectiveTodayStatus = (emp: EmployeeDirectoryItem) => {
+    if (emp.status === 'Inactive') return 'Inactive';
+    if (normalizeToIsoDateString(emp.todayDate) === todayIst) {
+      return emp.todayStatus || 'Not Checked In';
+    }
+    return 'Not Checked In';
+  };
+
+  const activeEmployees = employees.filter((e) => e.status !== 'Inactive');
+  const totalStaff = activeEmployees.length;
+  const presentToday = activeEmployees.filter((e) => {
+    const st = getEffectiveTodayStatus(e);
+    return st === 'Present' || st === 'Late' || st === 'Half Day Leave' || st === 'Half Day';
+  }).length;
+  const absentToday = activeEmployees.filter((e) => getEffectiveTodayStatus(e) === 'Absent').length;
+  const onLeaveToday = activeEmployees.filter((e) => getEffectiveTodayStatus(e) === 'Leave').length;
+  const lateToday = activeEmployees.filter((e) => {
+    const st = getEffectiveTodayStatus(e);
+    return st === 'Late' || st === 'Half Day Leave' || st === 'Half Day';
+  }).length;
   const turnoutRate = totalStaff > 0 ? ((presentToday / totalStaff) * 100).toFixed(1) : '0';
   const absentRate = totalStaff > 0 ? ((absentToday / totalStaff) * 100).toFixed(1) : '0';
 
   const departmentStats = React.useMemo(() => {
-    if (employees.length === 0) return [];
+    if (activeEmployees.length === 0) return [];
     const map: Record<string, { total: number; present: number; leave: number; absent: number }> = {};
-    employees.forEach((emp) => {
+    activeEmployees.forEach((emp) => {
       const dept = emp.department || 'General';
       if (!map[dept]) map[dept] = { total: 0, present: 0, leave: 0, absent: 0 };
       map[dept].total += 1;
-      if (emp.todayStatus === 'Present') map[dept].present += 1;
-      else if (emp.todayStatus === 'Leave') map[dept].leave += 1;
-      else map[dept].absent += 1;
+      const st = getEffectiveTodayStatus(emp);
+      if (st === 'Present' || st === 'Late' || st === 'Half Day Leave' || st === 'Half Day') {
+        map[dept].present += 1;
+      } else if (st === 'Leave') {
+        map[dept].leave += 1;
+      } else if (st === 'Absent') {
+        map[dept].absent += 1;
+      }
     });
     return Object.entries(map).map(([name, stat]) => ({
       name,
@@ -72,16 +141,51 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
       absent: stat.absent,
       rate: stat.total > 0 ? Number(((stat.present / stat.total) * 100).toFixed(1)) : 0,
     }));
-  }, [employees]);
+  }, [activeEmployees, todayIst]);
 
-  const monthlyTrendData = [
-    { month: 'May', rate: 91.2 },
-    { month: 'Jun', rate: 93.0 },
-    { month: 'Jul', rate: 92.4 },
-    { month: 'Aug', rate: 94.8 },
-    { month: 'Sep', rate: 93.5 },
-    { month: 'Oct (Current)', rate: totalStaff > 0 ? Number(turnoutRate) : 0 },
-  ];
+  const companyAvgToday =
+    totalStaff > 0 ? ((presentToday / totalStaff) * 100).toFixed(1) : '0.0';
+
+  // Compute last 6 IST calendar months strictly from real attendanceHistory & leaveRequests
+  const monthlyTrendData = React.useMemo(() => {
+    const points: { month: string; rate: number }[] = [];
+    for (let offset = 5; offset >= 0; offset--) {
+      const d = new Date(Date.UTC(istParts.year, istParts.month0 - offset, 1));
+      const yr = d.getUTCFullYear();
+      const mo = d.getUTCMonth();
+      const summaries = calculateAllEmployeesMonthlyAttendance({
+        employees: activeEmployees,
+        year: yr,
+        month: mo,
+        leaves: leaveRequests,
+        regularizations: regularizationRequests,
+        historicalRecords: attendanceHistory,
+        systemDate: istNow,
+        calendarPolicy: attendanceCalendarPolicy,
+      });
+      const avg =
+        summaries.length > 0
+          ? Number(
+              (
+                summaries.reduce((acc, s) => acc + s.attendancePercentage, 0) /
+                summaries.length
+              ).toFixed(1)
+            )
+          : 0;
+      const label = MONTH_NAMES[mo]?.slice(0, 3) || String(mo + 1);
+      points.push({
+        month: offset === 0 ? `${label} (Current)` : label,
+        rate: avg,
+      });
+    }
+    return points;
+  }, [activeEmployees, leaveRequests, regularizationRequests, attendanceHistory, istParts.year, istParts.month0, attendanceCalendarPolicy]);
+
+  const peakTrendRate = monthlyTrendData.reduce((mx, d) => Math.max(mx, d.rate), 0);
+  const previousMonthRate = monthlyTrendData.length >= 2 ? monthlyTrendData[monthlyTrendData.length - 2].rate : 0;
+  const currentMonthRate = monthlyTrendData.length >= 1 ? monthlyTrendData[monthlyTrendData.length - 1].rate : 0;
+  const momDelta = Number((currentMonthRate - previousMonthRate).toFixed(1));
+  const pendingRegsOnly = regularizationRequests.filter((r) => r.status === 'Pending');
 
   return (
     <div className="space-y-6 sm:space-y-8 animate-fade-in pb-12">
@@ -308,7 +412,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
                 Absent
               </span>
             </div>
-            <span className="font-semibold text-emerald-600">Company Avg: 92.4%</span>
+            <span className="font-semibold text-emerald-600">Company Avg: {companyAvgToday}%</span>
           </div>
         </div>
 
@@ -320,18 +424,18 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
                 <h3 className="font-bold text-[#172033] text-base sm:text-lg">
                   Monthly Trend
                 </h3>
-                <p className="text-xs text-[#667085] mt-0.5">Historical 6-month punctuality</p>
+                <p className="text-xs text-[#667085] mt-0.5">Actual 6-month attendance history</p>
               </div>
-              <span className="text-xs font-bold text-emerald-600 flex items-center gap-1">
+              <span className={`text-xs font-bold flex items-center gap-1 ${momDelta >= 0 ? 'text-emerald-600' : 'text-amber-600'}`}>
                 <TrendingUp className="w-3.5 h-3.5" />
-                +3.2% YoY
+                {momDelta >= 0 ? `+${momDelta}%` : `${momDelta}%`} vs prev month
               </span>
             </div>
 
             {/* Vertical Bar Representation */}
             <div className="grid grid-cols-6 gap-2 sm:gap-3 items-end h-52 mt-6 pt-4 border-t border-[#E4EAF1]/40">
               {monthlyTrendData.map((d) => {
-                const heightPercent = ((d.rate - 85) / 15) * 100;
+                const heightPercent = d.rate;
                 return (
                   <div key={d.month} className="flex flex-col items-center justify-end h-full group">
                     <span className="text-[10px] font-bold text-[#123B66] mb-1 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -340,7 +444,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
 
                     <div className="w-full bg-[#F1F5F9] rounded-xl p-1 flex flex-col justify-end h-full">
                       <div
-                        style={{ height: `${Math.max(15, heightPercent)}%` }}
+                        style={{ height: `${Math.max(4, Math.min(100, heightPercent))}%` }}
                         className="w-full bg-gradient-to-t from-[#123B66] to-[#3D78C5] group-hover:from-[#1b4b7d] group-hover:to-[#4e8ad8] rounded-lg transition-all shadow-soft-xs"
                       />
                     </div>
@@ -355,8 +459,8 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
           </div>
 
           <div className="p-3.5 rounded-2xl bg-[#EAF2FB] text-xs text-[#123B66] mt-4 flex items-center justify-between font-medium">
-            <span>Peak Turnout:</span>
-            <span className="font-bold font-mono">95.2% (Target Exceeded)</span>
+            <span>Peak Monthly Turnout:</span>
+            <span className="font-bold font-mono">{peakTrendRate.toFixed(1)}%</span>
           </div>
         </div>
       </div>
@@ -391,7 +495,30 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
         </div>
 
         <div className="space-y-3">
-          {regularizationRequests.slice(0, 3).map((item) => (
+          {actionBanner && (
+            <div
+              className={`p-3 rounded-2xl border flex items-center justify-between gap-2 text-xs ${
+                actionBanner.type === 'error'
+                  ? 'bg-red-50 border-red-200 text-red-700'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              }`}
+            >
+              <span className="font-semibold">{actionBanner.message}</span>
+              <button
+                type="button"
+                onClick={() => setActionBanner(null)}
+                className="p-1 rounded-lg hover:bg-black/5"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+          {pendingRegsOnly.length === 0 ? (
+            <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs text-[#667085] text-center">
+              No pending attendance regularization requests.
+            </div>
+          ) : (
+            pendingRegsOnly.slice(0, 3).map((item) => (
             <div
               key={item.id}
               className={`p-4 rounded-2xl border transition-all ${
@@ -427,17 +554,19 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
                 {item.status === 'Pending' ? (
                   <>
                     <button
-                      onClick={() => rejectRegularization(item.id, 'Discrepancy with access log.')}
-                      className="px-3.5 py-1.5 rounded-xl text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors"
+                      disabled={busyId === item.id}
+                      onClick={() => handleRegDecision(item.id, 'reject')}
+                      className="px-3.5 py-1.5 rounded-xl text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors disabled:opacity-50"
                     >
                       Reject
                     </button>
                     <button
-                      onClick={() => approveRegularization(item.id, 'Approved by HR Administrator')}
-                      className="px-4 py-1.5 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 shadow-soft-xs transition-colors flex items-center gap-1.5"
+                      disabled={busyId === item.id}
+                      onClick={() => handleRegDecision(item.id, 'approve')}
+                      className="px-4 py-1.5 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 shadow-soft-xs transition-colors flex items-center gap-1.5 disabled:opacity-50"
                     >
                       <Check className="w-3.5 h-3.5" />
-                      <span>Approve & Grant Present</span>
+                      <span>{busyId === item.id ? 'Processing...' : 'Approve & Grant Present'}</span>
                     </button>
                   </>
                 ) : (
@@ -453,7 +582,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
                 )}
               </div>
             </div>
-          ))}
+          )))}
         </div>
       </div>
 
@@ -476,7 +605,10 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          {employees.slice(0, 8).map((emp) => (
+          {activeEmployees.slice(0, 8).map((emp) => {
+            const effStatus = getEffectiveTodayStatus(emp);
+            const hasTodayPunch = normalizeToIsoDateString(emp.todayDate) === todayIst;
+            return (
             <div
               key={emp.id}
               className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center gap-3 group relative hover:border-[#CBD5E1] transition-all"
@@ -492,22 +624,24 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
                 <div className="flex items-center gap-1.5 mt-1">
                   <span
                     className={`w-2 h-2 rounded-full ${
-                      emp.todayStatus === 'Present'
+                      effStatus === 'Present'
                         ? 'bg-emerald-500'
-                        : emp.todayStatus === 'Late'
-                        ? 'bg-amber-400'
-                        : emp.todayStatus === 'Leave'
+                        : effStatus === 'Late' || effStatus === 'Half Day Leave' || effStatus === 'Half Day'
+                        ? 'bg-orange-500'
+                        : effStatus === 'Leave'
                         ? 'bg-yellow-400'
-                        : 'bg-red-400'
+                        : effStatus === 'Absent'
+                        ? 'bg-red-400'
+                        : 'bg-slate-400'
                     }`}
                   />
                   <span className="text-[10px] font-semibold text-[#667085]">
-                    {emp.todayStatus} {emp.todayCheckIn ? `(${emp.todayCheckIn})` : ''}
+                    {effStatus} {hasTodayPunch && emp.todayCheckIn ? `(${emp.todayCheckIn})` : ''}
                   </span>
                 </div>
 
                 {/* Where the employee is - Location indicator */}
-                {emp.todayLocation && (
+                {hasTodayPunch && emp.todayLocation && (
                   <button
                     onClick={() => setLocationModalEmployee(emp)}
                     className="text-[10px] text-[#123B66] bg-[#EAF2FB] hover:bg-[#d5e7fa] px-2 py-0.5 rounded-lg flex items-center gap-1 mt-1.5 transition-colors max-w-full text-left font-medium"
@@ -520,19 +654,19 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
               </div>
 
               <button
+                disabled={busyId === emp.id}
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (window.confirm(`Delete profile for ${emp.fullName} (ID: ${emp.employeeId})?`)) {
-                    deleteEmployee(emp.id);
-                  }
+                  void handleDeactivateEmployee(emp);
                 }}
-                className="p-1.5 rounded-lg text-[#667085] hover:text-red-600 hover:bg-red-50 transition-colors opacity-0 group-hover:opacity-100"
-                title={`Delete ${emp.fullName}'s profile`}
+                className="p-1.5 rounded-lg text-[#667085] hover:text-red-600 hover:bg-red-50 transition-colors opacity-0 group-hover:opacity-100 disabled:opacity-40"
+                title={`Deactivate / relieve ${emp.fullName}`}
               >
-                <Trash2 className="w-4 h-4" />
+                <UserX className="w-4 h-4" />
               </button>
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 

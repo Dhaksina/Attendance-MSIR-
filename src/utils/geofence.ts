@@ -19,6 +19,20 @@ export const OFFICE_GEOFENCE: OfficeGeofenceConfig = {
   permittedRadiusMeters: 2000, // Permitted office boundary: 2km (2000 meters)
 };
 
+export function isValidGpsCoordinates(lat: number, lng: number): boolean {
+  return (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180 &&
+    !(lat === 0 && lng === 0)
+  );
+}
+
 /**
  * Computes exact distance in meters between two GPS coordinates using the Haversine formula
  */
@@ -52,16 +66,29 @@ export function verifyGeofence(
 ): {
   distance: number;
   isWithin: boolean;
+  isValid: boolean;
   permittedRadius: number;
   badgeLabel: string;
   description: string;
 } {
+  if (!isValidGpsCoordinates(lat, lng)) {
+    return {
+      distance: -1,
+      isWithin: false,
+      isValid: false,
+      permittedRadius: maxRadius,
+      badgeLabel: 'Invalid GPS Coordinates',
+      description: 'Valid non-zero device GPS coordinates are required.',
+    };
+  }
+
   const distance = calculateDistanceMeters(lat, lng);
   const isWithin = distance <= maxRadius;
 
   return {
     distance,
     isWithin,
+    isValid: true,
     permittedRadius: maxRadius,
     badgeLabel: isWithin ? 'Within Permitted Geofence' : 'Outside Office Geofence',
     description: isWithin

@@ -24,26 +24,37 @@ import { useAttendance } from '../context/AttendanceContext';
 import { useAuth } from '../context/AuthContext';
 import {
   calculateAllEmployeesMonthlyAttendance,
-  calculateEmployeeMonthlyAttendance,
   generateMonthlyAttendanceCSV,
   generateDailyAttendanceCSV,
-  generateMonthlyAttendanceExcelXML,
+  generateMonthlyAttendanceXlsxBlob,
   downloadFileBlob,
   EmployeeMonthlySummary,
 } from '../utils/monthlyAttendanceReport';
 import { ALL_CALIBRATION_DEPARTMENT_NAMES } from '../data/calibrationRoles';
+import { getIstDateString, getIstNow, getIstNowParts } from '../utils/dateUtils';
+import { escapeXml } from '../utils/xlsxBuilder';
+import { getAssignedEmployeesForManager } from '../utils/managerScope';
 
 interface MonthlyAttendanceReportPageProps {
   onNavigate?: (page: any) => void;
 }
 
 export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPageProps> = () => {
-  const { user } = useAuth();
-  const { employees, leaveRequests, regularizationRequests, addNotification } = useAttendance();
+  const { user, role } = useAuth();
+  const { employees, leaveRequests, regularizationRequests, attendanceHistory, attendanceCalendarPolicy, addNotification } =
+    useAttendance();
 
-  // Selected filters
-  const [selectedYear, setSelectedYear] = useState<number>(() => new Date().getFullYear());
-  const [selectedMonth, setSelectedMonth] = useState<number>(() => new Date().getMonth() + 1); // Defaults dynamically to current active month (e.g. 11 = November)
+  const scopedEmployees = useMemo(() => {
+    if (role === 'manager' && user?.employeeId) {
+      return getAssignedEmployeesForManager(employees, user.employeeId);
+    }
+    return employees;
+  }, [employees, role, user?.employeeId]);
+
+  // Selected filters (IST-anchored calendar period; selectedMonth is 1..12 for UI select)
+  const istInitial = useMemo(() => getIstNowParts(), []);
+  const [selectedYear, setSelectedYear] = useState<number>(() => istInitial.year);
+  const [selectedMonth, setSelectedMonth] = useState<number>(() => istInitial.month);
   const [selectedDepartment, setSelectedDepartment] = useState<string>('All');
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -72,32 +83,45 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
     { value: 12, label: 'December' },
   ];
 
-  const years = [2025, 2026, 2027];
+  const years = [istInitial.year - 1, istInitial.year, istInitial.year + 1, istInitial.year + 2];
 
-  // Unique departments from directory or calibration departments fallback
+  // Unique departments from scoped directory or calibration departments fallback
   const departments = useMemo(() => {
     const set = new Set<string>();
-    employees.forEach((emp) => {
+    scopedEmployees.forEach((emp) => {
       if (emp.department) set.add(emp.department);
     });
     if (set.size === 0) {
       ALL_CALIBRATION_DEPARTMENT_NAMES.forEach((dept) => set.add(dept));
     }
     return Array.from(set).sort();
-  }, [employees]);
+  }, [scopedEmployees]);
 
-  // Compute monthly calculations for all employees with current filters
+  // Compute monthly calculations for all scoped employees with current filters
   const monthlySummaries = useMemo(() => {
     return calculateAllEmployeesMonthlyAttendance({
-      employees,
-      leaveRequests,
-      regularizationRequests,
+      employees: scopedEmployees,
+      leaves: leaveRequests,
+      regularizations: regularizationRequests,
+      historicalRecords: attendanceHistory,
       year: selectedYear,
-      month: selectedMonth,
+      month: selectedMonth - 1, // 0-indexed for date engine
       department: selectedDepartment,
-      selectedEmployeeId: selectedEmployeeId,
+      employeeId: selectedEmployeeId,
+      systemDate: getIstNow(),
+      calendarPolicy: attendanceCalendarPolicy,
     });
-  }, [employees, leaveRequests, regularizationRequests, selectedYear, selectedMonth, selectedDepartment, selectedEmployeeId]);
+  }, [
+    scopedEmployees,
+    leaveRequests,
+    regularizationRequests,
+    attendanceHistory,
+    selectedYear,
+    selectedMonth,
+    selectedDepartment,
+    selectedEmployeeId,
+    attendanceCalendarPolicy,
+  ]);
 
   // Apply search query filter
   const filteredSummaries = useMemo(() => {
@@ -116,6 +140,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
   const aggregateTotals = useMemo(() => {
     const totalStaff = filteredSummaries.length;
     const totalPresentDays = filteredSummaries.reduce((acc, curr) => acc + curr.daysPresent, 0);
+    const totalWorkedOffDays = filteredSummaries.reduce((acc, curr) => acc + curr.workedOffDays, 0);
     const totalAbsentDays = filteredSummaries.reduce((acc, curr) => acc + curr.daysAbsent, 0);
     const totalPaidLeaves = filteredSummaries.reduce((acc, curr) => acc + curr.approvedPaidLeaveDays, 0);
     const totalUnpaidLeaves = filteredSummaries.reduce((acc, curr) => acc + curr.approvedUnpaidLeaveDays, 0);
@@ -138,6 +163,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
       totalWorkingDays,
       totalCalendarDays,
       totalPresentDays,
+      totalWorkedOffDays,
       totalAbsentDays,
       totalPaidLeaves,
       totalUnpaidLeaves,
@@ -153,60 +179,131 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
   // Current month name
   const currentMonthName = months.find((m) => m.value === selectedMonth)?.label || 'Month';
 
-  // Handle Export Download Execution
-  const handleExecuteExport = () => {
+  // Handle Export Download Execution (accepts direct overrides to prevent stale React state races)
+  const handleExecuteExport = (options?: {
+    format?: 'xlsx' | 'csv' | 'pdf';
+    detailLevel?: 'summary' | 'daily';
+    scope?: 'all' | 'selected';
+  }) => {
+    const activeFormat = options?.format ?? exportFormat;
+    const activeDetailLevel = options?.detailLevel ?? exportDetailLevel;
+    const activeScope = options?.scope ?? exportScope;
+    const month0 = selectedMonth - 1;
+
     const targetSummaries =
-      exportScope === 'selected' && inspectEmployee
+      activeScope === 'selected' && inspectEmployee
         ? [inspectEmployee]
         : filteredSummaries;
 
     if (targetSummaries.length === 0) {
-      alert('No employee records available to export for the current filters.');
+      addNotification('Export Skipped', 'No employee records available to export for the current filters.', 'system');
       return;
     }
 
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const baseFilename = `Monthly_Attendance_${currentMonthName}_${selectedYear}_${targetSummaries.length}Staff`;
 
-    if (exportFormat === 'csv') {
-      if (exportDetailLevel === 'daily') {
-        const csvContent = generateDailyAttendanceCSV(targetSummaries, selectedMonth, selectedYear);
+    if (activeFormat === 'csv') {
+      if (activeDetailLevel === 'daily') {
+        const csvContent = generateDailyAttendanceCSV(targetSummaries, month0, selectedYear);
         downloadFileBlob(csvContent, `${baseFilename}_DailyRecords.csv`, 'text/csv;charset=utf-8;');
       } else {
-        const csvContent = generateMonthlyAttendanceCSV(targetSummaries, selectedMonth, selectedYear);
+        const csvContent = generateMonthlyAttendanceCSV(targetSummaries, month0, selectedYear);
         downloadFileBlob(csvContent, `${baseFilename}_SalarySummary.csv`, 'text/csv;charset=utf-8;');
       }
-      addNotification('Download Complete', `Exported CSV report (${exportDetailLevel === 'daily' ? 'Daily Punches' : 'Monthly Summary'}).`, 'system');
-      setShowExportModal(false);
-    } else if (exportFormat === 'xlsx') {
-      const excelXmlContent = generateMonthlyAttendanceExcelXML(
-        targetSummaries,
-        selectedMonth,
-        selectedYear,
-        exportDetailLevel === 'daily'
+      addNotification(
+        'Download Complete',
+        `Exported CSV report (${activeDetailLevel === 'daily' ? 'Daily Punches' : 'Monthly Summary'}).`,
+        'system'
       );
-      downloadFileBlob(excelXmlContent, `${baseFilename}.xls`, 'application/vnd.ms-excel');
-      addNotification('Download Complete', `Exported Excel spreadsheet for ${currentMonthName} ${selectedYear}.`, 'system');
       setShowExportModal(false);
-    } else if (exportFormat === 'pdf') {
-      // Print-friendly view
+    } else if (activeFormat === 'xlsx') {
+      const xlsxBlob = generateMonthlyAttendanceXlsxBlob(
+        targetSummaries,
+        month0,
+        selectedYear,
+        activeDetailLevel === 'daily'
+      );
+      downloadFileBlob(
+        xlsxBlob,
+        `${baseFilename}.xlsx`,
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      addNotification('Download Complete', `Exported Excel (.xlsx) workbook for ${currentMonthName} ${selectedYear}.`, 'system');
       setShowExportModal(false);
-      setTimeout(() => {
-        window.print();
-      }, 300);
-      addNotification('Print Dialog', `Opened printable PDF attendance summary.`, 'system');
+    } else if (activeFormat === 'pdf') {
+      setShowExportModal(false);
+      const printWin = window.open('', '_blank', 'width=1024,height=768');
+      if (printWin) {
+        const rowsHtml = targetSummaries
+          .map(
+            (s) => `
+            <tr>
+              <td>${escapeXml(s.employeeId)}</td>
+              <td>${escapeXml(s.employeeName)}</td>
+              <td>${escapeXml(s.department)}</td>
+              <td class="num">${s.totalWorkingDays}</td>
+              <td class="num">${s.daysPresent}${s.workedOffDays > 0 ? ` (+${s.workedOffDays} Off/Hol)` : ''}</td>
+              <td class="num">${s.halfDays}</td>
+              <td class="num">${s.daysAbsent}</td>
+              <td class="num">${s.approvedPaidLeaveDays}</td>
+              <td class="num">${s.weeklyOffDays + s.holidays}${s.workedOffDays > 0 ? ` (${s.workedOffDays} worked)` : ''}</td>
+              <td class="num">${escapeXml(s.totalWorkingHours)}</td>
+              <td class="num bold">${s.totalPayableDays}</td>
+              <td class="num">${s.lossOfPayDays}</td>
+            </tr>`
+          )
+          .join('');
+        printWin.document.write(`<!DOCTYPE html>
+<html>
+<head>
+<title>Monthly Attendance Report - ${escapeXml(currentMonthName)} ${selectedYear}</title>
+<style>
+  body { font-family: Arial, sans-serif; color: #0f172a; padding: 24px; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #123B66; }
+  p { font-size: 12px; color: #475569; margin: 0 0 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 11px; }
+  th { background: #123B66; color: #fff; text-align: left; padding: 8px 6px; border: 1px solid #cbd5e1; }
+  td { padding: 6px; border: 1px solid #cbd5e1; }
+  td.num, th.num { text-align: center; }
+  td.bold { font-weight: bold; }
+</style>
+</head>
+<body>
+  <h1>MSIR HRMS — Monthly Attendance & Salary Report (${escapeXml(currentMonthName)} ${selectedYear})</h1>
+  <p>Generated on ${escapeXml(getIstDateString())} IST | Scope: ${targetSummaries.length} Employee(s) | Prepared for ${escapeXml(user?.name || 'Admin/Manager')}</p>
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th><th>Employee</th><th>Department</th><th class="num">Work Days</th><th class="num">Present</th><th class="num">Half Days</th><th class="num">Absent</th><th class="num">Paid Leave</th><th class="num">Off/Hol</th><th class="num">Hours</th><th class="num">Payable</th><th class="num">LOP</th>
+      </tr>
+    </thead>
+    <tbody>${rowsHtml}</tbody>
+  </table>
+</body>
+</html>`);
+        printWin.document.close();
+        setTimeout(() => printWin.print(), 250);
+      } else {
+        setTimeout(() => window.print(), 250);
+      }
+      addNotification('Print Dialog', 'Opened printable PDF attendance summary.', 'system');
     }
   };
 
   // Quick single employee export helper
   const handleExportSingleEmployee = (emp: EmployeeMonthlySummary, format: 'xlsx' | 'csv') => {
+    const month0 = selectedMonth - 1;
     const filename = `Attendance_${emp.employeeId}_${emp.employeeName.replace(/\s+/g, '_')}_${currentMonthName}_${selectedYear}`;
     if (format === 'csv') {
-      const csv = generateDailyAttendanceCSV([emp], selectedMonth, selectedYear);
+      const csv = generateDailyAttendanceCSV([emp], month0, selectedYear);
       downloadFileBlob(csv, `${filename}.csv`, 'text/csv;charset=utf-8;');
     } else {
-      const xls = generateMonthlyAttendanceExcelXML([emp], selectedMonth, selectedYear, true);
-      downloadFileBlob(xls, `${filename}.xls`, 'application/vnd.ms-excel');
+      const xlsxBlob = generateMonthlyAttendanceXlsxBlob([emp], month0, selectedYear, true);
+      downloadFileBlob(
+        xlsxBlob,
+        `${filename}.xlsx`,
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
     }
     addNotification('File Exported', `Downloaded attendance report for ${emp.employeeName} (${emp.employeeId}).`, 'system');
   };
@@ -389,8 +486,8 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
                 onChange={(e) => setSelectedEmployeeId(e.target.value)}
                 className="w-full pl-9 pr-3 py-2 text-xs font-semibold rounded-xl border border-[#E4EAF1] bg-[#F8FAFC] text-[#172033] focus:outline-none focus:border-[#3D78C5] focus:bg-white transition-colors"
               >
-                <option value="All">All Employees ({employees.length})</option>
-                {employees.map((emp) => (
+                <option value="All">All Employees ({scopedEmployees.length})</option>
+                {scopedEmployees.map((emp) => (
                   <option key={emp.employeeId} value={emp.employeeId}>
                     {emp.fullName} ({emp.employeeId})
                   </option>
@@ -460,6 +557,11 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
             <p className="text-2xl font-black text-emerald-600">{aggregateTotals.totalPresentDays}</p>
             <p className="text-[11px] text-[#667085] mt-0.5">
               Avg Rate: <span className="font-bold text-emerald-700">{aggregateTotals.averageAttendanceRate}%</span>
+              {aggregateTotals.totalWorkedOffDays > 0 && (
+                <span className="block font-bold text-[#3D78C5]">
+                  +{aggregateTotals.totalWorkedOffDays} Off/Hol Worked
+                </span>
+              )}
             </p>
           </div>
         </div>
@@ -560,7 +662,8 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
               onClick={() => {
                 setExportFormat('xlsx');
                 setExportDetailLevel('summary');
-                handleExecuteExport();
+                setExportScope('all');
+                handleExecuteExport({ format: 'xlsx', detailLevel: 'summary', scope: 'all' });
               }}
               className="px-3.5 py-2 rounded-xl text-xs font-bold text-[#123B66] bg-white hover:bg-[#EAF2FB] border border-[#E4EAF1] transition-colors flex items-center gap-1.5 shadow-soft-xs"
             >
@@ -571,7 +674,8 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
               onClick={() => {
                 setExportFormat('csv');
                 setExportDetailLevel('summary');
-                handleExecuteExport();
+                setExportScope('all');
+                handleExecuteExport({ format: 'csv', detailLevel: 'summary', scope: 'all' });
               }}
               className="px-3.5 py-2 rounded-xl text-xs font-bold text-[#123B66] bg-white hover:bg-[#EAF2FB] border border-[#E4EAF1] transition-colors flex items-center gap-1.5 shadow-soft-xs"
             >
@@ -659,6 +763,11 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
                       {summary.halfDays > 0 && (
                         <span className="text-[10px] text-amber-600 block mt-0.5">
                           +{summary.halfDays} half
+                        </span>
+                      )}
+                      {summary.workedOffDays > 0 && (
+                        <span className="inline-block mt-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
+                          +{summary.workedOffDays} Off/Hol Worked
                         </span>
                       )}
                     </td>
@@ -833,6 +942,11 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
               <div className="bg-white p-2.5 rounded-xl border border-[#E4EAF1]">
                 <span className="text-[10px] text-[#667085] uppercase font-bold block">Present Days</span>
                 <span className="text-base font-extrabold text-emerald-600">{inspectEmployee.daysPresent}</span>
+                {inspectEmployee.workedOffDays > 0 && (
+                  <span className="text-[10px] font-bold text-indigo-700 block mt-0.5">
+                    +{inspectEmployee.workedOffDays} Off/Hol Worked
+                  </span>
+                )}
               </div>
               <div className="bg-white p-2.5 rounded-xl border border-[#E4EAF1]">
                 <span className="text-[10px] text-[#667085] uppercase font-bold block">Days Absent (LOP)</span>
@@ -880,6 +994,11 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
                   <tbody className="divide-y divide-[#E4EAF1]">
                     {inspectEmployee.dailyRecords.map((day) => {
                       const isWeekendOrHoliday = day.isWeekend || day.isHoliday;
+                      const isNonAttendanceDay =
+                        isWeekendOrHoliday ||
+                        day.status === 'Pre-Joining' ||
+                        day.status === 'Post-Relieving' ||
+                        day.status === 'Future';
                       return (
                         <tr
                           key={day.date}
@@ -924,7 +1043,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
 
                           {/* Check-In */}
                           <td className="py-2.5 px-3 text-center font-mono font-medium">
-                            {day.checkIn || (isWeekendOrHoliday ? '-' : <span className="text-rose-500 font-bold">Missing</span>)}
+                            {day.checkIn || (isNonAttendanceDay ? '-' : <span className="text-rose-500 font-bold">Missing</span>)}
                           </td>
 
                           {/* Check-Out */}
@@ -1173,7 +1292,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
               </button>
               <button
                 type="button"
-                onClick={handleExecuteExport}
+                onClick={() => handleExecuteExport()}
                 className="px-5 py-2.5 rounded-xl font-bold text-xs text-white bg-gradient-to-r from-[#123B66] to-[#1E4E8C] hover:from-[#0E2E50] hover:to-[#173F73] shadow-soft-sm transition-all flex items-center gap-2"
               >
                 <Download className="w-4 h-4" />

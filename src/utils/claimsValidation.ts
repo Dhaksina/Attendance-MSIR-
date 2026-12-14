@@ -6,7 +6,8 @@ import {
   SiteVisit,
   TravelScope,
 } from '../types/claims';
-import { addINR, formatINR, multiplyINR, subtractINR } from './claimsCurrency';
+import { addINR, computeBikeExpensePaise, formatINR, fromPaise, multiplyINR, toPaise } from './claimsCurrency';
+import { getIstDateString, getIstNow, getIstNowParts, parseIsoDateParts } from './dateUtils';
 
 export const MANUAL_EXPENSE_CATEGORY_KEYS: ExpenseCategoryKey[] = [
   'public_transport',
@@ -21,19 +22,26 @@ export const MANUAL_EXPENSE_CATEGORY_KEYS: ExpenseCategoryKey[] = [
 
 export const getDaysBetweenDates = (startDate: string, endDate: string): number => {
   if (!startDate || !endDate) return 1;
-  const s = new Date(startDate);
-  const e = new Date(endDate);
-  if (isNaN(s.getTime()) || isNaN(e.getTime())) return 1;
-  const diffDays = Math.round((e.getTime() - s.getTime()) / (1000 * 60 * 60 * 24));
+  const sp = parseIsoDateParts(startDate);
+  const ep = parseIsoDateParts(endDate);
+  if (!sp || !ep) return 1;
+  const sUtc = Date.UTC(sp.year, sp.month0, sp.day);
+  const eUtc = Date.UTC(ep.year, ep.month0, ep.day);
+  const diffDays = Math.round((eUtc - sUtc) / (1000 * 60 * 60 * 24));
   return Math.max(1, diffDays);
 };
 
 export const getClaimDeadlineDate = (claimMonthKey: string, deadlineDay: number): Date => {
+  const ist = getIstNowParts();
   const [yStr, mStr] = claimMonthKey.split('-');
-  const year = parseInt(yStr, 10) || new Date().getFullYear();
-  const month = parseInt(mStr, 10) || new Date().getMonth() + 1; // 1-12
-  // Following month on deadlineDay at 23:59:59
-  return new Date(year, month, Math.min(28, Math.max(1, deadlineDay)), 23, 59, 59, 999);
+  const year = parseInt(yStr, 10) || ist.year;
+  const month = parseInt(mStr, 10) || ist.month; // 1-12
+  // Following month on deadlineDay at 23:59:59.999 IST (+05:30)
+  const targetUtcRef = new Date(Date.UTC(year, month, 1));
+  const targetYear = targetUtcRef.getUTCFullYear();
+  const targetMonth = String(targetUtcRef.getUTCMonth() + 1).padStart(2, '0');
+  const targetDay = String(Math.min(28, Math.max(1, deadlineDay))).padStart(2, '0');
+  return new Date(`${targetYear}-${targetMonth}-${targetDay}T23:59:59.999+05:30`);
 };
 
 export interface DeadlineCheckResult {
@@ -50,10 +58,11 @@ export const checkSubmissionDeadline = (
   claimMonthKey: string,
   employeeId: string,
   settings: CompanyClaimsSettings,
-  now: Date = new Date()
+  now: Date = getIstNow()
 ): DeadlineCheckResult => {
   const deadlineDate = getClaimDeadlineDate(claimMonthKey, settings.submissionDeadlineDay);
   const deadlineLabel = deadlineDate.toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
     day: 'numeric',
     month: 'short',
     year: 'numeric',
@@ -71,7 +80,7 @@ export const checkSubmissionDeadline = (
     };
   }
 
-  const todayStr = now.toISOString().split('T')[0];
+  const todayStr = getIstDateString(now);
   const matchingException = settings.allowLateSubmissionsWithException
     ? (settings.lateSubmissionExceptions || []).find(
         (ex) =>
@@ -181,6 +190,7 @@ export const evaluateClaimRulesAndTotals = (
 
   // First pass: calculate combined daily meal spend across personal + advance for all visits
   const dailyMealTotals: Record<string, { total: number; hasReceipt: boolean; count: number }> = {};
+  const dailyMealMaxCapPaise: Record<string, number> = {};
   rawVisits.forEach((visit) => {
     visit.expenses.forEach((exp) => {
       if (exp.category === 'meals' && exp.date) {
@@ -195,6 +205,19 @@ export const evaluateClaimRulesAndTotals = (
         if (exp.receipts && exp.receipts.length > 0) {
           dailyMealTotals[exp.date].hasReceipt = true;
         }
+        const mealCap = getCategoryCapForEmployee(
+          'meals',
+          exp.travelScope || visit.travelScope,
+          designation,
+          settings,
+          1
+        );
+        if (mealCap.hasCap && mealCap.capLimit !== null) {
+          dailyMealMaxCapPaise[exp.date] = Math.max(
+            dailyMealMaxCapPaise[exp.date] || 0,
+            toPaise(mealCap.capLimit)
+          );
+        }
       }
     });
   });
@@ -208,10 +231,11 @@ export const evaluateClaimRulesAndTotals = (
     }
   });
 
-  let totalClaimed = 0;
-  let personalClaimed = 0;
-  let advanceClaimed = 0;
+  let totalClaimedPaise = 0;
+  let personalClaimedPaise = 0;
+  let advanceClaimedPaise = 0;
   let hasExcessClaims = false;
+  const dailyMealCumulativePaise: Record<string, number> = {};
 
   const visits: SiteVisit[] = rawVisits.map((visit, vIdx) => {
     if (!visit.customerName.trim()) {
@@ -236,7 +260,11 @@ export const evaluateClaimRulesAndTotals = (
       const label = catCfg?.label || exp.category;
       const prefix = `Visit #${vIdx + 1} • Expense #${eIdx + 1} (${label})`;
 
-      let computedAmount = exp.claimedAmount || 0;
+      if (catCfg && catCfg.enabled === false) {
+        validationErrors.push(`${prefix}: Category is disabled in Claims Settings.`);
+      }
+
+      let computedAmount = fromPaise(toPaise(exp.claimedAmount || 0));
       let ratePerKm = exp.ratePerKm;
 
       if (exp.category === 'own_bike') {
@@ -245,7 +273,7 @@ export const evaluateClaimRulesAndTotals = (
           validationErrors.push(`${prefix}: Enter valid total kilometres (> 0).`);
         }
         ratePerKm = settings.ownBikeRatePerKm;
-        computedAmount = multiplyINR(ratePerKm, km);
+        computedAmount = fromPaise(computeBikeExpensePaise(ratePerKm, km));
       } else {
         if (computedAmount <= 0) {
           validationErrors.push(`${prefix}: Expense amount must be greater than ₹0.`);
@@ -259,6 +287,8 @@ export const evaluateClaimRulesAndTotals = (
 
       if (!exp.date) {
         validationErrors.push(`${prefix}: Expense date is required.`);
+      } else if (visit.startDate && visit.endDate && (exp.date < visit.startDate || exp.date > visit.endDate)) {
+        validationErrors.push(`${prefix}: Expense date (${exp.date}) must fall within visit dates (${visit.startDate} to ${visit.endDate}).`);
       }
 
       // Mandatory receipts for public_transport, cab_taxi, lodge_hotel, parking, tolls, other_approved
@@ -276,6 +306,14 @@ export const evaluateClaimRulesAndTotals = (
           validationErrors.push(`${prefix}: Hotel stay check-in and check-out dates are mandatory.`);
         } else if (exp.stayCheckOutDate < exp.stayCheckInDate) {
           validationErrors.push(`${prefix}: Hotel check-out date cannot be before check-in date.`);
+        } else if (
+          visit.startDate &&
+          visit.endDate &&
+          (exp.stayCheckInDate < visit.startDate || exp.stayCheckOutDate > visit.endDate)
+        ) {
+          validationErrors.push(
+            `${prefix}: Hotel stay dates must fall within visit dates (${visit.startDate} to ${visit.endDate}).`
+          );
         } else {
           stayNights = getDaysBetweenDates(exp.stayCheckInDate, exp.stayCheckOutDate);
         }
@@ -285,7 +323,7 @@ export const evaluateClaimRulesAndTotals = (
         validationErrors.push(`${prefix}: Select the assigned Company Advance when payment source is Company Advance.`);
       }
 
-      // Cap comparison
+      // Cap comparison (with non-duplicating incremental daily excess for same-day meals)
       const { hasCap, capLimit } = getCategoryCapForEmployee(
         exp.category,
         exp.travelScope || visit.travelScope,
@@ -294,19 +332,42 @@ export const evaluateClaimRulesAndTotals = (
         stayNights
       );
 
+      const entryPaise = toPaise(computedAmount);
       let isAboveCap = false;
       let excessAmount = 0;
+      let capAppliedOut = capLimit ?? undefined;
 
-      if (hasCap && capLimit !== null) {
-        const amountToCheck =
-          exp.category === 'meals' && exp.date && dailyMealTotals[exp.date]
-            ? dailyMealTotals[exp.date].total
-            : computedAmount;
+      if (exp.category === 'meals' && exp.date && dailyMealMaxCapPaise[exp.date] !== undefined) {
+        const dayCapPaise = dailyMealMaxCapPaise[exp.date];
+        capAppliedOut = fromPaise(dayCapPaise);
+        const prevPaise = dailyMealCumulativePaise[exp.date] || 0;
+        const nextPaise = prevPaise + entryPaise;
+        dailyMealCumulativePaise[exp.date] = nextPaise;
 
-        if (amountToCheck > capLimit) {
+        const prevExcessPaise = Math.max(0, prevPaise - dayCapPaise);
+        const nextExcessPaise = Math.max(0, nextPaise - dayCapPaise);
+        const incrementalExcessPaise = nextExcessPaise - prevExcessPaise;
+
+        if (incrementalExcessPaise > 0) {
           isAboveCap = true;
           hasExcessClaims = true;
-          excessAmount = subtractINR(amountToCheck, capLimit);
+          excessAmount = fromPaise(incrementalExcessPaise);
+          if (!exp.excessJustification || !exp.excessJustification.trim()) {
+            validationErrors.push(
+              `${prefix}: Combined daily meals exceed ${formatINR(capAppliedOut)} cap (${formatINR(excessAmount)} marginal excess). Enter mandatory justification.`
+            );
+          } else {
+            validationWarnings.push(
+              `${prefix}: Flagged excess (${formatINR(excessAmount)} above ${formatINR(capAppliedOut)} daily cap) with justification.`
+            );
+          }
+        }
+      } else if (hasCap && capLimit !== null) {
+        const capPaise = toPaise(capLimit);
+        if (entryPaise > capPaise) {
+          isAboveCap = true;
+          hasExcessClaims = true;
+          excessAmount = fromPaise(entryPaise - capPaise);
           if (!exp.excessJustification || !exp.excessJustification.trim()) {
             validationErrors.push(
               `${prefix}: Exceeds ${exp.travelScope || visit.travelScope} cap of ${formatINR(capLimit)}. Enter mandatory justification.`
@@ -319,11 +380,11 @@ export const evaluateClaimRulesAndTotals = (
         }
       }
 
-      totalClaimed = addINR(totalClaimed, computedAmount);
+      totalClaimedPaise += entryPaise;
       if (exp.paymentSource === 'advance') {
-        advanceClaimed = addINR(advanceClaimed, computedAmount);
+        advanceClaimedPaise += entryPaise;
       } else {
-        personalClaimed = addINR(personalClaimed, computedAmount);
+        personalClaimedPaise += entryPaise;
       }
 
       return {
@@ -331,7 +392,7 @@ export const evaluateClaimRulesAndTotals = (
         ratePerKm,
         claimedAmount: computedAmount,
         isAboveCap,
-        capLimitApplied: capLimit ?? undefined,
+        capLimitApplied: capAppliedOut,
         excessAmount,
       };
     });
@@ -345,9 +406,9 @@ export const evaluateClaimRulesAndTotals = (
   return {
     visits,
     dailyMealTotals,
-    totalClaimed,
-    personalClaimed,
-    advanceClaimed,
+    totalClaimed: fromPaise(totalClaimedPaise),
+    personalClaimed: fromPaise(personalClaimedPaise),
+    advanceClaimed: fromPaise(advanceClaimedPaise),
     hasExcessClaims,
     validationErrors,
     validationWarnings,

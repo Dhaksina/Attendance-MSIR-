@@ -39,6 +39,7 @@ import { useAttendance } from '../context/AttendanceContext';
 import { PageId, EmployeeDirectoryItem, RegularizationRequest } from '../types';
 import { getAssignedEmployeesForManager, isEmployeeAssignedToManager } from '../utils/managerScope';
 import { EmployeeLocationModal } from '../components/attendance/EmployeeLocationModal';
+import { uploadProfileAvatarFile, validateAvatarFile } from '../services/claimsStorageService';
 
 const AVATAR_PRESETS = [
   'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=400&auto=format&fit=crop&q=80',
@@ -61,7 +62,6 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
   const { user, updateUserProfile } = useAuth();
   const {
     employees,
-    updateEmployee,
     leaveRequests,
     regularizationRequests,
     getEmployeeLeaveBalances,
@@ -113,32 +113,24 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
   } | null>(null);
   const [actionRemarks, setActionRemarks] = useState('');
   const [successBanner, setSuccessBanner] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [actionModalError, setActionModalError] = useState<string | null>(null);
+  const [isSubmittingAction, setIsSubmittingAction] = useState(false);
+  const [selectedAvatarFile, setSelectedAvatarFile] = useState<File | null>(null);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [isSavingProfile, setIsSavingProfile] = useState(false);
 
-  // Check if current user has Manager role or management responsibilities
-  const matchingEmp = employees.find(
-    (e) => e.employeeId?.toLowerCase() === user?.employeeId?.toLowerCase() || e.fullName === user?.name
-  );
+  // Manager access derived strictly from verified Auth role (never designation keywords)
+  const isManager = Boolean(user?.role === 'manager' || user?.role === 'admin');
 
-  const isManager = Boolean(
-    user?.role === 'manager' ||
-    user?.isManager ||
-    matchingEmp?.isManager ||
-    user?.role === 'admin' ||
-    user?.designation?.toLowerCase().includes('director') ||
-    user?.designation?.toLowerCase().includes('manager') ||
-    user?.designation?.toLowerCase().includes('lead') ||
-    user?.designation?.toLowerCase().includes('vp') ||
-    user?.designation?.toLowerCase().includes('head')
-  );
-
-  // Assigned direct report employees for this manager
+  // Strictly assigned direct reports by immutable managerEmployeeId (never fall back to all employees)
   const assignedEmployees = useMemo(() => {
-    if (!isManager) return [];
-    const directReports = getAssignedEmployeesForManager(employees, user?.name || '');
-    if (directReports.length > 0) return directReports;
-    // Fallback: If no direct reports assigned by exact name match, show departmental colleagues
-    return employees.filter((e) => e.fullName !== user?.name);
-  }, [employees, user?.name, isManager]);
+    if (!isManager || !user?.employeeId) return [];
+    if (user.role === 'admin') {
+      return employees.filter((e) => e.employeeId !== user.employeeId);
+    }
+    return getAssignedEmployeesForManager(employees, user.employeeId);
+  }, [employees, user?.employeeId, user?.role, isManager]);
 
   // Filtered direct report employees by search query & attendance status
   const filteredTeamEmployees = useMemo(() => {
@@ -162,23 +154,18 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
   const absentCount = assignedEmployees.filter((e) => e.todayStatus === 'Absent').length;
   const lateCount = assignedEmployees.filter((e) => e.todayStatus === 'Late').length;
 
-  // Regularization requests for employees reporting to this manager
+  // Regularization requests strictly for assigned direct reports (zero unscoped fallback)
   const assignedRegularizations = useMemo(() => {
     if (!isManager) return [];
     const assignedIds = new Set(assignedEmployees.map((e) => e.employeeId.toLowerCase()));
-    const assignedNames = new Set(assignedEmployees.map((e) => e.fullName.toLowerCase()));
-
-    const matched = regularizationRequests.filter((r) => {
-      if (!r.employeeId && !r.employeeName) return false;
-      const matchId = r.employeeId ? assignedIds.has(r.employeeId.toLowerCase()) : false;
-      const matchName = r.employeeName ? assignedNames.has(r.employeeName.toLowerCase()) : false;
-      return matchId || matchName;
+    return regularizationRequests.filter((r) => {
+      if (!r.employeeId) return false;
+      if (user?.employeeId && r.employeeId.toLowerCase() === user.employeeId.toLowerCase()) {
+        return false;
+      }
+      return user?.role === 'admin' || assignedIds.has(r.employeeId.toLowerCase());
     });
-
-    if (matched.length > 0) return matched;
-    // Fallback for demonstration: show all regularization requests if none matched
-    return regularizationRequests;
-  }, [regularizationRequests, assignedEmployees, isManager]);
+  }, [regularizationRequests, assignedEmployees, isManager, user?.employeeId, user?.role]);
 
   const filteredRegularizations = useMemo(() => {
     return assignedRegularizations.filter((r) => {
@@ -214,16 +201,15 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!file.type.startsWith('image/')) {
-      alert('Please select a valid image file (PNG, JPG, WEBP).');
+    const check = validateAvatarFile(file);
+    if (!check.valid) {
+      setAvatarError(check.error || 'Invalid image file.');
+      setSelectedAvatarFile(null);
       return;
     }
 
-    if (file.size > 5 * 1024 * 1024) {
-      alert('Image file size exceeds 5MB. Please choose a smaller photo.');
-      return;
-    }
-
+    setAvatarError(null);
+    setSelectedAvatarFile(file);
     const reader = new FileReader();
     reader.onload = (event) => {
       if (event.target?.result) {
@@ -233,69 +219,64 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
     reader.readAsDataURL(file);
   };
 
-  const handleSaveAvatar = (newAvatarUrl: string) => {
-    if (!newAvatarUrl) return;
-
-    // 1. Update user profile in Auth context
-    updateUserProfile({ avatarUrl: newAvatarUrl });
-
-    // 2. Update employee directory in Attendance context
-    const targetEmp = employees.find(
-      (e) =>
-        e.id === user?.id ||
-        e.employeeId?.toLowerCase() === user?.employeeId?.toLowerCase() ||
-        e.fullName.toLowerCase() === user?.name?.toLowerCase()
-    );
-    if (targetEmp) {
-      updateEmployee(targetEmp.id, { avatarUrl: newAvatarUrl });
-    }
-
-    // 3. Store in msir_custom_avatars for instant lookup in Login Page
+  const handleSaveAvatar = async (newAvatarUrl: string) => {
+    if ((!newAvatarUrl && !selectedAvatarFile) || isSavingProfile) return;
+    setAvatarError(null);
+    setErrorBanner(null);
+    setIsSavingProfile(true);
     try {
-      const ca = JSON.parse(localStorage.getItem('msir_custom_avatars') || '{}');
-      if (user?.employeeId) {
-        ca[user.employeeId.toUpperCase()] = newAvatarUrl;
-      }
-      if (user?.email) {
-        ca[user.email.toLowerCase()] = newAvatarUrl;
-      }
-      localStorage.setItem('msir_custom_avatars', JSON.stringify(ca));
-    } catch {}
-
-    // 4. Update local directory item in localStorage directly
-    try {
-      const raw = localStorage.getItem('msir_employees_directory');
-      if (raw) {
-        const dir = JSON.parse(raw);
-        const updated = dir.map((item: any) => {
-          if (
-            item.id === user?.id ||
-            item.employeeId?.toLowerCase() === user?.employeeId?.toLowerCase() ||
-            item.fullName.toLowerCase() === user?.name?.toLowerCase()
-          ) {
-            return { ...item, avatarUrl: newAvatarUrl };
-          }
-          return item;
+      let resolvedUrl = newAvatarUrl;
+      if (selectedAvatarFile && user?.companyId && user?.employeeId) {
+        resolvedUrl = await uploadProfileAvatarFile({
+          companyId: user.companyId,
+          employeeId: user.employeeId,
+          file: selectedAvatarFile,
         });
-        localStorage.setItem('msir_employees_directory', JSON.stringify(updated));
       }
-    } catch {}
-
-    setFormData((prev) => ({ ...prev, avatarUrl: newAvatarUrl }));
-    setSuccessBanner('Profile photo updated successfully! Your updated image will now appear across your profile and login screen.');
-    setIsAvatarModalOpen(false);
-    addNotification('Photo Updated', 'Your profile image has been updated successfully.', 'system');
+      await updateUserProfile({ avatarUrl: resolvedUrl });
+      setFormData((prev) => ({ ...prev, avatarUrl: resolvedUrl }));
+      setAvatarPreview(resolvedUrl);
+      setSelectedAvatarFile(null);
+      setSuccessBanner('Profile photo updated and synced to your account.');
+      setIsAvatarModalOpen(false);
+      addNotification('Photo Updated', 'Your profile image has been updated successfully.', 'system');
+    } catch (err: any) {
+      const msg = err?.message || 'Unable to update profile photo.';
+      setAvatarError(msg);
+      setErrorBanner(msg);
+    } finally {
+      setIsSavingProfile(false);
+    }
   };
 
-  const handleSaveProfile = (e: React.FormEvent) => {
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    updateUserProfile(formData);
-    addNotification('Profile Updated', 'Your profile details were updated successfully.', 'system');
-    setIsEditModalOpen(false);
+    if (isSavingProfile) return;
+    setErrorBanner(null);
+    setIsSavingProfile(true);
+    try {
+      await updateUserProfile({
+        phone: formData.phone,
+        email: formData.email,
+        avatarUrl: formData.avatarUrl,
+      });
+      setSuccessBanner('Your contact details were updated successfully.');
+      addNotification('Profile Updated', 'Your contact details were updated successfully.', 'system');
+      setIsEditModalOpen(false);
+    } catch (err: any) {
+      setErrorBanner(err?.message || 'Unable to save profile updates.');
+    } finally {
+      setIsSavingProfile(false);
+    }
   };
 
   // Regularization Approval Action Handlers
   const handleOpenActionModal = (req: RegularizationRequest, action: 'approve' | 'reject') => {
+    if (req.employeeId?.toLowerCase() === user?.employeeId?.toLowerCase()) {
+      addNotification('Action Blocked', 'Self-approval is strictly prohibited.', 'system');
+      return;
+    }
+    setActionModalError(null);
     setActionRegularizationModal({ req, action });
     setActionRemarks(
       action === 'approve'
@@ -304,29 +285,54 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
     );
   };
 
-  const handleConfirmAction = () => {
+  const handleConfirmAction = async () => {
     if (!actionRegularizationModal) return;
     const { req, action } = actionRegularizationModal;
     const finalRemarks = actionRemarks.trim() || (action === 'approve' ? 'Approved by Reporting Manager' : 'Rejected by Manager');
 
-    if (action === 'approve') {
-      approveRegularization(req.id, finalRemarks, user?.name || 'Reporting Manager');
-      setSuccessBanner(
-        `Missed attendance for ${req.employeeName} on ${req.date} was approved and regularized to Present!`
-      );
-    } else {
-      rejectRegularization(req.id, finalRemarks, user?.name || 'Reporting Manager');
-      setSuccessBanner(
-        `Attendance regularization for ${req.employeeName} on ${req.date} was rejected.`
-      );
-    }
+    setActionModalError(null);
+    setIsSubmittingAction(true);
+    try {
+      if (action === 'approve') {
+        await approveRegularization(req.id, finalRemarks, user?.name || 'Reporting Manager');
+        setSuccessBanner(
+          `Missed attendance for ${req.employeeName} on ${req.date} was approved and regularized to Present!`
+        );
+      } else {
+        await rejectRegularization(req.id, finalRemarks, user?.name || 'Reporting Manager');
+        setSuccessBanner(
+          `Attendance regularization for ${req.employeeName} on ${req.date} was rejected.`
+        );
+      }
 
-    setActionRegularizationModal(null);
-    setActionRemarks('');
+      setActionRegularizationModal(null);
+      setActionRemarks('');
+    } catch (err: any) {
+      setActionModalError(err?.message || 'Unable to process regularization decision.');
+    } finally {
+      setIsSubmittingAction(false);
+    }
   };
 
   return (
     <div className="space-y-6 sm:space-y-8 animate-fade-in pb-12">
+      {/* Error Banner */}
+      {errorBanner && (
+        <div className="p-4 rounded-2xl bg-red-50 border border-red-200 text-red-900 flex items-center justify-between gap-3 shadow-soft-xs animate-fade-in">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-red-600 flex-shrink-0" />
+            <span className="text-xs sm:text-sm font-bold">{errorBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="text-red-700 hover:text-red-900 p-1"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Success Banner */}
       {successBanner && (
         <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 flex items-center justify-between gap-3 shadow-soft-xs animate-fade-in">
@@ -1518,18 +1524,30 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
               />
             </div>
 
+            {actionModalError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2 text-xs text-red-700">
+                <AlertTriangle className="w-4 h-4 text-red-500 flex-shrink-0 mt-0.5" />
+                <span className="font-semibold">{actionModalError}</span>
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-[#E4EAF1]">
               <button
                 type="button"
-                onClick={() => setActionRegularizationModal(null)}
-                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-[#667085] hover:text-[#172033] rounded-xl text-xs font-bold transition-colors"
+                disabled={isSubmittingAction}
+                onClick={() => {
+                  setActionModalError(null);
+                  setActionRegularizationModal(null);
+                }}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-[#667085] hover:text-[#172033] rounded-xl text-xs font-bold transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isSubmittingAction}
                 onClick={handleConfirmAction}
-                className={`px-5 py-2 text-white rounded-xl text-xs font-bold transition-colors shadow-soft-xs flex items-center gap-1.5 ${
+                className={`px-5 py-2 text-white rounded-xl text-xs font-bold transition-colors shadow-soft-xs flex items-center gap-1.5 disabled:opacity-50 ${
                   actionRegularizationModal.action === 'approve'
                     ? 'bg-emerald-600 hover:bg-emerald-700'
                     : 'bg-red-600 hover:bg-red-700'
@@ -1538,12 +1556,12 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
                 {actionRegularizationModal.action === 'approve' ? (
                   <>
                     <Check className="w-3.5 h-3.5" />
-                    <span>Confirm &amp; Mark Present</span>
+                    <span>{isSubmittingAction ? 'Approving...' : 'Confirm & Mark Present'}</span>
                   </>
                 ) : (
                   <>
                     <X className="w-3.5 h-3.5" />
-                    <span>Confirm Rejection</span>
+                    <span>{isSubmittingAction ? 'Rejecting...' : 'Confirm Rejection'}</span>
                   </>
                 )}
               </button>
@@ -1886,13 +1904,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
               </div>
 
               <div>
-                <label className="text-xs font-bold text-[#172033] block mb-1">Full Name</label>
+                <label className="text-xs font-bold text-[#172033] block mb-1">Full Name (Admin Managed)</label>
                 <input
                   type="text"
                   value={formData.name}
-                  onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                  className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5]"
-                  required
+                  readOnly
+                  disabled
+                  className="w-full px-3 py-2 bg-slate-100 border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium text-[#667085] cursor-not-allowed"
                 />
               </div>
 
@@ -2059,10 +2077,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
                       Click to upload an image from your computer
                     </p>
                     <p className="text-[11px] text-[#667085] mt-0.5">
-                      Supports JPG, PNG, WEBP • Max file size: 5MB
+                      Supports JPG, PNG, WEBP • Max file size: 2MB
                     </p>
                   </div>
                 </div>
+                {avatarError && (
+                  <p className="text-xs font-semibold text-red-600">{avatarError}</p>
+                )}
               </div>
             )}
 
@@ -2079,7 +2100,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
                       <button
                         key={index}
                         type="button"
-                        onClick={() => setAvatarPreview(url)}
+                        onClick={() => {
+                          setSelectedAvatarFile(null);
+                          setAvatarError(null);
+                          setAvatarPreview(url);
+                        }}
                         className={`relative rounded-2xl overflow-hidden aspect-square border-2 transition-all group ${
                           isSelected
                             ? 'border-[#3D78C5] ring-2 ring-[#3D78C5]/30 scale-95 shadow-soft-md'
@@ -2122,6 +2147,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
                       type="button"
                       onClick={() => {
                         if (avatarUrlInput.trim()) {
+                          setSelectedAvatarFile(null);
+                          setAvatarError(null);
                           setAvatarPreview(avatarUrlInput.trim());
                         }
                       }}
@@ -2138,18 +2165,20 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
             <div className="flex items-center justify-end gap-3 pt-6 mt-4 border-t border-[#E4EAF1]">
               <button
                 type="button"
+                disabled={isSavingProfile}
                 onClick={() => setIsAvatarModalOpen(false)}
-                className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC]"
+                className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC] disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={() => handleSaveAvatar(avatarPreview || user?.avatarUrl || '')}
-                className="px-6 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#1a4b7f] shadow-soft-sm transition-all flex items-center gap-2"
+                disabled={isSavingProfile}
+                onClick={() => void handleSaveAvatar(avatarPreview || user?.avatarUrl || '')}
+                className="px-6 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#1a4b7f] shadow-soft-sm transition-all flex items-center gap-2 disabled:opacity-50"
               >
                 <Check className="w-4 h-4" />
-                <span>Save Profile Photo</span>
+                <span>{isSavingProfile ? 'Saving Photo...' : 'Save Profile Photo'}</span>
               </button>
             </div>
           </div>

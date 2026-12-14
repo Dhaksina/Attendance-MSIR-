@@ -1,14 +1,25 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from './AuthContext';
 import { useAttendance } from './AttendanceContext';
-import { claimsDbService } from '../services/claimsDbService';
+import {
+  advanceActionApi,
+  recordClaimPaymentApi,
+  reviewClaimApi,
+  siteAllowanceApi,
+  submitClaimApi,
+  updateClaimsSettingsApi,
+} from '../services/authApi';
+import {
+  ClaimsAccessScope,
+  claimsDbService,
+  purgeLegacyClaimsLocalCache,
+} from '../services/claimsDbService';
 import {
   ClaimAuditLog,
   ClaimPayment,
   ClaimRevision,
   CompanyClaimsSettings,
   CompanyEntitlement,
-  CompanyPackageType,
   MonthlyClaim,
   SiteAdvance,
   SiteAllowanceRun,
@@ -20,12 +31,13 @@ import {
   buildDefaultEntitlement,
   DEFAULT_COMPANY_ID,
 } from '../utils/claimsDefaults';
-import { formatINR, roundINR } from '../utils/claimsCurrency';
+import { roundINR } from '../utils/claimsCurrency';
 import {
   checkSubmissionDeadline,
   evaluateClaimRulesAndTotals,
 } from '../utils/claimsValidation';
-import { isEmployeeAssignedToManager } from '../utils/managerScope';
+import { getIstNowParts } from '../utils/dateUtils';
+import { getAssignedEmployeesForManager } from '../utils/managerScope';
 
 interface ClaimsContextType {
   companyId: string;
@@ -37,17 +49,53 @@ interface ClaimsContextType {
   advances: SiteAdvance[];
   payments: ClaimPayment[];
   siteAllowanceRuns: SiteAllowanceRun[];
-  updatePackageEntitlement: (packageType: CompanyPackageType) => Promise<void>;
   updateClaimsSettings: (updated: Partial<CompanyClaimsSettings>) => Promise<void>;
+  getClaimRevisions: (claimId: string) => Promise<ClaimRevision[]>;
+  getClaimAuditLogs: (claimId: string) => Promise<ClaimAuditLog[]>;
   saveClaimDraft: (claimMonthKey: string, visits: SiteVisit[]) => Promise<MonthlyClaim>;
   submitMonthlyClaim: (claimMonthKey: string, visits: SiteVisit[]) => Promise<MonthlyClaim>;
+  reviewClaim: (params: {
+    claimId: string;
+    action:
+      | 'manager_approve'
+      | 'manager_reject'
+      | 'manager_return'
+      | 'admin_edit'
+      | 'admin_approve'
+      | 'admin_partial_approve'
+      | 'admin_reject'
+      | 'admin_return';
+    comments?: string;
+    reductionReason?: string;
+    expenseEdits?: Array<{ expenseId: string; approvedAmount: number; reductionReason?: string }>;
+  }) => Promise<MonthlyClaim>;
+  generateMonthlySiteAllowance: (params: {
+    employeeId: string;
+    claimMonthKey: string;
+  }) => Promise<{ claim: MonthlyClaim; run: SiteAllowanceRun }>;
+  adjustOrRejectSiteAllowance: (params: {
+    action: 'adjust' | 'reject';
+    claimId: string;
+    approvedAmount?: number;
+    reason: string;
+  }) => Promise<MonthlyClaim>;
+  manageAdvance: (payload: Record<string, any>) => Promise<SiteAdvance>;
+  recordClaimPayment: (params: {
+    claimId: string;
+    amountPaid: number;
+    paymentDate: string;
+    paymentMode: 'Cash' | 'Bank Transfer' | 'UPI';
+    referenceNo?: string;
+    remarks?: string;
+    idempotencyKey?: string;
+  }) => Promise<{ payment: ClaimPayment; claim: MonthlyClaim }>;
   refreshClaimsData: () => Promise<void>;
 }
 
 const ClaimsContext = createContext<ClaimsContextType | undefined>(undefined);
 
 export const ClaimsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user, role } = useAuth();
+  const { user, role, isAuthenticated } = useAuth();
   const { employees, addNotification } = useAttendance();
 
   const companyId = user?.companyId || DEFAULT_COMPANY_ID;
@@ -64,92 +112,143 @@ export const ClaimsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [siteAllowanceRuns, setSiteAllowanceRuns] = useState<SiteAllowanceRun[]>([]);
   const [isLoadingClaims, setIsLoadingClaims] = useState<boolean>(true);
 
-  const loadAll = useCallback(async () => {
-    try {
-      const [ent, settings] = await Promise.all([
-        claimsDbService.getCompanyEntitlement(companyId),
-        claimsDbService.getClaimsSettings(companyId),
-      ]);
-      setEntitlement(ent);
-      setClaimsSettings(settings);
+  const teamEmployeeIds = useMemo(() => {
+    if (role !== 'manager' || !user?.employeeId) return [];
+    return getAssignedEmployeesForManager(employees, user.employeeId).map((e) => e.employeeId);
+  }, [role, employees, user?.employeeId]);
 
-      if (ent.claimsEnabled) {
-        const [loadedClaims, loadedAdvances, loadedPayments, loadedRuns] = await Promise.all([
-          claimsDbService.getClaims(companyId),
-          claimsDbService.getAdvances(companyId),
-          claimsDbService.getPayments(companyId),
-          claimsDbService.getSiteAllowanceRuns(companyId),
-        ]);
-        setClaims(loadedClaims);
-        setAdvances(loadedAdvances);
-        setPayments(loadedPayments);
-        setSiteAllowanceRuns(loadedRuns);
-      } else {
-        // When package is HRMS Standard, clear claims state to prevent data access
-        setClaims([]);
-        setAdvances([]);
-        setPayments([]);
-        setSiteAllowanceRuns([]);
+  const accessScope = useMemo<ClaimsAccessScope | null>(() => {
+    if (!isAuthenticated || !user?.companyId || !user?.employeeId) return null;
+    return {
+      companyId: user.companyId,
+      role,
+      employeeId: user.employeeId,
+      teamEmployeeIds,
+    };
+  }, [isAuthenticated, user?.companyId, user?.employeeId, role, teamEmployeeIds]);
+
+  const clearClaimsState = useCallback(() => {
+    setClaims([]);
+    setAdvances([]);
+    setPayments([]);
+    setSiteAllowanceRuns([]);
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    if (!isAuthenticated || !user?.companyId || !user?.employeeId) {
+      purgeLegacyClaimsLocalCache();
+      setEntitlement(buildDefaultEntitlement(DEFAULT_COMPANY_ID));
+      setClaimsSettings(buildDefaultClaimsSettings(DEFAULT_COMPANY_ID));
+      clearClaimsState();
+      setIsLoadingClaims(false);
+      return;
+    }
+
+    try {
+      const ent = await claimsDbService.getCompanyEntitlement(companyId);
+      setEntitlement(ent);
+
+      if (!ent.claimsEnabled) {
+        setClaimsSettings(buildDefaultClaimsSettings(companyId));
+        clearClaimsState();
+        return;
       }
+
+      const scope: ClaimsAccessScope = {
+        companyId,
+        role,
+        employeeId: user.employeeId,
+        teamEmployeeIds,
+      };
+
+      const [settings, loadedClaims, loadedAdvances, loadedPayments, loadedRuns] =
+        await Promise.all([
+          claimsDbService.getClaimsSettings(companyId),
+          claimsDbService.getClaims(scope),
+          claimsDbService.getAdvances(scope),
+          claimsDbService.getPayments(scope),
+          claimsDbService.getSiteAllowanceRuns(scope),
+        ]);
+
+      setClaimsSettings(settings);
+      setClaims(loadedClaims);
+      setAdvances(loadedAdvances);
+      setPayments(loadedPayments);
+      setSiteAllowanceRuns(loadedRuns);
     } catch (err) {
-      console.warn('Failed to initialize Claims module data:', err);
+      console.warn('Claims module initialization failed closed:', err);
+      setEntitlement(buildDefaultEntitlement(companyId));
+      clearClaimsState();
     } finally {
       setIsLoadingClaims(false);
     }
-  }, [companyId]);
+  }, [companyId, isAuthenticated, user?.companyId, user?.employeeId, role, teamEmployeeIds, clearClaimsState]);
 
   useEffect(() => {
     void loadAll();
+    if (!isAuthenticated || !user?.companyId) return;
 
     const unsubEntitlement = claimsDbService.subscribeToCompanyEntitlement(companyId, (ent) => {
       setEntitlement(ent);
       if (!ent.claimsEnabled) {
-        setClaims([]);
-        setAdvances([]);
-        setPayments([]);
-        setSiteAllowanceRuns([]);
+        setClaimsSettings(buildDefaultClaimsSettings(companyId));
+        clearClaimsState();
       }
-    });
-
-    const unsubSettings = claimsDbService.subscribeToClaimsSettings(companyId, (settings) => {
-      setClaimsSettings(settings);
     });
 
     return () => {
       unsubEntitlement();
-      unsubSettings();
     };
-  }, [companyId, loadAll]);
+  }, [companyId, loadAll, isAuthenticated, user?.companyId, clearClaimsState]);
 
-  // Attach claims collection listeners only when entitlement is enabled
+  // Attach claims_settings & role-scoped Claims subcollection listeners ONLY when entitlement is enabled
   useEffect(() => {
-    if (!entitlement.claimsEnabled) return;
+    if (!accessScope || !entitlement.claimsEnabled) {
+      clearClaimsState();
+      return;
+    }
 
     let cancelled = false;
     Promise.all([
-      claimsDbService.getClaims(companyId),
-      claimsDbService.getAdvances(companyId),
-      claimsDbService.getPayments(companyId),
-      claimsDbService.getSiteAllowanceRuns(companyId),
-    ]).then(([c, a, p, r]) => {
-      if (cancelled) return;
-      setClaims(c);
-      setAdvances(a);
-      setPayments(p);
-      setSiteAllowanceRuns(r);
-    });
+      claimsDbService.getClaimsSettings(accessScope.companyId),
+      claimsDbService.getClaims(accessScope),
+      claimsDbService.getAdvances(accessScope),
+      claimsDbService.getPayments(accessScope),
+      claimsDbService.getSiteAllowanceRuns(accessScope),
+    ])
+      .then(([settings, c, a, p, r]) => {
+        if (cancelled) return;
+        setClaimsSettings(settings);
+        setClaims(c);
+        setAdvances(a);
+        setPayments(p);
+        setSiteAllowanceRuns(r);
+      })
+      .catch((err) => {
+        console.warn('Scoped claims listener bootstrap warning:', err);
+      });
 
-    const unsubClaims = claimsDbService.subscribeToClaims(companyId, setClaims);
-    const unsubAdvances = claimsDbService.subscribeToAdvances(companyId, setAdvances);
-    const unsubPayments = claimsDbService.subscribeToPayments(companyId, setPayments);
+    const unsubSettings = claimsDbService.subscribeToClaimsSettings(
+      accessScope.companyId,
+      setClaimsSettings
+    );
+    const unsubClaims = claimsDbService.subscribeToClaims(accessScope, setClaims);
+    const unsubAdvances = claimsDbService.subscribeToAdvances(accessScope, setAdvances);
+    const unsubPayments = claimsDbService.subscribeToPayments(accessScope, setPayments);
+    const unsubRuns = claimsDbService.subscribeToSiteAllowanceRuns(
+      accessScope,
+      setSiteAllowanceRuns
+    );
 
     return () => {
       cancelled = true;
+      unsubSettings();
       unsubClaims();
       unsubAdvances();
       unsubPayments();
+      unsubRuns();
     };
-  }, [companyId, entitlement.claimsEnabled]);
+  }, [accessScope, entitlement.claimsEnabled, clearClaimsState]);
 
   // Automatically merge any new custom employee designations into designationCaps view
   const enrichedSettings = useMemo<CompanyClaimsSettings>(() => {
@@ -174,28 +273,13 @@ export const ClaimsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
   }, [claimsSettings, employees]);
 
-  const updatePackageEntitlement = async (packageType: CompanyPackageType) => {
-    const updated: CompanyEntitlement = {
-      ...entitlement,
-      companyId,
-      packageType,
-      claimsEnabled: packageType === 'HRMS + Claims',
-      updatedAt: new Date().toISOString(),
-      updatedBy: `${user?.name || 'HR Administrator'} (${user?.employeeId || 'ADMIN'})`,
-    };
-    setEntitlement(updated);
-    await claimsDbService.saveCompanyEntitlement(updated);
-
-    addNotification(
-      'Company Package Updated',
-      packageType === 'HRMS + Claims'
-        ? 'HRMS + Claims add-on enabled. Claims & Reimbursement is now active across Employee, Manager, and Admin portals.'
-        : 'Switched to HRMS Standard. Claims & Reimbursement module has been hidden and locked.',
-      'system'
-    );
-  };
-
   const updateClaimsSettings = async (partial: Partial<CompanyClaimsSettings>) => {
+    if (!entitlement.claimsEnabled) {
+      throw new Error('Claims module is disabled for this company.');
+    }
+    if (role !== 'admin') {
+      throw new Error('Only Company Admins can modify Claims reimbursement settings.');
+    }
     const merged: CompanyClaimsSettings = {
       ...enrichedSettings,
       ...partial,
@@ -215,13 +299,23 @@ export const ClaimsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       updatedAt: new Date().toISOString(),
       updatedBy: `${user?.name || 'HR Administrator'} (${user?.employeeId || 'ADMIN'})`,
     };
-    setClaimsSettings(merged);
-    await claimsDbService.saveClaimsSettings(merged);
+    const res = await updateClaimsSettingsApi(merged);
+    setClaimsSettings(res.settings || merged);
     addNotification(
       'Claims Rules Saved',
-      'Company-level reimbursement policies, caps, and employee site allowance rates synced to Firestore.',
+      'Company-level reimbursement policies, caps, and employee site allowance rates verified and saved.',
       'system'
     );
+  };
+
+  const getClaimRevisions = async (claimId: string): Promise<ClaimRevision[]> => {
+    if (!accessScope || !entitlement.claimsEnabled) return [];
+    return claimsDbService.getClaimRevisions(accessScope, claimId);
+  };
+
+  const getClaimAuditLogs = async (claimId: string): Promise<ClaimAuditLog[]> => {
+    if (!accessScope || !entitlement.claimsEnabled) return [];
+    return claimsDbService.getClaimAuditLogs(accessScope, claimId);
   };
 
   const buildClaimFromVisits = (
@@ -231,17 +325,20 @@ export const ClaimsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   ): { claim: MonthlyClaim; errors: string[] } => {
     const empId = user?.employeeId || 'UNKNOWN';
     const claimId = `${companyId}_${empId}_${claimMonthKey}`;
+    const ist = getIstNowParts();
     const [yStr, mStr] = claimMonthKey.split('-');
-    const claimYear = parseInt(yStr, 10) || new Date().getFullYear();
-    const claimMonth = parseInt(mStr, 10) || new Date().getMonth() + 1;
+    const claimYear = parseInt(yStr, 10) || ist.year;
+    const claimMonth = parseInt(mStr, 10) || ist.month;
     const designation = user?.designation || 'Calibration Engineer';
 
     const evaluated = evaluateClaimRulesAndTotals(visits, designation, enrichedSettings);
     const nowIso = new Date().toISOString();
 
-    const matchedMgr = employees.find((e) =>
-      e.isManager && user?.manager && isEmployeeAssignedToManager(user.manager, e.fullName)
-    );
+    // Immutable manager linkage from Phase 1 user.managerEmployeeId (never display-name matching)
+    const managerEmployeeId = user?.managerEmployeeId || existing?.managerEmployeeId;
+    const matchedMgr = managerEmployeeId
+      ? employees.find((e) => e.employeeId.toLowerCase() === managerEmployeeId.toLowerCase())
+      : undefined;
 
     const claim: MonthlyClaim = {
       id: claimId,
@@ -250,8 +347,8 @@ export const ClaimsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       employeeName: user?.name || empId,
       department: user?.department || 'General',
       designation,
-      managerName: user?.manager || existing?.managerName,
-      managerEmployeeId: matchedMgr?.employeeId || existing?.managerEmployeeId,
+      managerName: matchedMgr?.fullName || user?.manager || existing?.managerName,
+      managerEmployeeId,
       claimYear,
       claimMonth,
       claimMonthKey,
@@ -278,15 +375,31 @@ export const ClaimsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return { claim, errors: evaluated.validationErrors };
   };
 
-  const upsertLocalClaim = (updatedClaim: MonthlyClaim) => {
+  const submitInFlightRef = useRef<boolean>(false);
+
+  const upsertLocalClaim = (savedClaim: MonthlyClaim) => {
     setClaims((prev) => {
-      const idx = prev.findIndex((c) => c.id === updatedClaim.id);
-      if (idx !== -1) {
+      const idx = prev.findIndex((c) => c.id === savedClaim.id);
+      if (idx >= 0) {
         const next = [...prev];
-        next[idx] = updatedClaim;
+        next[idx] = savedClaim;
         return next;
       }
-      return [updatedClaim, ...prev];
+      return [savedClaim, ...prev];
+    });
+  };
+
+  const upsertLocalAdvances = (updatedList?: SiteAdvance[]) => {
+    if (!Array.isArray(updatedList) || updatedList.length === 0) return;
+    setAdvances((prev) => {
+      const byId = new Map(updatedList.map((a) => [a.id, a]));
+      const merged = prev.map((a) => byId.get(a.id) || a);
+      for (const item of updatedList) {
+        if (!prev.some((p) => p.id === item.id)) {
+          merged.unshift(item);
+        }
+      }
+      return merged;
     });
   };
 
@@ -297,43 +410,39 @@ export const ClaimsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (!entitlement.claimsEnabled) {
       throw new Error('Claims module is disabled under HRMS Standard.');
     }
+    if (submitInFlightRef.current) {
+      throw new Error('A claim save/submission request is already in progress. Please wait.');
+    }
     const empId = user?.employeeId || '';
-    const claimId = `${companyId}_${empId}_${claimMonthKey}`;
-    const existing = claims.find((c) => c.id === claimId);
-
+    const existing = claims.find((c) => c.id === `${companyId}_${empId}_${claimMonthKey}`);
     if (existing && existing.status !== 'Draft' && existing.status !== 'Returned') {
       throw new Error(
         `This monthly claim is currently "${existing.status}" and locked against edits.`
       );
     }
 
-    const { claim } = buildClaimFromVisits(claimMonthKey, visits, existing);
-    claim.status = existing?.status === 'Returned' ? 'Returned' : 'Draft';
-
-    upsertLocalClaim(claim);
-    await claimsDbService.saveClaim(claim);
-
-    if (!existing) {
-      const log: ClaimAuditLog = {
-        id: `AUD-${Date.now()}`,
-        companyId,
-        claimId: claim.id,
-        actorId: empId,
-        actorName: user?.name || empId,
-        actorRole: role === 'manager' ? 'manager' : 'employee',
-        action: 'Claim Draft Created',
-        updatedValue: `Total ${formatINR(claim.totalClaimed)} across ${claim.visits.length} visit(s)`,
-        timestamp: new Date().toISOString(),
-      };
-      await claimsDbService.appendAuditLog(log);
+    submitInFlightRef.current = true;
+    try {
+      const res = await submitClaimApi<{
+        success: boolean;
+        claim: MonthlyClaim;
+        updatedAdvances?: SiteAdvance[];
+      }>({
+        action: 'draft',
+        claimMonthKey,
+        visits,
+      });
+      upsertLocalClaim(res.claim);
+      upsertLocalAdvances(res.updatedAdvances);
+      addNotification(
+        'Claim Draft Saved',
+        `Draft for ${claimMonthKey} saved cleanly on the server.`,
+        'system'
+      );
+      return res.claim;
+    } finally {
+      submitInFlightRef.current = false;
     }
-
-    addNotification(
-      'Claim Draft Saved',
-      `Monthly claim draft for ${claimMonthKey} (${formatINR(claim.totalClaimed)}) saved.`,
-      'system'
-    );
-    return claim;
   };
 
   const submitMonthlyClaim = async (
@@ -343,88 +452,213 @@ export const ClaimsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (!entitlement.claimsEnabled) {
       throw new Error('Claims module is disabled under HRMS Standard.');
     }
+    if (submitInFlightRef.current) {
+      throw new Error('A claim submission request is already in progress. Please wait.');
+    }
     const empId = user?.employeeId || '';
-    const claimId = `${companyId}_${empId}_${claimMonthKey}`;
-    const existing = claims.find((c) => c.id === claimId);
-
+    const existing = claims.find((c) => c.id === `${companyId}_${empId}_${claimMonthKey}`);
     if (existing && existing.status !== 'Draft' && existing.status !== 'Returned') {
       throw new Error(
-        `Monthly claim for ${claimMonthKey} has already been submitted (${existing.status}). It cannot be edited unless returned for correction.`
+        `Monthly claim for ${claimMonthKey} has already been submitted (${existing.status}).`
       );
     }
-
-    const deadlineCheck = checkSubmissionDeadline(claimMonthKey, empId, enrichedSettings);
-    if (!deadlineCheck.canSubmit) {
-      throw new Error(deadlineCheck.message);
+    const isResubmit = existing?.status === 'Returned';
+    if (!isResubmit) {
+      const deadlineCheck = checkSubmissionDeadline(claimMonthKey, empId, enrichedSettings);
+      if (!deadlineCheck.canSubmit) {
+        throw new Error(deadlineCheck.message);
+      }
     }
-
-    const { claim, errors } = buildClaimFromVisits(claimMonthKey, visits, existing);
+    const { errors } = buildClaimFromVisits(claimMonthKey, visits, existing);
     if (errors.length > 0) {
       throw new Error(errors[0]);
     }
 
-    const isResubmission = existing?.status === 'Returned';
-    const nextVersion = (existing?.currentVersion || 0) + 1;
-    const nowIso = new Date().toISOString();
+    submitInFlightRef.current = true;
+    try {
+      const res = await submitClaimApi<{
+        success: boolean;
+        claim: MonthlyClaim;
+        updatedAdvances?: SiteAdvance[];
+      }>({
+        action: isResubmit ? 'resubmit' : 'submit',
+        claimMonthKey,
+        visits,
+      });
+      upsertLocalClaim(res.claim);
+      upsertLocalAdvances(res.updatedAdvances);
+      addNotification(
+        isResubmit ? 'Claim Resubmitted' : 'Monthly Claim Submitted',
+        `${claimMonthKey} consolidated claim (${res.claim.currentVersion ? `v${res.claim.currentVersion}` : 'submitted'}) sent for review.`,
+        'system'
+      );
+      return res.claim;
+    } finally {
+      submitInFlightRef.current = false;
+    }
+  };
 
-    // Managers cannot self-approve, so their own claims go straight to Pending Admin Review
-    const nextStatus = role === 'manager' ? 'Pending Admin Review' : 'Submitted';
+  const reviewClaim: ClaimsContextType['reviewClaim'] = async (params) => {
+    if (!entitlement.claimsEnabled) {
+      throw new Error('Claims module is disabled under HRMS Standard.');
+    }
+    if (role !== 'manager' && role !== 'admin') {
+      throw new Error('Only Managers and Company Admins can review claims.');
+    }
+    if (submitInFlightRef.current) {
+      throw new Error('A claim review action is already in progress. Please wait.');
+    }
+    submitInFlightRef.current = true;
+    try {
+      const res = await reviewClaimApi<{
+        success: boolean;
+        claim: MonthlyClaim;
+        updatedAdvances?: SiteAdvance[];
+      }>(params);
+      upsertLocalClaim(res.claim);
+      upsertLocalAdvances(res.updatedAdvances);
+      addNotification(
+        'Claim Review Recorded',
+        `${res.claim.employeeName} (${res.claim.claimMonthKey}) updated to ${res.claim.status}.`,
+        'system'
+      );
+      return res.claim;
+    } finally {
+      submitInFlightRef.current = false;
+    }
+  };
 
-    const finalClaim: MonthlyClaim = {
-      ...claim,
-      status: nextStatus,
-      currentVersion: nextVersion,
-      isLateSubmission: deadlineCheck.isLateSubmission,
-      lateExceptionId: deadlineCheck.matchingException?.id,
-      submittedAt: nowIso,
-      updatedAt: nowIso,
-    };
+  const generateMonthlySiteAllowance: ClaimsContextType['generateMonthlySiteAllowance'] = async (
+    params
+  ) => {
+    if (!entitlement.claimsEnabled) {
+      throw new Error('Claims module is disabled under HRMS Standard.');
+    }
+    if (role !== 'admin') {
+      throw new Error('Only Company Admins can generate monthly Site Allowance.');
+    }
+    if (submitInFlightRef.current) {
+      throw new Error('Another claim operation is already in progress. Please wait.');
+    }
+    submitInFlightRef.current = true;
+    try {
+      const res = await siteAllowanceApi<{
+        success: boolean;
+        claim: MonthlyClaim;
+        run: SiteAllowanceRun;
+      }>({
+        action: 'generate',
+        employeeId: params.employeeId,
+        claimMonthKey: params.claimMonthKey,
+      });
+      upsertLocalClaim(res.claim);
+      if (res.run) {
+        setSiteAllowanceRuns((prev) => [
+          res.run,
+          ...prev.filter((r) => r.id !== res.run.id),
+        ]);
+      }
+      addNotification(
+        'Site Allowance Generated',
+        `${res.claim.employeeName} (${params.claimMonthKey}): ${res.claim.siteAllowance?.eligiblePresentDays || 0} onsite day(s).`,
+        'system'
+      );
+      return { claim: res.claim, run: res.run };
+    } finally {
+      submitInFlightRef.current = false;
+    }
+  };
 
-    upsertLocalClaim(finalClaim);
-    await claimsDbService.saveClaim(finalClaim);
+  const adjustOrRejectSiteAllowance: ClaimsContextType['adjustOrRejectSiteAllowance'] = async (
+    params
+  ) => {
+    if (!entitlement.claimsEnabled) {
+      throw new Error('Claims module is disabled under HRMS Standard.');
+    }
+    if (role !== 'admin') {
+      throw new Error('Only Company Admins can adjust or reject Site Allowance.');
+    }
+    if (submitInFlightRef.current) {
+      throw new Error('Another claim operation is already in progress. Please wait.');
+    }
+    submitInFlightRef.current = true;
+    try {
+      const res = await siteAllowanceApi<{ success: boolean; claim: MonthlyClaim }>(params);
+      upsertLocalClaim(res.claim);
+      addNotification(
+        'Site Allowance Updated',
+        `${res.claim.employeeName} (${res.claim.claimMonthKey}) allowance updated.`,
+        'system'
+      );
+      return res.claim;
+    } finally {
+      submitInFlightRef.current = false;
+    }
+  };
 
-    const revision: ClaimRevision = {
-      version: nextVersion,
-      claimId: finalClaim.id,
-      companyId,
-      snapshot: finalClaim,
-      actionType: isResubmission ? 'Resubmitted' : 'Submitted',
-      actorId: empId,
-      actorName: user?.name || empId,
-      actorRole: role === 'manager' ? 'manager' : 'employee',
-      comments: isResubmission
-        ? 'Employee corrected and resubmitted claim.'
-        : 'Employee submitted consolidated monthly claim.',
-      createdAt: nowIso,
-    };
-    await claimsDbService.saveClaimRevision(revision);
+  const manageAdvance: ClaimsContextType['manageAdvance'] = async (payload) => {
+    if (!entitlement.claimsEnabled) {
+      throw new Error('Claims module is disabled under HRMS Standard.');
+    }
+    if (role !== 'admin') {
+      throw new Error('Only Company Admins can manage advances.');
+    }
+    if (submitInFlightRef.current) {
+      throw new Error('Another advance/claim operation is already in progress. Please wait.');
+    }
+    submitInFlightRef.current = true;
+    try {
+      const res = await advanceActionApi<{
+        success: boolean;
+        advance: SiteAdvance;
+        claim?: MonthlyClaim;
+      }>(payload);
+      setAdvances((prev) => [
+        res.advance,
+        ...prev.filter((a) => a.id !== res.advance.id),
+      ]);
+      if (res.claim) {
+        upsertLocalClaim(res.claim);
+      }
+      addNotification(
+        'Advance Ledger Updated',
+        `${res.advance.employeeName} (${res.advance.customerName}): ${res.advance.settlementStatus}`,
+        'system'
+      );
+      return res.advance;
+    } finally {
+      submitInFlightRef.current = false;
+    }
+  };
 
-    const log: ClaimAuditLog = {
-      id: `AUD-${Date.now()}`,
-      companyId,
-      claimId: finalClaim.id,
-      actorId: empId,
-      actorName: user?.name || empId,
-      actorRole: role === 'manager' ? 'manager' : 'employee',
-      action: isResubmission ? 'Claim Resubmitted' : 'Claim Submitted',
-      previousValue: existing ? `${existing.status} (v${existing.currentVersion})` : 'None',
-      updatedValue: `${nextStatus} (v${nextVersion}) • ${formatINR(finalClaim.totalClaimed)}`,
-      comments: deadlineCheck.isLateSubmission
-        ? `Late exception authorized (${deadlineCheck.matchingException?.id})`
-        : undefined,
-      timestamp: nowIso,
-    };
-    await claimsDbService.appendAuditLog(log);
-
-    addNotification(
-      isResubmission ? 'Claim Resubmitted' : 'Monthly Claim Submitted',
-      `Your ${claimMonthKey} claim (${formatINR(finalClaim.totalClaimed)}) has been submitted for ${
-        role === 'manager' ? 'Admin final review' : 'Manager approval'
-      }.`,
-      'system'
-    );
-
-    return finalClaim;
+  const recordClaimPayment: ClaimsContextType['recordClaimPayment'] = async (params) => {
+    if (!entitlement.claimsEnabled) {
+      throw new Error('Claims module is disabled under HRMS Standard.');
+    }
+    if (role !== 'admin') {
+      throw new Error('Only Company Admins can record claim payments.');
+    }
+    if (submitInFlightRef.current) {
+      throw new Error('Another payment operation is already in progress. Please wait.');
+    }
+    submitInFlightRef.current = true;
+    try {
+      const res = await recordClaimPaymentApi<{
+        success: boolean;
+        payment: ClaimPayment;
+        claim: MonthlyClaim;
+      }>(params);
+      upsertLocalClaim(res.claim);
+      setPayments((prev) => [res.payment, ...prev.filter((p) => p.id !== res.payment.id)]);
+      addNotification(
+        res.claim.status === 'Paid' ? 'Claim Fully Paid' : 'Partial Payment Recorded',
+        `${res.claim.employeeName} (${res.claim.claimMonthKey}): ₹${res.payment.amountPaid.toFixed(2)} via ${res.payment.paymentMode}`,
+        'system'
+      );
+      return { payment: res.payment, claim: res.claim };
+    } finally {
+      submitInFlightRef.current = false;
+    }
   };
 
   return (
@@ -439,10 +673,16 @@ export const ClaimsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         advances,
         payments,
         siteAllowanceRuns,
-        updatePackageEntitlement,
         updateClaimsSettings,
+        getClaimRevisions,
+        getClaimAuditLogs,
         saveClaimDraft,
         submitMonthlyClaim,
+        reviewClaim,
+        generateMonthlySiteAllowance,
+        adjustOrRejectSiteAllowance,
+        manageAdvance,
+        recordClaimPayment,
         refreshClaimsData: loadAll,
       }}
     >

@@ -31,7 +31,9 @@ export interface ExpenseCategoryConfig {
   requiresReceipt: boolean;
   hasCap: boolean;
   localCap: number | null; // INR per unit/day/entry; null = no fixed cap (actuals)
+  localCapPaise?: number | null;
   outstationCap: number | null;
+  outstationCapPaise?: number | null;
   capByDesignation: boolean;
   notes?: string;
 }
@@ -39,15 +41,20 @@ export interface ExpenseCategoryConfig {
 export interface DesignationCapConfig {
   designation: string;
   mealLocalDailyCap: number;
+  mealLocalDailyCapPaise?: number;
   mealOutstationDailyCap: number;
+  mealOutstationDailyCapPaise?: number;
   lodgeLocalDailyCap: number;
+  lodgeLocalDailyCapPaise?: number;
   lodgeOutstationDailyCap: number;
+  lodgeOutstationDailyCapPaise?: number;
 }
 
 export interface EmployeeSiteAllowanceConfig {
   employeeId: string;
   enabled: boolean;
   dailyRate: number; // Same daily rate applies to local & outstation visits
+  dailyRatePaise?: number;
   updatedAt?: string;
   updatedBy?: string;
 }
@@ -65,8 +72,10 @@ export interface LateSubmissionException {
 
 export interface CompanyClaimsSettings {
   companyId: string;
-  ownBikeRatePerKm: number; // Default 4.50 INR/km
+  ownBikeRatePerKm: number; // Default 4 INR/km
+  ownBikeRatePerKmPaise?: number;
   mealReceiptRequiredAbove: number; // Default 350 INR combined per day
+  mealReceiptRequiredAbovePaise?: number;
   submissionDeadlineDay: number; // Default 3 (3rd of following month)
   allowLateSubmissionsWithException: boolean;
   advanceSettlementMaxDays: number; // Configurable up to 30 days
@@ -75,6 +84,7 @@ export interface CompanyClaimsSettings {
   designationCaps: DesignationCapConfig[];
   employeeSiteAllowance: Record<string, EmployeeSiteAllowanceConfig>;
   lateSubmissionExceptions: LateSubmissionException[];
+  moneyPrecisionVersion?: number;
   updatedAt: string;
   updatedBy: string;
 }
@@ -111,17 +121,23 @@ export interface ExpenseEntry {
   description: string;
   kilometres?: number; // For own_bike only
   ratePerKm?: number;
+  ratePerKmPaise?: number;
   stayCheckInDate?: string; // Mandatory for lodge_hotel
   stayCheckOutDate?: string; // Mandatory for lodge_hotel
   claimedAmount: number;
+  claimedPaise?: number;
   approvedAmount?: number;
+  approvedPaise?: number;
   adminReductionReason?: string;
   paymentSource: PaymentSource;
   advanceId?: string;
+  settledViaAdvanceId?: string;
   receipts: ReceiptAttachment[];
   isAboveCap: boolean;
   capLimitApplied?: number;
+  capLimitAppliedPaise?: number;
   excessAmount: number;
+  excessPaise?: number;
   excessJustification?: string;
   status: 'Active' | 'Approved' | 'Partially Approved' | 'Rejected';
 }
@@ -145,8 +161,11 @@ export interface SiteAllowanceLineItem {
   eligibleDates: string[];
   excludedHalfDaysCount: number;
   dailyRate: number;
+  dailyRatePaise?: number;
   generatedAmount: number;
+  generatedPaise?: number;
   approvedAmount: number;
+  approvedPaise?: number;
   status: 'Generated' | 'Edited' | 'Approved' | 'Rejected';
   adminRemarks?: string;
   generatedAt: string;
@@ -179,11 +198,22 @@ export interface MonthlyClaim {
   visits: SiteVisit[];
   siteAllowance?: SiteAllowanceLineItem | null;
   totalClaimed: number;
+  totalClaimedPaise?: number;
   personalClaimed: number;
+  personalClaimedPaise?: number;
   advanceClaimed: number;
-  totalApproved: number;
+  advanceClaimedPaise?: number;
+  totalApproved: number; // Strictly cash-reimbursable approved amount (excludes advance-funded items)
+  totalApprovedPaise?: number;
+  advanceApproved?: number;
+  advanceApprovedPaise?: number;
+  grossApproved?: number;
+  grossApprovedPaise?: number;
   totalPaid: number;
+  totalPaidPaise?: number;
   outstandingPayable: number;
+  outstandingPayablePaise?: number;
+  moneyPrecisionVersion?: number;
   hasExcessClaims: boolean;
   isLateSubmission: boolean;
   lateExceptionId?: string;
@@ -227,18 +257,33 @@ export interface AdvanceAdjustmentEntry {
   id: string;
   date: string;
   claimId?: string;
+  expenseId?: string;
   visitId?: string;
   customerName?: string;
   siteLocation?: string;
   category: ExpenseCategoryKey;
   amount: number;
+  amountPaise?: number;
   description: string;
 }
 
 export interface CashReturnEntry {
   id: string;
   amount: number;
+  amountPaise?: number;
   returnedDate: string;
+  mode: 'Cash' | 'Bank Transfer' | 'UPI';
+  referenceNo?: string;
+  remarks?: string;
+  recordedBy: string;
+  recordedAt: string;
+}
+
+export interface ShortfallReimbursementEntry {
+  id: string;
+  amount: number;
+  amountPaise?: number;
+  reimbursedDate: string;
   mode: 'Cash' | 'Bank Transfer' | 'UPI';
   referenceNo?: string;
   remarks?: string;
@@ -252,9 +297,11 @@ export interface SiteAdvance {
   employeeId: string;
   employeeName: string;
   department: string;
+  managerEmployeeId?: string | null;
   customerName: string;
   siteLocation: string;
   issuedAmount: number;
+  issuedPaise?: number;
   issuedDate: string; // YYYY-MM-DD
   settlementDueDate: string; // <= 30 days from issuedDate
   settlementPeriodDays: number;
@@ -262,12 +309,20 @@ export interface SiteAdvance {
   unsettledExceptionFlag: boolean;
   unsettledExceptionReason?: string;
   expensesAdjustedAmount: number;
+  expensesAdjustedPaise?: number;
   cashReturnedAmount: number;
+  cashReturnedPaise?: number;
   excessReimbursedAmount: number;
+  excessReimbursedPaise?: number;
+  shortfallDueAmount?: number;
+  shortfallDuePaise?: number;
   outstandingBalance: number;
+  outstandingPaise?: number;
   settlementStatus: 'Active' | 'Partially Settled' | 'Settled' | 'Closed';
   adjustments: AdvanceAdjustmentEntry[];
   cashReturns: CashReturnEntry[];
+  shortfallReimbursements?: ShortfallReimbursementEntry[];
+  moneyPrecisionVersion?: number;
   remarks?: string;
   createdAt: string;
   updatedAt: string;
@@ -279,13 +334,16 @@ export interface ClaimPayment {
   claimId: string;
   employeeId: string;
   employeeName: string;
+  managerEmployeeId?: string | null;
   claimMonthKey: string;
   instalmentNumber: number;
   amountPaid: number;
+  amountPaidPaise?: number;
   paymentDate: string; // YYYY-MM-DD
   paymentMode: 'Cash' | 'Bank Transfer' | 'UPI';
   referenceNo?: string;
   remarks?: string;
+  moneyPrecisionVersion?: number;
   recordedBy: string;
   recordedAt: string;
 }
@@ -298,7 +356,10 @@ export interface SiteAllowanceRun {
   eligiblePresentDays: number;
   eligibleDates: string[];
   dailyRate: number;
+  dailyRatePaise?: number;
   generatedAmount: number;
+  generatedPaise?: number;
+  moneyPrecisionVersion?: number;
   generatedAt: string;
   generatedBy: string;
 }

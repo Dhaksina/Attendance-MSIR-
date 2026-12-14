@@ -1,12 +1,10 @@
 import React from 'react';
 import {
-  CalendarCheck2,
-  CalendarX2,
+  CalendarCheck,
+  CalendarX,
   ClockAlert,
-  Briefcase,
-  TrendingUp,
-  TrendingDown,
-  Minus,
+  Clock4,
+  ArrowUpRight,
 } from 'lucide-react';
 
 interface AttendanceStatCardsProps {
@@ -14,123 +12,115 @@ interface AttendanceStatCardsProps {
   absentDays?: number;
   lateDays?: number;
   workingHours?: string;
+  totalWorkingDays?: number;
+  targetHours?: number;
 }
 
-type TrendType = 'positive' | 'negative' | 'neutral';
-
 interface StatCardItem {
-  id: string;
   label: string;
   value: string;
   subLabel: string;
   trend: string;
-  trendType: TrendType;
-  icon: any;
-  iconBg: string;
-  iconColor: string;
-  borderColor: string;
+  icon: React.ElementType;
+  colorClass: string;
+  bgClass: string;
+  borderClass: string;
 }
 
 export const AttendanceStatCards: React.FC<AttendanceStatCardsProps> = ({
-  presentDays = 22,
-  absentDays = 2,
-  lateDays = 3,
-  workingHours = '176h',
+  presentDays = 0,
+  absentDays = 0,
+  lateDays = 0,
+  workingHours = '0h 00m',
+  totalWorkingDays = 0,
+  targetHours,
 }) => {
+  const attendancePct =
+    totalWorkingDays > 0 ? `${Math.round((presentDays / totalWorkingDays) * 100)}%` : '0%';
+  const computedTargetHours =
+    typeof targetHours === 'number' ? targetHours : Math.round(totalWorkingDays * 8.5);
+
   const cards: StatCardItem[] = [
     {
-      id: 'present',
       label: 'Present Days',
       value: presentDays.toString(),
-      subLabel: 'Out of 24 working days',
-      trend: '+2 from last month',
-      trendType: 'positive' as const,
-      icon: CalendarCheck2,
-      iconBg: 'bg-[#EAF2FB]',
-      iconColor: 'text-[#3D78C5]',
-      borderColor: 'border-[#E4EAF1]',
+      subLabel:
+        totalWorkingDays > 0
+          ? `Out of ${totalWorkingDays} elapsed working days`
+          : 'Current IST month punches',
+      trend: `${attendancePct} attendance rate`,
+      icon: CalendarCheck,
+      colorClass: 'text-[#3D78C5]',
+      bgClass: 'bg-[#EAF2FB]',
+      borderClass: 'border-[#3D78C5]/20',
     },
     {
-      id: 'absent',
       label: 'Absent Days',
       value: absentDays.toString(),
-      subLabel: 'Sick & unplanned leave',
-      trend: '-1 vs last month',
-      trendType: 'positive' as const, // Less absence is positive
-      icon: CalendarX2,
-      iconBg: 'bg-red-50',
-      iconColor: 'text-red-500',
-      borderColor: 'border-[#E4EAF1]',
+      subLabel: 'Recorded absences (LOP)',
+      trend: absentDays === 0 ? 'Zero unexcused absences' : `${absentDays} day(s) flagged`,
+      icon: CalendarX,
+      colorClass: 'text-red-500',
+      bgClass: 'bg-red-50',
+      borderClass: 'border-red-100',
     },
     {
-      id: 'late',
-      label: 'Late Days',
+      label: 'Late / Half Day',
       value: lateDays.toString(),
-      subLabel: 'Within grace period (15m)',
-      trend: '0 vs last month',
-      trendType: 'neutral' as const,
+      subLabel: 'After 09:10 AM IST cutoff',
+      trend: lateDays === 0 ? 'On-time punctuality' : `${lateDays} late check-in(s)`,
       icon: ClockAlert,
-      iconBg: 'bg-amber-50',
-      iconColor: 'text-amber-500',
-      borderColor: 'border-[#E4EAF1]',
+      colorClass: 'text-amber-500',
+      bgClass: 'bg-amber-50',
+      borderClass: 'border-amber-100',
     },
     {
-      id: 'hours',
       label: 'Working Hours',
       value: workingHours,
-      subLabel: 'Target 168h • Overtime +8h',
-      trend: '+12h total logged',
-      trendType: 'positive' as const,
-      icon: Briefcase,
-      iconBg: 'bg-[#123B66]/10',
-      iconColor: 'text-[#123B66]',
-      borderColor: 'border-[#E4EAF1]',
+      subLabel:
+        computedTargetHours > 0
+          ? `Target ${computedTargetHours}h (8.5h/day)`
+          : 'Actual logged shift duration',
+      trend: 'Calculated from punches',
+      icon: Clock4,
+      colorClass: 'text-[#123B66]',
+      bgClass: 'bg-[#F0F5FA]',
+      borderClass: 'border-[#123B66]/10',
     },
   ];
 
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
-      {cards.map((card) => {
+      {cards.map((card, idx) => {
         const Icon = card.icon;
         return (
           <div
-            key={card.id}
-            className={`bg-white rounded-2xl p-5 border ${card.borderColor} shadow-soft-xs hover:shadow-soft transition-all duration-200 flex flex-col justify-between`}
+            key={idx}
+            className="bg-white rounded-3xl p-5 border border-[#E4EAF1] shadow-soft-xs hover:shadow-soft-md transition-all duration-200 flex flex-col justify-between group"
           >
             <div className="flex items-start justify-between">
-              <div>
-                <p className="text-xs font-semibold text-[#667085] uppercase tracking-wider">
+              <div className="space-y-1">
+                <span className="text-xs font-semibold text-[#667085] uppercase tracking-wider">
                   {card.label}
-                </p>
-                <h3 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight mt-1">
+                </span>
+                <h3 className="text-3xl sm:text-4xl font-extrabold text-[#172033] tracking-tight font-mono">
                   {card.value}
                 </h3>
               </div>
-              <div className={`w-11 h-11 rounded-xl ${card.iconBg} ${card.iconColor} flex items-center justify-center flex-shrink-0`}>
+
+              <div
+                className={`w-11 h-11 rounded-2xl ${card.bgClass} ${card.colorClass} border ${card.borderClass} flex items-center justify-center transition-transform group-hover:scale-110`}
+              >
                 <Icon className="w-5 h-5" />
               </div>
             </div>
 
-            <div className="pt-3 mt-3 border-t border-[#E4EAF1]/70 flex items-center justify-between text-xs">
-              <span className="text-[#667085] truncate font-medium">{card.subLabel}</span>
-              <div
-                className={`flex items-center gap-1 font-semibold flex-shrink-0 ${
-                  card.trendType === 'positive'
-                    ? 'text-emerald-600'
-                    : card.trendType === 'negative'
-                    ? 'text-red-500'
-                    : 'text-[#667085]'
-                }`}
-              >
-                {card.trendType === 'positive' ? (
-                  <TrendingUp className="w-3.5 h-3.5" />
-                ) : card.trendType === 'negative' ? (
-                  <TrendingDown className="w-3.5 h-3.5" />
-                ) : (
-                  <Minus className="w-3.5 h-3.5" />
-                )}
-                <span>{card.trend}</span>
-              </div>
+            <div className="mt-4 pt-3 border-t border-[#E4EAF1]/70 flex items-center justify-between text-xs">
+              <span className="text-[#667085] font-medium truncate pr-2">{card.subLabel}</span>
+              <span className="inline-flex items-center gap-0.5 text-[11px] font-bold text-[#3D78C5] whitespace-nowrap">
+                {card.trend}
+                <ArrowUpRight className="w-3 h-3" />
+              </span>
             </div>
           </div>
         );

@@ -12,6 +12,7 @@ import {
   X,
   CalendarCheck,
   Receipt,
+  AlertCircle,
 } from 'lucide-react';
 import { PageId } from '../../types';
 import { useAttendance } from '../../context/AttendanceContext';
@@ -24,24 +25,45 @@ interface MobileNavProps {
 }
 
 export const MobileNav: React.FC<MobileNavProps> = ({ currentPage, onNavigate }) => {
-  const { isCheckedIn, isCheckedOut, checkIn, checkOut } = useAttendance();
+  const { isCheckedIn, isCheckedOut, isTrackingLocation, checkIn, checkOut } = useAttendance();
   const { role } = useAuth();
   const { claimsEnabled } = useClaims();
   const [showMoreDrawer, setShowMoreDrawer] = useState<boolean>(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  const handleCenterAction = () => {
-    if (!isCheckedIn) {
-      checkIn();
-    } else if (!isCheckedOut) {
-      checkOut();
-    } else {
-      // already completed day
-      onNavigate('attendance');
+  const handleCenterAction = async () => {
+    if (isTrackingLocation) return;
+    setActionError(null);
+    try {
+      if (!isCheckedIn) {
+        await checkIn();
+      } else if (!isCheckedOut) {
+        await checkOut();
+      } else {
+        onNavigate('attendance');
+      }
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to record attendance.');
     }
   };
 
   return (
     <>
+      {actionError && (
+        <div className="lg:hidden fixed bottom-20 left-3 right-3 z-50 bg-red-50 border border-red-200 text-red-800 px-3.5 py-2.5 rounded-2xl shadow-soft-lg flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+            <span className="font-semibold truncate">{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="p-1 rounded-lg hover:bg-red-100 text-red-700 shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
       {/* Mobile Bottom Navigation Bar */}
       <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#E4EAF1] px-2 py-1.5 shadow-[0_-4px_20px_rgba(18,59,102,0.06)]">
         <div className="flex items-center justify-around relative">
@@ -71,7 +93,8 @@ export const MobileNav: React.FC<MobileNavProps> = ({ currentPage, onNavigate })
           <div className="-mt-6 flex flex-col items-center">
             <button
               onClick={handleCenterAction}
-              className={`w-13 h-13 w-12 h-12 rounded-full flex items-center justify-center text-white shadow-soft-lg transform active:scale-95 transition-all duration-200 border-3 border-white ${
+              disabled={isTrackingLocation}
+              className={`w-13 h-13 w-12 h-12 rounded-full flex items-center justify-center text-white shadow-soft-lg transform active:scale-95 transition-all duration-200 border-3 border-white disabled:opacity-60 ${
                 !isCheckedIn
                   ? 'bg-gradient-to-tr from-[#123B66] to-[#3D78C5] ring-4 ring-brand-100'
                   : !isCheckedOut
@@ -215,46 +238,142 @@ export const MobileNav: React.FC<MobileNavProps> = ({ currentPage, onNavigate })
                   </>
                 )}
 
-                <button
-                  onClick={() => {
-                    setShowMoreDrawer(false);
-                    onNavigate('reports');
-                  }}
-                  className="flex items-center gap-3 p-3 rounded-xl border border-[#E4EAF1] bg-white hover:bg-[#EAF2FB] text-left transition-colors"
-                >
-                  <BarChart3 className="w-5 h-5 text-[#3D78C5]" />
-                  <div>
-                    <p className="text-xs font-bold text-[#172033]">Reports</p>
-                    <p className="text-[10px] text-[#667085]">Exports & trends</p>
-                  </div>
-                </button>
+                {role === 'manager' && (
+                  <>
+                    <button
+                      onClick={() => {
+                        setShowMoreDrawer(false);
+                        onNavigate('admin-approvals');
+                      }}
+                      className="flex items-center gap-3 p-3 rounded-xl border border-amber-200 bg-amber-50/50 hover:bg-amber-100 text-left transition-colors"
+                    >
+                      <ShieldAlert className="w-5 h-5 text-amber-600" />
+                      <div>
+                        <p className="text-xs font-bold text-[#172033]">Approvals Hub</p>
+                        <p className="text-[10px] text-amber-700">Leave, reg &amp; Sunday</p>
+                      </div>
+                    </button>
 
-                {claimsEnabled && (
+                    <button
+                      onClick={() => {
+                        setShowMoreDrawer(false);
+                        onNavigate('manager-dashboard');
+                      }}
+                      className="flex items-center gap-3 p-3 rounded-xl border border-[#E4EAF1] bg-white hover:bg-[#EAF2FB] text-left transition-colors"
+                    >
+                      <ShieldAlert className="w-5 h-5 text-[#3D78C5]" />
+                      <div>
+                        <p className="text-xs font-bold text-[#172033]">Manager Hub</p>
+                        <p className="text-[10px] text-[#667085]">Team &amp; overview</p>
+                      </div>
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        setShowMoreDrawer(false);
+                        onNavigate('manager-team');
+                      }}
+                      className="flex items-center gap-3 p-3 rounded-xl border border-[#E4EAF1] bg-white hover:bg-[#EAF2FB] text-left transition-colors"
+                    >
+                      <Users className="w-5 h-5 text-[#3D78C5]" />
+                      <div>
+                        <p className="text-xs font-bold text-[#172033]">Team Calendar</p>
+                        <p className="text-[10px] text-[#667085]">Monthly attendance</p>
+                      </div>
+                    </button>
+                  </>
+                )}
+
+                {(role === 'admin' || role === 'manager') && (
                   <button
                     onClick={() => {
                       setShowMoreDrawer(false);
-                      onNavigate(
-                        role === 'admin'
-                          ? 'admin-claims'
-                          : role === 'manager'
-                          ? 'manager-claims'
-                          : 'claims'
-                      );
+                      onNavigate('reports');
                     }}
-                    className="flex items-center gap-3 p-3 rounded-xl border border-[#CBE0F7] bg-[#EAF2FB]/60 hover:bg-[#EAF2FB] text-left transition-colors"
+                    className="flex items-center gap-3 p-3 rounded-xl border border-[#E4EAF1] bg-white hover:bg-[#EAF2FB] text-left transition-colors"
                   >
-                    <Receipt className="w-5 h-5 text-[#123B66]" />
+                    <BarChart3 className="w-5 h-5 text-[#3D78C5]" />
                     <div>
-                      <p className="text-xs font-bold text-[#172033]">Claims</p>
-                      <p className="text-[10px] text-[#667085]">
-                        {role === 'admin'
-                          ? 'Claims & advances'
-                          : role === 'manager'
-                          ? 'Team claims'
-                          : 'Expense claims'}
-                      </p>
+                      <p className="text-xs font-bold text-[#172033]">Reports</p>
+                      <p className="text-[10px] text-[#667085]">Exports & trends</p>
                     </div>
                   </button>
+                )}
+
+                {claimsEnabled && (
+                  role === 'manager' ? (
+                    <>
+                      <button
+                        onClick={() => {
+                          setShowMoreDrawer(false);
+                          onNavigate('manager-claims');
+                        }}
+                        className="flex items-center gap-3 p-3 rounded-xl border border-[#CBE0F7] bg-[#EAF2FB]/60 hover:bg-[#EAF2FB] text-left transition-colors"
+                      >
+                        <Receipt className="w-5 h-5 text-[#123B66]" />
+                        <div>
+                          <p className="text-xs font-bold text-[#172033]">Team Claims</p>
+                          <p className="text-[10px] text-[#667085]">Approve team claims</p>
+                        </div>
+                      </button>
+                      <button
+                        onClick={() => {
+                          setShowMoreDrawer(false);
+                          onNavigate('claims');
+                        }}
+                        className="flex items-center gap-3 p-3 rounded-xl border border-[#CBE0F7] bg-[#EAF2FB]/60 hover:bg-[#EAF2FB] text-left transition-colors"
+                      >
+                        <Receipt className="w-5 h-5 text-[#3D78C5]" />
+                        <div>
+                          <p className="text-xs font-bold text-[#172033]">My Claims</p>
+                          <p className="text-[10px] text-[#667085]">My expenses & advances</p>
+                        </div>
+                      </button>
+                    </>
+                  ) : role === 'admin' ? (
+                    <>
+                      <button
+                        onClick={() => {
+                          setShowMoreDrawer(false);
+                          onNavigate('admin-claims');
+                        }}
+                        className="flex items-center gap-3 p-3 rounded-xl border border-[#CBE0F7] bg-[#EAF2FB]/60 hover:bg-[#EAF2FB] text-left transition-colors"
+                      >
+                        <Receipt className="w-5 h-5 text-[#123B66]" />
+                        <div>
+                          <p className="text-xs font-bold text-[#172033]">Claims</p>
+                          <p className="text-[10px] text-[#667085]">Claims & advances</p>
+                        </div>
+                      </button>
+                      <button
+                        onClick={() => {
+                          setShowMoreDrawer(false);
+                          onNavigate('claims-settings');
+                        }}
+                        className="flex items-center gap-3 p-3 rounded-xl border border-[#CBE0F7] bg-[#EAF2FB]/60 hover:bg-[#EAF2FB] text-left transition-colors"
+                      >
+                        <Settings className="w-5 h-5 text-[#123B66]" />
+                        <div>
+                          <p className="text-xs font-bold text-[#172033]">Claims Settings</p>
+                          <p className="text-[10px] text-[#667085]">Caps & rules</p>
+                        </div>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      onClick={() => {
+                        setShowMoreDrawer(false);
+                        onNavigate('claims');
+                      }}
+                      className="flex items-center gap-3 p-3 rounded-xl border border-[#CBE0F7] bg-[#EAF2FB]/60 hover:bg-[#EAF2FB] text-left transition-colors"
+                    >
+                      <Receipt className="w-5 h-5 text-[#123B66]" />
+                      <div>
+                        <p className="text-xs font-bold text-[#172033]">Claims</p>
+                        <p className="text-[10px] text-[#667085]">Expense claims</p>
+                      </div>
+                    </button>
+                  )
                 )}
 
                 <button

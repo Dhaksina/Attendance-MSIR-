@@ -1,89 +1,93 @@
 import { EmployeeDirectoryItem } from '../types';
 
 /**
- * Checks whether an employee's assigned manager matches the logged-in manager.
- * Supports variations such as:
- * - "Vikram Anand" vs "Vikram Anand (Engineering Director)" vs "Vikram Anand (Director of Engineering)"
+ * Verifies whether an employee reports to a manager strictly via normalized immutable managerEmployeeId.
+ * Never falls back to mutable manager display names.
  */
 export const isEmployeeAssignedToManager = (
-  employeeManagerField?: string,
-  managerName?: string
+  employeeOrManagerField?: Pick<EmployeeDirectoryItem, 'managerEmployeeId' | 'manager'> | string,
+  managerEmployeeIdOrName?: string
 ): boolean => {
-  if (!employeeManagerField || !managerName) return false;
-  const cleanEmpMgr = employeeManagerField.toLowerCase().trim();
-  const cleanMgr = managerName.toLowerCase().trim();
+  if (!employeeOrManagerField || !managerEmployeeIdOrName) return false;
+  const targetMgrUpper = managerEmployeeIdOrName.trim().toUpperCase();
+  if (!targetMgrUpper) return false;
 
-  if (cleanEmpMgr === cleanMgr) return true;
-  if (cleanEmpMgr.includes(cleanMgr) || cleanMgr.includes(cleanEmpMgr)) return true;
-
-  // Compare first & last name tokens
-  const mgrTokens = cleanMgr.split(' ').filter(Boolean);
-  if (mgrTokens.length >= 2) {
-    if (cleanEmpMgr.includes(mgrTokens[0]) && cleanEmpMgr.includes(mgrTokens[1])) {
-      return true;
-    }
+  if (typeof employeeOrManagerField === 'object') {
+    if (!employeeOrManagerField.managerEmployeeId) return false;
+    return employeeOrManagerField.managerEmployeeId.trim().toUpperCase() === targetMgrUpper;
   }
 
-  return false;
+  return employeeOrManagerField.trim().toUpperCase() === targetMgrUpper;
 };
 
 /**
- * Returns all employees assigned to a specific manager.
+ * Returns all employees assigned to a specific manager by immutable managerEmployeeId.
  */
 export const getAssignedEmployeesForManager = (
   employees: EmployeeDirectoryItem[],
-  managerName: string
+  managerEmployeeId: string
 ): EmployeeDirectoryItem[] => {
-  if (!managerName) return [];
-  return employees.filter((emp) => isEmployeeAssignedToManager(emp.manager, managerName));
+  if (!managerEmployeeId) return [];
+  const targetMgrId = managerEmployeeId.trim().toLowerCase();
+  return employees.filter((emp) => {
+    if (emp.employeeId.trim().toLowerCase() === targetMgrId) return false;
+    if (emp.managerEmployeeId) {
+      return emp.managerEmployeeId.trim().toLowerCase() === targetMgrId;
+    }
+    return false;
+  });
 };
 
 /**
- * Validates whether a manager has authorization to approve a specific request.
- * Enforces:
- * 1. Managers must NOT approve their own requests (self-approval prohibited).
- * 2. Managers must ONLY approve requests from employees assigned to them.
+ * Validates whether a caller has authorization to approve/reject a specific request.
+ * Note: Authoritative enforcement is also performed server-side in /api/approvals/action.
  */
 export const validateManagerApprovalPermission = (
   req: { employeeId?: string; employeeName?: string },
   employees: EmployeeDirectoryItem[],
-  manager: { employeeId?: string; name?: string; role?: string }
+  caller: { employeeId?: string; name?: string; role?: string }
 ): { allowed: boolean; reason?: string } => {
-  // Admin always has full bypass authority
-  if (manager.role === 'admin') {
-    return { allowed: true };
-  }
-
-  // 1. Check self-approval restriction
   if (
-    (req.employeeId && manager.employeeId && req.employeeId.toLowerCase() === manager.employeeId.toLowerCase()) ||
-    (req.employeeName && manager.name && req.employeeName.toLowerCase().trim() === manager.name.toLowerCase().trim())
+    req.employeeId &&
+    caller.employeeId &&
+    req.employeeId.toLowerCase() === caller.employeeId.toLowerCase()
   ) {
     return {
       allowed: false,
-      reason: 'Self-Approval Restricted: You cannot approve your own request. This request must be reviewed by the HR Administrator.',
+      reason:
+        'Self-Approval Restricted: You cannot approve your own request.',
     };
   }
 
-  // 2. Lookup employee's assigned reporting manager
+  if (caller.role === 'admin') {
+    return { allowed: true };
+  }
+
+  if (caller.role !== 'manager' || !caller.employeeId) {
+    return {
+      allowed: false,
+      reason: 'Unauthorized: Manager or Admin role is required.',
+    };
+  }
+
   const targetEmployee = employees.find(
-    (e) =>
-      (req.employeeId && e.employeeId.toLowerCase() === req.employeeId.toLowerCase()) ||
-      (req.employeeName && e.fullName.toLowerCase() === req.employeeName.toLowerCase())
+    (e) => req.employeeId && e.employeeId.toLowerCase() === req.employeeId.toLowerCase()
   );
 
   if (!targetEmployee) {
     return {
       allowed: false,
-      reason: 'Employee record not found in directory.',
+      reason: 'Employee record not found in your assigned team.',
     };
   }
 
-  const isAssigned = isEmployeeAssignedToManager(targetEmployee.manager, manager.name);
-  if (!isAssigned) {
+  if (
+    !targetEmployee.managerEmployeeId ||
+    targetEmployee.managerEmployeeId.toLowerCase() !== caller.employeeId.toLowerCase()
+  ) {
     return {
       allowed: false,
-      reason: `Unauthorized: ${targetEmployee.fullName} reports to ${targetEmployee.manager || 'another manager'}. You can only process requests for your assigned team.`,
+      reason: `Unauthorized: ${targetEmployee.fullName} does not report to you (${caller.employeeId}).`,
     };
   }
 
