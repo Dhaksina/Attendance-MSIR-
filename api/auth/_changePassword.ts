@@ -6,6 +6,7 @@ import {
   getAdminAuth,
   getAdminDb,
   getClientIp,
+  requireSuperAdminCaller,
   requireVerifiedCaller,
   sendJson,
   verifyPasswordWithFirebaseAuth,
@@ -14,9 +15,97 @@ import {
 
 const WEAK_PASSWORDS = new Set(['msirindia1', 'msirindiaakk', '12345678', 'password', 'password123', 'admin123']);
 
+async function handleSuperAdminChangePassword(req: VercelRequest, res: VercelResponse) {
+  let saCaller;
+  try {
+    saCaller = await requireSuperAdminCaller(req);
+  } catch (err: any) {
+    return sendJson(res, err?.statusCode || 401, { error: err?.message || 'Unauthorized' });
+  }
+
+  const { currentPassword, newPassword } = (req.body || {}) as {
+    currentPassword?: string;
+    newPassword?: string;
+  };
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
+    return sendJson(res, 400, { error: 'Current password and new password are required.' });
+  }
+  if (newPassword.length < 8 || WEAK_PASSWORDS.has(newPassword.toLowerCase())) {
+    return sendJson(res, 400, {
+      error: 'New password must be at least 8 characters and cannot be a common default password.',
+    });
+  }
+  if (currentPassword === newPassword) {
+    return sendJson(res, 400, { error: 'New password must differ from current password.' });
+  }
+
+  const db = getAdminDb();
+  const auth = getAdminAuth();
+  const saRef = db.doc(`sys_super_admins/${saCaller.superAdminId}`);
+  const saDoc = saCaller.superAdminDoc;
+  if (!saDoc.internalAuthEmail) {
+    return sendJson(res, 404, { error: 'Super Admin authentication record not found.' });
+  }
+
+  const check = await verifyPasswordWithFirebaseAuth(saDoc.internalAuthEmail, currentPassword);
+  if (!check.valid || check.uid !== saCaller.uid) {
+    return sendJson(res, 401, { error: 'Current password is incorrect.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  const prevVersion = Number(saDoc.authVersion || 1);
+  const nextVersion = prevVersion + 1;
+  const prevMustChange = Boolean(saDoc.mustChangePassword || saDoc.forcePasswordChange);
+
+  await db.runTransaction(async (tx) => {
+    tx.update(saRef, {
+      mustChangePassword: false,
+      forcePasswordChange: false,
+      authVersion: nextVersion,
+      updatedAt: nowIso,
+    });
+    appendAuditLogInTx(tx, db, {
+      companyId: 'PLATFORM',
+      actorEmployeeId: saCaller.superAdminId,
+      actorRole: 'super_admin',
+      action: 'SUPER_ADMIN_PASSWORD_CHANGED',
+      targetType: 'auth',
+      targetId: saCaller.superAdminId,
+      ipAddress: getClientIp(req),
+      before: { authVersion: prevVersion, mustChangePassword: prevMustChange },
+      after: { authVersion: nextVersion, mustChangePassword: false },
+    });
+  });
+
+  const nextClaims = {
+    role: 'super_admin',
+    superAdminId: saCaller.superAdminId,
+    authVersion: nextVersion,
+    mustChangePassword: false,
+  };
+  await auth.revokeRefreshTokens(saCaller.uid);
+  await auth.updateUser(saCaller.uid, { password: newPassword });
+  await auth.setCustomUserClaims(saCaller.uid, nextClaims);
+  const customToken = await auth.createCustomToken(saCaller.uid, nextClaims);
+  return sendJson(res, 200, { success: true, customToken });
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') {
     return sendJson(res, 405, { error: 'Method not allowed.' });
+  }
+
+  // Route Super Admin tokens strictly to Super Admin password rotation
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    try {
+      const decoded = await getAdminAuth().verifyIdToken(authHeader.slice('Bearer '.length).trim(), true);
+      if (decoded?.role === 'super_admin') {
+        return handleSuperAdminChangePassword(req, res);
+      }
+    } catch {
+      // Fall through to standard requireVerifiedCaller error handling
+    }
   }
 
   let caller;

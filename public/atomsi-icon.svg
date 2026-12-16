@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="atomsiBg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#123B66"/>
+      <stop offset="100%" stop-color="#2561A0"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#atomsiBg)"/>
+  <circle cx="32" cy="32" r="18" stroke="#60A5FA" stroke-width="2.5" stroke-opacity="0.7"/>
+  <ellipse cx="32" cy="32" rx="22" ry="9" transform="rotate(30 32 32)" stroke="#93C5FD" stroke-width="2" stroke-opacity="0.85"/>
+  <ellipse cx="32" cy="32" rx="22" ry="9" transform="rotate(-30 32 32)" stroke="#F5C542" stroke-width="2" stroke-opacity="0.9"/>
+  <circle cx="32" cy="32" r="5" fill="#F5C542"/>
+</svg>

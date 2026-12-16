@@ -12,7 +12,7 @@ const unwrapDefault = (m) => (m && typeof m === 'object' && 'default' in m ? m.d
 const moneyEngine = jiti('../src/utils/moneyEngine.ts');
 const compOffHelpers = jiti('../src/utils/compOffHelpers.ts');
 const employeesHandler = unwrapDefault(jiti('../api/admin/employees.ts'));
-const profileHandler = unwrapDefault(jiti('../api/profile/update.ts'));
+const profileHandler = unwrapDefault(jiti('../api/auth/_profileUpdate.ts'));
 const compOffHandler = unwrapDefault(jiti('../api/attendance/comp-off.ts'));
 
 function createMockRes() {

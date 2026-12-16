@@ -15,6 +15,30 @@
     {
       "source": "/api/attendance/process-absences",
       "destination": "/api/attendance/punch?op=process-absences"
+    },
+    {
+      "source": "/api/profile/update",
+      "destination": "/api/auth/account?op=profile-update"
+    },
+    {
+      "source": "/api/auth/change-password",
+      "destination": "/api/auth/account?op=change-password"
+    },
+    {
+      "source": "/api/public/branding",
+      "destination": "/api/auth/login?op=branding"
+    },
+    {
+      "source": "/api/saas",
+      "destination": "/api/saas/index"
+    },
+    {
+      "source": "/superadmin",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/superadmin/(.*)",
+      "destination": "/index.html"
     }
   ],
   "crons": [

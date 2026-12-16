@@ -40,10 +40,10 @@ const FUTURE_LEAVE_DATE_2 = getFutureWeekdayIst(2);
 const loginHandler = unwrapDefault(jiti('../api/auth/login.ts'));
 const adminEmpHandler = unwrapDefault(jiti('../api/admin/employees.ts'));
 const adminSettingsHandler = unwrapDefault(jiti('../api/admin/settings.ts'));
-const profileUpdateHandler = unwrapDefault(jiti('../api/profile/update.ts'));
+const profileUpdateHandler = unwrapDefault(jiti('../api/auth/_profileUpdate.ts'));
 const punchHandler = unwrapDefault(jiti('../api/attendance/punch.ts'));
 const approvalHandler = unwrapDefault(jiti('../api/approvals/action.ts'));
-const changePwdHandler = unwrapDefault(jiti('../api/auth/change-password.ts'));
+const changePwdHandler = unwrapDefault(jiti('../api/auth/_changePassword.ts'));
 
 function createMockRes() {
   const res = {

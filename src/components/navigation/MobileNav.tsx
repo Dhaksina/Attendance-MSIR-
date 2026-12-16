@@ -18,6 +18,7 @@ import { PageId } from '../../types';
 import { useAttendance } from '../../context/AttendanceContext';
 import { useAuth } from '../../context/AuthContext';
 import { useClaims } from '../../context/ClaimsContext';
+import { BrandLogo } from '../common/BrandLogo';
 
 interface MobileNavProps {
   currentPage: PageId;
@@ -26,7 +27,7 @@ interface MobileNavProps {
 
 export const MobileNav: React.FC<MobileNavProps> = ({ currentPage, onNavigate }) => {
   const { isCheckedIn, isCheckedOut, isTrackingLocation, checkIn, checkOut } = useAttendance();
-  const { role } = useAuth();
+  const { role, companyBranding } = useAuth();
   const { claimsEnabled } = useClaims();
   const [showMoreDrawer, setShowMoreDrawer] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -147,10 +148,10 @@ export const MobileNav: React.FC<MobileNavProps> = ({ currentPage, onNavigate })
           <div className="bg-white rounded-t-3xl max-h-[80vh] overflow-y-auto p-5 pb-8 shadow-soft-xl border-t border-[#E4EAF1]">
             <div className="flex items-center justify-between pb-3 border-b border-[#E4EAF1]">
               <div className="flex items-center gap-2">
-                <img
-                  src="/msir-logo.png"
-                  alt="MSIR INDIA Calibration"
-                  className="h-8 w-auto object-contain rounded-md"
+                <BrandLogo
+                  logoUrl={role === 'super_admin' ? null : companyBranding?.logoUrl}
+                  companyName={role === 'super_admin' ? 'AtomSI' : companyBranding?.displayName}
+                  variant="compact"
                 />
               </div>
               <button

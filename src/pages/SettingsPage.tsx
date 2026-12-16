@@ -18,15 +18,21 @@ import {
   RefreshCw,
   Receipt,
   Sparkles,
+  HardDrive,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useAttendance } from '../context/AttendanceContext';
 import { useClaims } from '../context/ClaimsContext';
 import { dbService } from '../services/dbService';
 import {
+  CompanyStorageStatusResponse,
   fetchAbsenceProcessingRunsApi,
+  fetchCompanyStorageStatusApi,
+  reconcileCompanyStorageApi,
+  requestAdditionalStorageApi,
   triggerAbsenceProcessingApi,
 } from '../services/authApi';
+import { formatStorageBytes, getStorageWarningMeta } from '../utils/storageFormat';
 import { CompanyHolidayConfig } from '../types';
 import { DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
 import { DEFAULT_WEEKLY_OFF_DAYS } from '../utils/dateUtils';
@@ -36,7 +42,98 @@ export const SettingsPage: React.FC = () => {
   const { addNotification, employees, leaveRequests, attendanceHistory, regularizationRequests, refreshAttendanceSettings } = useAttendance();
   const { companyId, entitlement, claimsEnabled } = useClaims();
 
-  const [activeTab, setActiveTab] = useState<'profile' | 'attendance' | 'notifications' | 'security' | 'appearance' | 'database' | 'package'>('profile');
+  const [activeTab, setActiveTab] = useState<'profile' | 'attendance' | 'notifications' | 'security' | 'appearance' | 'database' | 'package' | 'storage'>(() => {
+    try {
+      if (typeof window !== 'undefined' && sessionStorage.getItem('aten_settings_tab') === 'storage') {
+        return 'storage';
+      }
+    } catch {}
+    return 'profile';
+  });
+
+  useEffect(() => {
+    try {
+      if (typeof window !== 'undefined' && sessionStorage.getItem('aten_settings_tab') === 'storage') {
+        sessionStorage.removeItem('aten_settings_tab');
+        setActiveTab('storage');
+      }
+    } catch {}
+  }, []);
+  const [storageStatus, setStorageStatus] = useState<CompanyStorageStatusResponse | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [storageSuccess, setStorageSuccess] = useState<string | null>(null);
+  const [reqQuotaVal, setReqQuotaVal] = useState('');
+  const [reqQuotaUnit, setReqQuotaUnit] = useState<'MB' | 'GB'>('GB');
+  const [reqReason, setReqReason] = useState('');
+  const [reqSubmitting, setReqSubmitting] = useState(false);
+  const [reconcilingStorage, setReconcilingStorage] = useState(false);
+
+  const loadStorageStatus = React.useCallback(async () => {
+    if (role !== 'admin') return;
+    setStorageLoading(true);
+    setStorageError(null);
+    try {
+      const res = await fetchCompanyStorageStatusApi();
+      setStorageStatus(res);
+    } catch (err: any) {
+      setStorageError(err?.message || 'Unable to load storage usage.');
+    } finally {
+      setStorageLoading(false);
+    }
+  }, [role]);
+
+  useEffect(() => {
+    if (activeTab === 'storage' && role === 'admin') {
+      void loadStorageStatus();
+    }
+  }, [activeTab, role, loadStorageStatus]);
+
+  const handleStorageReconcile = async () => {
+    setReconcilingStorage(true);
+    setStorageError(null);
+    setStorageSuccess(null);
+    try {
+      await reconcileCompanyStorageApi();
+      await loadStorageStatus();
+      setStorageSuccess('Storage usage reconciled against Firebase Storage files.');
+    } catch (err: any) {
+      setStorageError(err?.message || 'Failed to reconcile storage.');
+    } finally {
+      setReconcilingStorage(false);
+    }
+  };
+
+  const handleSubmitStorageRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStorageError(null);
+    setStorageSuccess(null);
+    const num = Number(reqQuotaVal);
+    if (!Number.isFinite(num) || num <= 0) {
+      setStorageError('Enter a valid positive storage quota.');
+      return;
+    }
+    const requestedQuotaBytes = Math.round(num * (reqQuotaUnit === 'GB' ? 1024 * 1024 * 1024 : 1024 * 1024));
+    if (reqReason.trim().length < 5) {
+      setStorageError('Please enter a reason (at least 5 characters).');
+      return;
+    }
+    setReqSubmitting(true);
+    try {
+      await requestAdditionalStorageApi({
+        requestedQuotaBytes,
+        reason: reqReason.trim(),
+      });
+      setReqQuotaVal('');
+      setReqReason('');
+      setStorageSuccess('Storage increase request submitted to Platform Super Admin.');
+      await loadStorageStatus();
+    } catch (err: any) {
+      setStorageError(err?.message || 'Unable to submit storage request.');
+    } finally {
+      setReqSubmitting(false);
+    }
+  };
   const [testResult, setTestResult] = useState<{ running: boolean; success?: boolean; message?: string } | null>(null);
   const [currentPwd, setCurrentPwd] = useState('');
   const [newPwd, setNewPwd] = useState('');
@@ -353,6 +450,7 @@ export const SettingsPage: React.FC = () => {
             { id: 'appearance' as const, label: 'Appearance', icon: Palette },
             ...(role === 'admin'
               ? [
+                  { id: 'storage' as const, label: 'Storage & Usage', icon: HardDrive },
                   { id: 'database' as const, label: 'Database & Sync', icon: Database },
                   { id: 'package' as const, label: 'Package & Modules', icon: Receipt },
                 ]
@@ -427,6 +525,7 @@ export const SettingsPage: React.FC = () => {
               </div>
             </div>
           )}
+
 
           {/* Attendance Settings */}
           {activeTab === 'attendance' && (
@@ -894,6 +993,7 @@ export const SettingsPage: React.FC = () => {
             </div>
           )}
 
+
           {/* Notifications Settings */}
           {activeTab === 'notifications' && (
             <div className="space-y-6">
@@ -954,6 +1054,7 @@ export const SettingsPage: React.FC = () => {
             </div>
           )}
 
+
           {/* Security */}
           {activeTab === 'security' && (
             <div className="space-y-6">
@@ -1011,6 +1112,7 @@ export const SettingsPage: React.FC = () => {
             </div>
           )}
 
+
           {/* Appearance */}
           {activeTab === 'appearance' && (
             <div className="space-y-6">
@@ -1065,6 +1167,7 @@ export const SettingsPage: React.FC = () => {
               </div>
             </div>
           )}
+
 
           {/* Database & Sync Settings (Admin Only - Read-Only Security Status) */}
           {activeTab === 'database' && role === 'admin' && (
@@ -1175,6 +1278,7 @@ export const SettingsPage: React.FC = () => {
             </div>
           )}
 
+
           {/* Package & Modules Entitlement (Read-Only for Company Admin; Platform Managed) */}
           {activeTab === 'package' && role === 'admin' && (
             <div className="space-y-6">
@@ -1241,6 +1345,215 @@ export const SettingsPage: React.FC = () => {
                   <Lock className="w-3.5 h-3.5" /> Read-Only
                 </span>
               </div>
+            </div>
+          )}
+
+          {/* Storage & Usage Settings (Company Admin) */}
+          {activeTab === 'storage' && role === 'admin' && (
+            <div className="space-y-6">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-[#E4EAF1]">
+                <div>
+                  <h3 className="font-extrabold text-[#172033] text-lg">Storage & Usage</h3>
+                  <p className="text-xs text-[#667085]">
+                    Monitor company storage allocation, category breakdown, and request additional capacity.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={reconcilingStorage}
+                  onClick={() => void handleStorageReconcile()}
+                  className="px-3.5 py-2 rounded-xl border border-[#E4EAF1] bg-[#F8FAFC] hover:bg-[#EAF2FB] text-xs font-bold text-[#123B66] inline-flex items-center gap-1.5 self-start"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${reconcilingStorage ? 'animate-spin' : ''}`} />
+                  <span>{reconcilingStorage ? 'Reconciling...' : 'Reconcile Storage'}</span>
+                </button>
+              </div>
+
+              {storageError && (
+                <div className="p-3 rounded-xl border border-red-200 bg-red-50 text-xs font-semibold text-red-700">
+                  {storageError}
+                </div>
+              )}
+              {storageSuccess && (
+                <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50 text-xs font-semibold text-emerald-800">
+                  {storageSuccess}
+                </div>
+              )}
+
+              {storageLoading && !storageStatus ? (
+                <div className="p-6 text-center text-xs font-semibold text-[#667085]">Loading storage usage...</div>
+              ) : storageStatus ? (
+                <>
+                  {getStorageWarningMeta(storageStatus.warningLevel).message && (
+                    <div
+                      className={`p-3.5 rounded-2xl border text-xs font-semibold ${
+                        getStorageWarningMeta(storageStatus.warningLevel).bannerClass
+                      }`}
+                    >
+                      {getStorageWarningMeta(storageStatus.warningLevel).message}
+                    </div>
+                  )}
+
+                  <div className="rounded-2xl border border-[#E4EAF1] bg-[#F8FAFC] p-4 space-y-3">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <div>
+                        <p className="text-xs font-bold text-[#667085] uppercase tracking-wider">Current Allocation</p>
+                        <p className="text-xl font-extrabold text-[#172033] mt-0.5">
+                          {formatStorageBytes(storageStatus.storageUsedBytes)}{' '}
+                          <span className="text-sm font-semibold text-[#667085]">
+                            / {storageStatus.storageQuotaBytes ? formatStorageBytes(storageStatus.storageQuotaBytes) : 'Quota not configured'}
+                          </span>
+                        </p>
+                      </div>
+                      {storageStatus.storageQuotaBytes ? (
+                        <span
+                          className={`px-3 py-1 rounded-full text-xs font-bold border ${
+                            getStorageWarningMeta(storageStatus.warningLevel).badgeClass
+                          }`}
+                        >
+                          {storageStatus.usagePercent}% — {getStorageWarningMeta(storageStatus.warningLevel).label}
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {storageStatus.storageQuotaBytes ? (
+                      <div className="w-full h-2.5 bg-[#E4EAF1] rounded-full overflow-hidden">
+                        <div
+                          className={`h-full transition-all ${getStorageWarningMeta(storageStatus.warningLevel).barClass}`}
+                          style={{ width: `${Math.min(100, storageStatus.usagePercent)}%` }}
+                        />
+                      </div>
+                    ) : null}
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+                      <div className="bg-white rounded-xl border border-[#E4EAF1] p-3">
+                        <p className="text-[11px] font-bold text-[#667085]">Claims Receipts</p>
+                        <p className="text-sm font-extrabold text-[#172033] mt-0.5">
+                          {formatStorageBytes(storageStatus.storageCategoryBytes.claims)}
+                        </p>
+                      </div>
+                      <div className="bg-white rounded-xl border border-[#E4EAF1] p-3">
+                        <p className="text-[11px] font-bold text-[#667085]">Profile Avatars</p>
+                        <p className="text-sm font-extrabold text-[#172033] mt-0.5">
+                          {formatStorageBytes(storageStatus.storageCategoryBytes.avatars)}
+                        </p>
+                      </div>
+                      <div className="bg-white rounded-xl border border-[#E4EAF1] p-3">
+                        <p className="text-[11px] font-bold text-[#667085]">Company Branding</p>
+                        <p className="text-sm font-extrabold text-[#172033] mt-0.5">
+                          {formatStorageBytes(storageStatus.storageCategoryBytes.branding)}
+                        </p>
+                      </div>
+                      <div className="bg-white rounded-xl border border-[#E4EAF1] p-3">
+                        <p className="text-[11px] font-bold text-[#667085]">Leave Attachments</p>
+                        <p className="text-sm font-extrabold text-[#172033] mt-0.5">
+                          {formatStorageBytes(storageStatus.storageCategoryBytes.leaves)}
+                        </p>
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-[#667085]">
+                      Total tracked files: <strong>{storageStatus.storageFileCount}</strong>
+                      {storageStatus.storageReconciledAt
+                        ? ` • Last reconciled: ${new Date(storageStatus.storageReconciledAt).toLocaleString()}`
+                        : ''}
+                    </p>
+                  </div>
+
+                  <form onSubmit={handleSubmitStorageRequest} className="rounded-2xl border border-[#E4EAF1] p-4 space-y-3">
+                    <h4 className="text-sm font-extrabold text-[#172033]">Request Additional Storage</h4>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                      <label className="space-y-1">
+                        <span className="font-bold text-[#172033]">Requested Total Quota</span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            min="1"
+                            step="any"
+                            value={reqQuotaVal}
+                            onChange={(e) => setReqQuotaVal(e.target.value)}
+                            placeholder="e.g. 2"
+                            className="w-full px-3 py-2 rounded-xl border border-[#E4EAF1] bg-[#F8FAFC] font-mono"
+                          />
+                          <select
+                            value={reqQuotaUnit}
+                            onChange={(e) => setReqQuotaUnit(e.target.value as 'MB' | 'GB')}
+                            className="px-2.5 py-2 rounded-xl border border-[#E4EAF1] bg-[#F8FAFC] font-bold"
+                          >
+                            <option value="MB">MB</option>
+                            <option value="GB">GB</option>
+                          </select>
+                        </div>
+                      </label>
+                      <label className="space-y-1 sm:col-span-2">
+                        <span className="font-bold text-[#172033]">Business Reason</span>
+                        <input
+                          type="text"
+                          value={reqReason}
+                          onChange={(e) => setReqReason(e.target.value)}
+                          placeholder="e.g. Monthly claims receipt volume increased"
+                          className="w-full px-3 py-2 rounded-xl border border-[#E4EAF1] bg-[#F8FAFC]"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={reqSubmitting}
+                        className="px-4 py-2 rounded-xl bg-[#123B66] text-white text-xs font-bold hover:bg-[#1a4a7f] disabled:opacity-50"
+                      >
+                        {reqSubmitting ? 'Submitting...' : 'Submit Storage Request'}
+                      </button>
+                    </div>
+                  </form>
+
+                  {storageStatus.requests && storageStatus.requests.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#667085]">
+                        Storage Request History
+                      </h4>
+                      <div className="overflow-x-auto rounded-2xl border border-[#E4EAF1]">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-[#F8FAFC] text-[#667085] text-[11px] uppercase">
+                            <tr>
+                              <th className="px-4 py-2.5">Requested</th>
+                              <th className="px-4 py-2.5">Reason</th>
+                              <th className="px-4 py-2.5">Status</th>
+                              <th className="px-4 py-2.5">Submitted</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#E4EAF1]">
+                            {storageStatus.requests.map((r) => (
+                              <tr key={r.requestId || r.id}>
+                                <td className="px-4 py-2.5 font-bold text-[#172033]">
+                                  {formatStorageBytes(r.requestedQuotaBytes)}
+                                </td>
+                                <td className="px-4 py-2.5 text-[#667085]">{r.reason}</td>
+                                <td className="px-4 py-2.5">
+                                  <span
+                                    className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                                      r.status === 'Approved'
+                                        ? 'bg-emerald-50 text-emerald-700'
+                                        : r.status === 'Rejected'
+                                        ? 'bg-red-50 text-red-700'
+                                        : 'bg-amber-50 text-amber-700'
+                                    }`}
+                                  >
+                                    {r.status}
+                                  </span>
+                                </td>
+                                <td className="px-4 py-2.5 text-[#667085]">
+                                  {new Date(r.createdAt).toLocaleDateString()}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : null}
             </div>
           )}
 

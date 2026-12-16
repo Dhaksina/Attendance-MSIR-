@@ -1,4 +1,4 @@
-export type UserRole = 'employee' | 'admin' | 'manager';
+export type UserRole = 'employee' | 'admin' | 'manager' | 'super_admin';
 
 export interface UserProfile {
   id: string;
@@ -316,6 +316,7 @@ export type PageId =
   | 'claims'
   | 'manager-claims'
   | 'admin-claims'
-  | 'claims-settings';
+  | 'claims-settings'
+  | 'super-admin-dashboard';
 
 

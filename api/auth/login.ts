@@ -29,7 +29,95 @@ const delayUntil = async (startMs: number) => {
   }
 };
 
+const BRANDING_WINDOW_MS = 60 * 1000;
+const BRANDING_MAX_REQUESTS = 60;
+const BRANDING_COMPANY_REGEX = /^[A-Z0-9_-]{2,24}$/;
+
+async function handlePublicBrandingLookup(req: VercelRequest, res: VercelResponse) {
+  let db;
+  try {
+    db = getAdminDb();
+  } catch (err: any) {
+    return sendJson(res, 503, { error: err?.message || 'Branding service unavailable.' });
+  }
+
+  const clientIp = getClientIp(req);
+  const rateRef = db.doc(`sys_rate_limits/brand_${sha256(clientIp)}`);
+  const now = Date.now();
+
+  try {
+    const allowed = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(rateRef);
+      const data = snap.data();
+      const withinWindow = data && now - Number(data.windowStartMs || 0) < BRANDING_WINDOW_MS;
+      const count = withinWindow ? Number(data?.count || 0) + 1 : 1;
+      const windowStartMs = withinWindow ? Number(data?.windowStartMs || now) : now;
+      if (count > BRANDING_MAX_REQUESTS) {
+        return false;
+      }
+      tx.set(rateRef, {
+        count,
+        windowStartMs,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      return true;
+    });
+
+    if (!allowed) {
+      return sendJson(res, 429, { error: 'Too many branding requests. Please try again shortly.' });
+    }
+  } catch {
+    // Allow lookup to proceed if rate-limit counter transiently fails
+  }
+
+  const rawCode = String(req.query?.companyCode || req.query?.c || '');
+  const companyCode = normalizeCompanyCode(rawCode);
+  if (
+    !companyCode ||
+    !BRANDING_COMPANY_REGEX.test(companyCode) ||
+    companyCode === 'PLATFORM' ||
+    companyCode === 'SUPERADMIN'
+  ) {
+    return sendJson(res, 200, { found: false, branding: null });
+  }
+
+  try {
+    const snap = await db.doc(`companies/${companyCode}`).get();
+    if (!snap.exists) {
+      return sendJson(res, 200, { found: false, branding: null });
+    }
+    const data = snap.data() || {};
+    const brandingData = data.branding && typeof data.branding === 'object' ? data.branding : null;
+    const logoPath =
+      brandingData &&
+      typeof brandingData.logoPath === 'string' &&
+      brandingData.logoPath.startsWith(`company-branding/${snap.id}/`)
+        ? brandingData.logoPath
+        : null;
+    const logoVersion = logoPath && Number.isFinite(Number(brandingData?.logoVersion))
+      ? Number(brandingData.logoVersion)
+      : 0;
+
+    return sendJson(res, 200, {
+      found: true,
+      branding: {
+        companyId: snap.id,
+        displayName: String(data.companyName || data.name || snap.id),
+        logoPath,
+        logoVersion,
+      },
+    });
+  } catch (err: any) {
+    return sendJson(res, 500, { error: err?.message || 'Unable to load company branding.' });
+  }
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  const op = String(req.query?.op || req.query?.action || '').trim();
+  if (req.method === 'GET' && op === 'branding') {
+    return handlePublicBrandingLookup(req, res);
+  }
+
   if (req.method !== 'POST') {
     return sendJson(res, 405, { error: 'Method not allowed.' });
   }
@@ -148,7 +236,97 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
     };
 
-    // 2. Look up company & server-only sys_auth_directory mapping
+    // 2. Platform Super Admin login (companyCode === 'PLATFORM' or 'SUPERADMIN')
+    if (normalizedCompany === 'PLATFORM' || normalizedCompany === 'SUPERADMIN') {
+      const saRef = db.doc(`sys_super_admins/${normalizedLogin}`);
+      const saSnap = await saRef.get();
+      const saData = saSnap.data();
+
+      if (!saSnap.exists || !saData || saData.status !== 'Active' || saData.role !== 'super_admin' || !saData.internalAuthEmail) {
+        await recordFailure('PLATFORM', normalizedLogin, 'super_admin');
+        await delayUntil(startMs);
+        return sendJson(res, 401, { error: 'Invalid credentials or inactive account.' });
+      }
+
+      let saUserRecord;
+      try {
+        saUserRecord = await auth.getUser(saData.authUid);
+      } catch {
+        await recordFailure('PLATFORM', normalizedLogin, 'super_admin');
+        await delayUntil(startMs);
+        return sendJson(res, 401, { error: 'Invalid credentials or inactive account.' });
+      }
+
+      if (saUserRecord.disabled) {
+        await recordFailure('PLATFORM', normalizedLogin, 'super_admin');
+        await delayUntil(startMs);
+        return sendJson(res, 401, { error: 'Invalid credentials or inactive account.' });
+      }
+
+      const pwdCheck = await verifyPasswordWithFirebaseAuth(saData.internalAuthEmail, pwd);
+      if (!pwdCheck.valid || pwdCheck.uid !== saData.authUid) {
+        await recordFailure('PLATFORM', normalizedLogin, 'super_admin');
+        await delayUntil(startMs);
+        return sendJson(res, 401, { error: 'Invalid credentials or inactive account.' });
+      }
+
+      const mustRotateSa = Boolean(saData.mustChangePassword || saData.forcePasswordChange);
+      const expectedSaClaims = {
+        role: 'super_admin',
+        superAdminId: normalizedLogin,
+        authVersion: Number(saData.authVersion || 1),
+        mustChangePassword: mustRotateSa,
+      };
+      const existingSaClaims = saUserRecord.customClaims || {};
+      if (
+        existingSaClaims.role !== expectedSaClaims.role ||
+        existingSaClaims.superAdminId !== expectedSaClaims.superAdminId ||
+        existingSaClaims.authVersion !== expectedSaClaims.authVersion ||
+        Boolean(existingSaClaims.mustChangePassword) !== expectedSaClaims.mustChangePassword
+      ) {
+        await auth.setCustomUserClaims(saUserRecord.uid, expectedSaClaims);
+      }
+
+      await db.runTransaction(async (tx) => {
+        const txNow = Date.now();
+        const [curIpSnap, curAcctSnap] = await Promise.all([tx.get(ipRef), tx.get(acctRef)]);
+        const curIp = curIpSnap.data();
+        const curAcct = curAcctSnap.data();
+
+        if (curIp && txNow - (curIp.windowStartMs || 0) < IP_WINDOW_MS && (curIp.failures || 0) >= IP_MAX_FAILURES) {
+          const err: any = new Error('Too many authentication attempts. Please try again later.');
+          err.statusCode = 429;
+          throw err;
+        }
+        if (curAcct && (curAcct.lockedUntilMs || 0) > txNow) {
+          const err: any = new Error('Too many failed sign-in attempts. Please wait before retrying.');
+          err.statusCode = 429;
+          throw err;
+        }
+        if (curAcctSnap.exists) {
+          tx.delete(acctRef);
+        }
+        appendAuditLogInTx(tx, db, {
+          companyId: 'PLATFORM',
+          actorEmployeeId: normalizedLogin,
+          actorRole: 'super_admin',
+          action: 'SUPER_ADMIN_LOGIN_SUCCESS',
+          targetType: 'auth',
+          targetId: normalizedLogin,
+          ipAddress: clientIp,
+          after: { mustChangePassword: mustRotateSa },
+        });
+      });
+
+      const customToken = await auth.createCustomToken(saUserRecord.uid, expectedSaClaims);
+      return sendJson(res, 200, {
+        customToken,
+        mustChangePassword: mustRotateSa,
+        forcePasswordChange: mustRotateSa,
+      });
+    }
+
+    // 3. Look up company & server-only sys_auth_directory mapping
     const authMapId = authDirectoryDocId(normalizedCompany, normalizedLogin);
     const [companySnap, authMapSnap] = await Promise.all([
       db.doc(`companies/${normalizedCompany}`).get(),

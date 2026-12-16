@@ -4,6 +4,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { applicationDefault, cert, getApps, initializeApp, App } from 'firebase-admin/app';
 import { Auth, getAuth } from 'firebase-admin/auth';
 import { FieldValue, Firestore, getFirestore, Transaction } from 'firebase-admin/firestore';
+import { getStorage } from 'firebase-admin/storage';
 
 export type VerifiedRole = 'admin' | 'manager' | 'employee';
 
@@ -13,6 +14,13 @@ export interface VerifiedCaller {
   employeeId: string;
   role: VerifiedRole;
   employeeDoc: Record<string, any>;
+}
+
+export interface SuperAdminCaller {
+  uid: string;
+  superAdminId: string;
+  role: 'super_admin';
+  superAdminDoc: Record<string, any>;
 }
 
 let cachedApp: App | null = null;
@@ -109,6 +117,20 @@ export function getAdminAuth(): Auth {
 
 export function getAdminDb(): Firestore {
   return getFirestore(getAdminApp());
+}
+
+export function getAdminStorageBucket() {
+  const app = getAdminApp();
+  const explicitBucket = (
+    process.env.FIREBASE_STORAGE_BUCKET ||
+    process.env.VITE_FIREBASE_STORAGE_BUCKET ||
+    ''
+  ).trim();
+  if (explicitBucket) {
+    return getStorage(app).bucket(explicitBucket);
+  }
+  const projectId = resolveAdminProjectId(process.env);
+  return getStorage(app).bucket(`${projectId}.firebasestorage.app`);
 }
 
 export function normalizeCompanyCode(input: string): string {
@@ -341,7 +363,15 @@ export async function requireVerifiedCaller(
     throw err;
   }
 
-  const empSnap = await db.doc(`companies/${companyId}/employees/${employeeId}`).get();
+  const [companySnap, empSnap] = await Promise.all([
+    db.doc(`companies/${companyId}`).get(),
+    db.doc(`companies/${companyId}/employees/${employeeId}`).get(),
+  ]);
+  if (companySnap.exists && companySnap.data()?.status === 'Suspended') {
+    const err: any = new Error('Company account is suspended. Please contact platform support.');
+    err.statusCode = 403;
+    throw err;
+  }
   if (!empSnap.exists) {
     const err: any = new Error('Employee profile no longer exists.');
     err.statusCode = 403;
@@ -373,6 +403,64 @@ export async function requireVerifiedCaller(
     employeeId,
     role,
     employeeDoc: empData,
+  };
+}
+
+export async function requireSuperAdminCaller(req: VercelRequest): Promise<SuperAdminCaller> {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    const err: any = new Error('Authentication required.');
+    err.statusCode = 401;
+    throw err;
+  }
+
+  const idToken = authHeader.slice('Bearer '.length).trim();
+  const auth = getAdminAuth();
+  const db = getAdminDb();
+
+  let decoded: any;
+  try {
+    decoded = await auth.verifyIdToken(idToken, true);
+  } catch {
+    const err: any = new Error('Session expired or revoked. Please sign in again.');
+    err.statusCode = 401;
+    throw err;
+  }
+
+  const role = decoded.role;
+  const superAdminId = typeof decoded.superAdminId === 'string' ? decoded.superAdminId.trim() : '';
+
+  if (role !== 'super_admin' || !superAdminId) {
+    const err: any = new Error('Forbidden: Super Admin privileges required.');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const saSnap = await db.doc(`sys_super_admins/${superAdminId}`).get();
+  if (!saSnap.exists) {
+    const err: any = new Error('Super Admin profile no longer exists.');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const saData = saSnap.data() || {};
+  if (saData.status !== 'Active' || saData.role !== 'super_admin' || saData.authUid !== decoded.uid) {
+    const err: any = new Error('Super Admin account is inactive or credential mismatch.');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  if (typeof saData.authVersion === 'number' && decoded.authVersion !== saData.authVersion) {
+    const err: any = new Error('Session invalidated due to credential change. Please sign in again.');
+    err.statusCode = 401;
+    throw err;
+  }
+
+  return {
+    uid: decoded.uid,
+    superAdminId,
+    role: 'super_admin',
+    superAdminDoc: saData,
   };
 }
 

@@ -41,7 +41,10 @@ import {
   parseExactRupeeInputToPaise,
   readClaimAmountPaise,
 } from '../../utils/claimsMoneyHelpers';
-import { uploadClaimReceiptFile } from '../../services/claimsStorageService';
+import {
+  deleteClaimReceiptFile,
+  uploadClaimReceiptFile,
+} from '../../services/claimsStorageService';
 import { getIstDateString, getIstNowParts } from '../../utils/dateUtils';
 
 interface ClaimBuilderModalProps {
@@ -320,7 +323,7 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
         uploadedBy: user?.name || empId,
         claimsEnabled,
       });
-      if (res.usedFallbackStorage && res.notice) {
+      if (res.notice) {
         setUploadNotice(res.notice);
       }
       setVisits((prev) =>
@@ -345,6 +348,12 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
   };
 
   const handleRemoveReceipt = (visitId: string, expId: string, receiptId: string) => {
+    const targetVisit = visits.find((v) => v.id === visitId);
+    const targetExpense = targetVisit?.expenses.find((e) => e.id === expId);
+    const targetReceipt = targetExpense?.receipts?.find((r) => r.id === receiptId);
+    if (targetReceipt?.storagePath) {
+      void deleteClaimReceiptFile(targetReceipt.storagePath).catch(() => {});
+    }
     setVisits((prev) =>
       prev.map((v) =>
         v.id === visitId

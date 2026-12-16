@@ -1,6 +1,12 @@
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { getFirebaseStorage } from '../lib/firebase';
 import { ReceiptAttachment } from '../types/claims';
+import {
+  abortStorageReservationApi,
+  commitStorageReservationApi,
+  deleteTenantStorageObjectApi,
+  reserveStorageQuotaApi,
+} from './authApi';
 
 export const MAX_RECEIPT_FILE_BYTES = 5 * 1024 * 1024; // 5 MB
 
@@ -116,14 +122,30 @@ export const uploadProfileAvatarFile = async (params: {
   const storagePath = `companies/${companyId}/avatars/${employeeId}/avatar_${Date.now()}${ext}`;
   const storageRef = ref(storage, storagePath);
 
-  const uploadPromise = uploadBytes(storageRef, file, { contentType: file.type }).then(() =>
-    getDownloadURL(storageRef)
-  );
-  const timeoutPromise = new Promise<never>((_, reject) =>
-    setTimeout(() => reject(new Error('Avatar upload timed out.')), 12000)
-  );
+  const reservation = await reserveStorageQuotaApi({
+    category: 'avatars',
+    storagePath,
+    fileSizeBytes: file.size,
+  });
 
-  return Promise.race([uploadPromise, timeoutPromise]);
+  try {
+    const uploadPromise = uploadBytes(storageRef, file, { contentType: file.type }).then(() =>
+      getDownloadURL(storageRef)
+    );
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Avatar upload timed out.')), 12000)
+    );
+
+    const downloadUrl = await Promise.race([uploadPromise, timeoutPromise]);
+    await commitStorageReservationApi({
+      reservationId: reservation.reservationId,
+      storagePath,
+    });
+    return downloadUrl;
+  } catch (err) {
+    await abortStorageReservationApi(reservation.reservationId).catch(() => {});
+    throw err;
+  }
 };
 
 export const uploadClaimReceiptFile = async (params: {
@@ -158,15 +180,39 @@ export const uploadClaimReceiptFile = async (params: {
   const storagePath = `companies/${companyId}/claims/${employeeId}/${claimId}/${expenseId}/${receiptId}_${safeName}`;
   const uploadedAt = new Date().toISOString();
 
-  const storageRef = ref(storage, storagePath);
-  const uploadPromise = uploadBytes(storageRef, file, { contentType: file.type }).then(() =>
-    getDownloadURL(storageRef)
-  );
-  const timeoutPromise = new Promise<never>((_, reject) =>
-    setTimeout(() => reject(new Error('Firebase Storage upload timed out.')), 12000)
-  );
+  const reservation = await reserveStorageQuotaApi({
+    category: 'claims',
+    storagePath,
+    fileSizeBytes: file.size,
+  });
 
-  const downloadUrl = await Promise.race([uploadPromise, timeoutPromise]);
+  const storageRef = ref(storage, storagePath);
+  let downloadUrl: string;
+  try {
+    const uploadPromise = uploadBytes(storageRef, file, { contentType: file.type }).then(() =>
+      getDownloadURL(storageRef)
+    );
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Firebase Storage upload timed out.')), 12000)
+    );
+
+    downloadUrl = await Promise.race([uploadPromise, timeoutPromise]);
+    await commitStorageReservationApi({
+      reservationId: reservation.reservationId,
+      storagePath,
+    });
+  } catch (err) {
+    await abortStorageReservationApi(reservation.reservationId).catch(() => {});
+    throw err;
+  }
+
+  const warningNotice =
+    reservation.warningLevel === 'warning_90'
+      ? `Warning: Company storage is at ${reservation.usagePercent}% of quota.`
+      : reservation.warningLevel === 'warning_80'
+      ? `Notice: Company storage is at ${reservation.usagePercent}% of quota.`
+      : undefined;
+
   return {
     attachment: {
       id: receiptId,
@@ -179,5 +225,11 @@ export const uploadClaimReceiptFile = async (params: {
       uploadedBy,
     },
     usedFallbackStorage: false,
+    ...(warningNotice ? { notice: warningNotice } : {}),
   };
+};
+
+export const deleteClaimReceiptFile = async (storagePath?: string | null): Promise<void> => {
+  if (!storagePath || !storagePath.startsWith('companies/')) return;
+  await deleteTenantStorageObjectApi(storagePath);
 };

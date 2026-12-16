@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 56" fill="none">
+  <defs>
+    <linearGradient id="atomsiLogoBg" x1="0" y1="0" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#123B66"/>
+      <stop offset="100%" stop-color="#2561A0"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="48" height="48" rx="12" fill="url(#atomsiLogoBg)"/>
+  <circle cx="28" cy="28" r="13.5" stroke="#60A5FA" stroke-width="2" stroke-opacity="0.7"/>
+  <ellipse cx="28" cy="28" rx="16.5" ry="6.75" transform="rotate(30 28 28)" stroke="#93C5FD" stroke-width="1.6" stroke-opacity="0.9"/>
+  <ellipse cx="28" cy="28" rx="16.5" ry="6.75" transform="rotate(-30 28 28)" stroke="#F5C542" stroke-width="1.6" stroke-opacity="0.95"/>
+  <circle cx="28" cy="28" r="3.8" fill="#F5C542"/>
+  <text x="64" y="31" font-family="Plus Jakarta Sans, Inter, system-ui, sans-serif" font-size="22" font-weight="800" fill="#123B66" letter-spacing="-0.02em">AtomSI</text>
+  <text x="64" y="45" font-family="Inter, system-ui, sans-serif" font-size="10" font-weight="600" fill="#64748B" letter-spacing="0.08em">WORKFORCE SUITE</text>
+</svg>

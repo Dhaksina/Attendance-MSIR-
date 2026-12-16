@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { CheckInLocation, LocationType } from '../../types';
 import { verifyGeofence, OFFICE_GEOFENCE } from '../../utils/geofence';
+import { useAuth } from '../../context/AuthContext';
 
 interface LocationMarkingModalProps {
   isOpen: boolean;
@@ -39,6 +40,7 @@ export const LocationMarkingModal: React.FC<LocationMarkingModalProps> = ({
   fieldWorkAuthorized = false,
   mode = 'check-in',
 }) => {
+  const { companyBranding } = useAuth();
   const canUseFieldCategories = geofenceEnabled === false || fieldWorkAuthorized === true;
 
   const [locationType, setLocationType] = useState<LocationType>('Office');
@@ -290,7 +292,7 @@ export const LocationMarkingModal: React.FC<LocationMarkingModalProps> = ({
               <div>
                 <div className="flex items-center gap-2">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-[#F5C542] bg-white/10 px-2 py-0.5 rounded-full border border-white/10">
-                    MSIR INDIA Calibration
+                    {companyBranding?.displayName || 'AtomSI'}
                   </span>
                   <span className="text-xs text-white/70">
                     • {mode === 'check-out' ? 'Check-Out Location' : 'Check-In Location'}

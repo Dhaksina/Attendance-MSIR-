@@ -15,10 +15,10 @@ const unwrapDefault = (m) => (m && typeof m === 'object' && 'default' in m ? m.d
 
 const fbLib = jiti('../api/_lib/firebaseAdmin.ts');
 const loginHandler = unwrapDefault(jiti('../api/auth/login.ts'));
-const changePwdHandler = unwrapDefault(jiti('../api/auth/change-password.ts'));
+const changePwdHandler = unwrapDefault(jiti('../api/auth/_changePassword.ts'));
 const employeesHandler = unwrapDefault(jiti('../api/admin/employees.ts'));
 const settingsHandler = unwrapDefault(jiti('../api/admin/settings.ts'));
-const profileUpdateHandler = unwrapDefault(jiti('../api/profile/update.ts'));
+const profileUpdateHandler = unwrapDefault(jiti('../api/auth/_profileUpdate.ts'));
 const punchHandler = unwrapDefault(jiti('../api/attendance/punch.ts'));
 const approvalsHandler = unwrapDefault(jiti('../api/approvals/action.ts'));
 const compOffHandler = unwrapDefault(jiti('../api/attendance/comp-off.ts'));

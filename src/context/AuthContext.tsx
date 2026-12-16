@@ -12,6 +12,7 @@ import { doc, getDoc } from 'firebase/firestore';
 import { getFirebaseAuth, getFirestoreDb } from '../lib/firebase';
 import { changeOwnPasswordApi, loginWithIdPasswordApi, updateOwnProfileApi } from '../services/authApi';
 import { UserProfile, UserRole } from '../types';
+import { CompanyBrandingInfo, resolveCompanyLogoDownloadUrl } from '../utils/brandingValidation';
 
 // Purge all legacy insecure client caches from previous versions
 const LEGACY_KEYS = [
@@ -45,6 +46,7 @@ interface AuthContextType {
   user: UserProfile | null;
   role: UserRole;
   companyId: string | null;
+  companyBranding: CompanyBrandingInfo | null;
   isAuthenticated: boolean;
   isAuthInitializing: boolean;
   mustChangePassword: boolean;
@@ -60,6 +62,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<UserProfile | null>(null);
   const [role, setRole] = useState<UserRole>('employee');
   const [companyId, setCompanyId] = useState<string | null>(null);
+  const [companyBranding, setCompanyBranding] = useState<CompanyBrandingInfo | null>(null);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [isAuthInitializing, setIsAuthInitializing] = useState<boolean>(true);
   const [mustChangePassword, setMustChangePassword] = useState<boolean>(false);
@@ -69,9 +72,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(null);
       setRole('employee');
       setCompanyId(null);
+      setCompanyBranding(null);
       setIsAuthenticated(false);
       setMustChangePassword(false);
       setIsAuthInitializing(false);
+      if (typeof document !== 'undefined') {
+        document.title = 'AtomSI | Attendance & Workforce Suite';
+      }
       return;
     }
 
@@ -80,7 +87,40 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const claims = tokenResult.claims as Record<string, any>;
       const claimCompanyId = typeof claims.companyId === 'string' ? claims.companyId : '';
       const claimEmployeeId = typeof claims.employeeId === 'string' ? claims.employeeId : '';
+      const claimSuperAdminId = typeof claims.superAdminId === 'string' ? claims.superAdminId : '';
       const claimRole = claims.role as UserRole;
+
+      if (claimRole === 'super_admin' && claimSuperAdminId) {
+        const saProfile: UserProfile = {
+          id: claimSuperAdminId,
+          companyId: '__PLATFORM__',
+          authUid: fbUser.uid,
+          name: fbUser.displayName || claimSuperAdminId,
+          employeeId: claimSuperAdminId,
+          designation: 'Platform Super Admin',
+          department: 'Platform',
+          email: '',
+          phone: '',
+          avatarUrl: '/avatar-placeholder.svg',
+          joiningDate: '',
+          manager: '',
+          shift: '',
+          workLocation: '',
+          role: 'super_admin',
+          status: 'Active',
+        };
+        setUser(saProfile);
+        setRole('super_admin');
+        setCompanyId(null);
+        setCompanyBranding(null);
+        setMustChangePassword(Boolean(claims.mustChangePassword));
+        setIsAuthenticated(true);
+        setIsAuthInitializing(false);
+        if (typeof document !== 'undefined') {
+          document.title = 'AtomSI | Platform Super Admin';
+        }
+        return;
+      }
 
       if (
         !claimCompanyId ||
@@ -163,11 +203,53 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setCompanyId(claimCompanyId);
       setMustChangePassword(Boolean(empData.mustChangePassword || empData.forcePasswordChange));
       setIsAuthenticated(true);
+
+      // Load company-scoped branding (permitted for active members)
+      try {
+        const compSnap = await getDoc(doc(db, 'companies', claimCompanyId));
+        if (compSnap.exists()) {
+          const compData = compSnap.data() as Record<string, any>;
+          const displayName = String(compData.companyName || compData.name || claimCompanyId);
+          const logoPath =
+            typeof compData.branding?.logoPath === 'string' &&
+            compData.branding.logoPath.startsWith(`company-branding/${claimCompanyId}/`)
+              ? compData.branding.logoPath
+              : null;
+          const logoUrl = logoPath ? await resolveCompanyLogoDownloadUrl(logoPath) : null;
+          setCompanyBranding({
+            companyId: claimCompanyId,
+            displayName,
+            logoPath,
+            logoUrl,
+            logoVersion: Number(compData.branding?.logoVersion || 0),
+          });
+          if (typeof document !== 'undefined') {
+            document.title = `${displayName} | AtomSI`;
+          }
+        } else {
+          setCompanyBranding({
+            companyId: claimCompanyId,
+            displayName: claimCompanyId,
+            logoPath: null,
+            logoUrl: null,
+            logoVersion: 0,
+          });
+        }
+      } catch {
+        setCompanyBranding({
+          companyId: claimCompanyId,
+          displayName: claimCompanyId,
+          logoPath: null,
+          logoUrl: null,
+          logoVersion: 0,
+        });
+      }
     } catch (err) {
       console.warn('Auth session validation failed:', err);
       const auth = getFirebaseAuth();
       if (auth) await signOut(auth).catch(() => {});
       setUser(null);
+      setCompanyBranding(null);
       setIsAuthenticated(false);
     } finally {
       setIsAuthInitializing(false);
@@ -226,9 +308,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     setUser(null);
     setCompanyId(null);
+    setCompanyBranding(null);
     setRole('employee');
     setMustChangePassword(false);
     setIsAuthenticated(false);
+    if (typeof document !== 'undefined') {
+      document.title = 'AtomSI | Attendance & Workforce Suite';
+    }
   };
 
   const changeOwnPassword = async (currentPassword: string, newPassword: string): Promise<void> => {
@@ -273,6 +359,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         role,
         companyId,
+        companyBranding,
         isAuthenticated,
         isAuthInitializing,
         mustChangePassword,

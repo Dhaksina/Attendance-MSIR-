@@ -46,6 +46,10 @@ const MonthlyAttendanceReportPage = lazyNamed(
 const SettingsPage = lazyNamed(() => import('./pages/SettingsPage'), 'SettingsPage');
 const ClaimsPortalPage = lazyNamed(() => import('./pages/ClaimsPortalPage'), 'ClaimsPortalPage');
 const ClaimsSettingsPage = lazyNamed(() => import('./pages/ClaimsSettingsPage'), 'ClaimsSettingsPage');
+const SuperAdminDashboardPage = lazyNamed(
+  () => import('./pages/SuperAdminDashboardPage'),
+  'SuperAdminDashboardPage'
+);
 
 const RouteLoadingFallback: React.FC = () => (
   <div className="min-h-[50vh] w-full flex items-center justify-center p-6">
@@ -72,6 +76,13 @@ const AppContent: React.FC = () => {
           ? 'manager-dashboard'
           : 'dashboard'
       );
+      return;
+    }
+
+    if (role === 'super_admin') {
+      if (currentPage !== 'super-admin-dashboard') {
+        setCurrentPage('super-admin-dashboard');
+      }
       return;
     }
 
@@ -107,7 +118,8 @@ const AppContent: React.FC = () => {
       <LoginPage
         onSuccess={(targetRole) => {
           const activeRole = targetRole || role;
-          if (activeRole === 'admin') setCurrentPage('admin-dashboard');
+          if (activeRole === 'super_admin') setCurrentPage('super-admin-dashboard');
+          else if (activeRole === 'admin') setCurrentPage('admin-dashboard');
           else if (activeRole === 'manager') setCurrentPage('manager-dashboard');
           else setCurrentPage('dashboard');
         }}
@@ -120,6 +132,10 @@ const AppContent: React.FC = () => {
   }
 
   const renderPage = () => {
+    if (role === 'super_admin') {
+      return <SuperAdminDashboardPage />;
+    }
+
     switch (currentPage) {
       case 'dashboard':
         return <DashboardPage onNavigate={setCurrentPage} />;

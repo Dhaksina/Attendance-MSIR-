@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { EmployeeDirectoryItem } from '../../types';
 import { verifyGeofence } from '../../utils/geofence';
+import { useAuth } from '../../context/AuthContext';
 
 interface EmployeeLocationModalProps {
   isOpen: boolean;
@@ -27,6 +28,7 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
   onClose,
   employee,
 }) => {
+  const { companyBranding } = useAuth();
   const [activePin, setActivePin] = React.useState<'check-in' | 'check-out'>('check-in');
 
   React.useEffect(() => {
@@ -305,7 +307,7 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
         <div className="p-4 bg-[#F8FAFC] border-t border-[#E4EAF1] flex items-center justify-between">
           <span className="text-xs text-[#667085] flex items-center gap-1">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-            MSIR India Calibration Workforce Suite
+            {companyBranding?.displayName ? `${companyBranding.displayName} • AtomSI` : 'AtomSI Workforce Suite'}
           </span>
           <button
             type="button"

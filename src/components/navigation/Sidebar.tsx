@@ -23,6 +23,7 @@ import { useAttendance } from '../../context/AttendanceContext';
 import { useClaims } from '../../context/ClaimsContext';
 import { getAssignedEmployeesForManager } from '../../utils/managerScope';
 import { getPendingSundayAttendanceApprovals } from '../../utils/compOffHelpers';
+import { BrandLogo } from '../common/BrandLogo';
 
 interface SidebarProps {
   currentPage: PageId;
@@ -30,7 +31,7 @@ interface SidebarProps {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({ currentPage, onNavigate }) => {
-  const { user, role, logout } = useAuth();
+  const { user, role, companyBranding, logout } = useAuth();
   const {
     employees,
     isCheckedIn,
@@ -167,15 +168,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentPage, onNavigate }) => 
 
   return (
     <aside className="hidden lg:flex flex-col w-72 bg-white border-r border-[#E4EAF1] h-screen sticky top-0 z-30 select-none">
-      {/* Brand Header: MSIR INDIA Calibration */}
+      {/* Brand Header */}
       <div className="p-5 border-b border-[#E4EAF1]/70">
-        <div className="flex items-center gap-2.5">
-          <img
-            src="/msir-logo.png"
-            alt="MSIR INDIA Calibration"
-            className="h-10 w-auto max-w-[210px] object-contain rounded-xl shadow-soft-xs border border-amber-300/50"
-          />
-        </div>
+        <BrandLogo
+          logoUrl={role === 'super_admin' ? null : companyBranding?.logoUrl}
+          companyName={role === 'super_admin' ? 'AtomSI' : companyBranding?.displayName}
+          variant="light"
+        />
       </div>
 
       {/* Navigation Links Scrollable */}
@@ -307,6 +306,32 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentPage, onNavigate }) => 
                 })}
               </nav>
             </div>
+          </div>
+        )}
+
+        {/* Platform Super Admin Section - ONLY visible when role === 'super_admin' */}
+        {role === 'super_admin' && (
+          <div>
+            <div className="px-3 mb-2 flex items-center justify-between">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-[#667085]">
+                Platform SaaS
+              </span>
+              <span className="text-[10px] bg-amber-100 text-amber-800 px-1.5 py-0.2 rounded font-semibold">
+                Super Admin
+              </span>
+            </div>
+            <nav className="space-y-1">
+              <button
+                onClick={() => onNavigate('super-admin-dashboard')}
+                className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm bg-[#123B66] text-white shadow-soft"
+              >
+                <div className="flex items-center gap-3">
+                  <ShieldAlert className="w-4 h-4 text-white" />
+                  <span>Company Directory</span>
+                </div>
+                <ChevronRight className="w-3.5 h-3.5 text-white/70" />
+              </button>
+            </nav>
           </div>
         )}
 

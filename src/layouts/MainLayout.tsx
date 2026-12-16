@@ -7,6 +7,7 @@ import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useAttendance } from '../context/AttendanceContext';
 import { useClaims } from '../context/ClaimsContext';
+import { BrandLogo } from '../components/common/BrandLogo';
 
 interface MainLayoutProps {
   currentPage: PageId;
@@ -19,7 +20,7 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
   onNavigate,
   children,
 }) => {
-  const { role, logout, user } = useAuth();
+  const { role, logout, user, companyBranding } = useAuth();
   const { claimsEnabled } = useClaims();
   const { policyLoadError, retryAttendancePolicyLoad } = useAttendance();
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
@@ -34,11 +35,11 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm lg:hidden flex">
           <div className="w-72 bg-white h-full shadow-soft-xl flex flex-col justify-between animate-fade-in">
             <div className="p-5 border-b border-[#E4EAF1] flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <img
-                  src="/msir-logo.png"
-                  alt="MSIR INDIA Calibration"
-                  className="h-9 w-auto object-contain rounded-lg border border-amber-300/40"
+              <div className="flex items-center gap-2.5 min-w-0">
+                <BrandLogo
+                  logoUrl={role === 'super_admin' ? null : companyBranding?.logoUrl}
+                  companyName={role === 'super_admin' ? 'AtomSI' : companyBranding?.displayName}
+                  variant="light"
                 />
               </div>
               <button

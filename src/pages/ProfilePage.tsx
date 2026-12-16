@@ -40,6 +40,7 @@ import { PageId, EmployeeDirectoryItem, RegularizationRequest } from '../types';
 import { getAssignedEmployeesForManager, isEmployeeAssignedToManager } from '../utils/managerScope';
 import { EmployeeLocationModal } from '../components/attendance/EmployeeLocationModal';
 import { uploadProfileAvatarFile, validateAvatarFile } from '../services/claimsStorageService';
+import { deleteTenantStorageObjectApi } from '../services/authApi';
 
 const AVATAR_PRESETS = [
   'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=400&auto=format&fit=crop&q=80',
@@ -225,6 +226,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
     setErrorBanner(null);
     setIsSavingProfile(true);
     try {
+      const prevAvatarUrl = user?.avatarUrl || '';
       let resolvedUrl = newAvatarUrl;
       if (selectedAvatarFile && user?.companyId && user?.employeeId) {
         resolvedUrl = await uploadProfileAvatarFile({
@@ -234,6 +236,15 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
         });
       }
       await updateUserProfile({ avatarUrl: resolvedUrl });
+      if (selectedAvatarFile && user?.companyId && user?.employeeId && prevAvatarUrl.includes('/o/')) {
+        try {
+          const encodedPath = prevAvatarUrl.split('/o/')[1]?.split('?')[0];
+          const decodedPath = encodedPath ? decodeURIComponent(encodedPath) : '';
+          if (decodedPath.startsWith(`companies/${user.companyId}/avatars/${user.employeeId}/`)) {
+            await deleteTenantStorageObjectApi(decodedPath);
+          }
+        } catch {}
+      }
       setFormData((prev) => ({ ...prev, avatarUrl: resolvedUrl }));
       setAvatarPreview(resolvedUrl);
       setSelectedAvatarFile(null);

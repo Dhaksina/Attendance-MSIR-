@@ -14,6 +14,7 @@ import {
 import { PageId } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { useAttendance } from '../../context/AttendanceContext';
+import { BrandLogo } from '../common/BrandLogo';
 
 interface TopHeaderProps {
   currentPage: PageId;
@@ -26,7 +27,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   onNavigate,
   onOpenMobileMenu,
 }) => {
-  const { user, logout } = useAuth();
+  const { user, role, companyBranding, logout } = useAuth();
   const {
     isCheckedIn,
     isCheckedOut,
@@ -112,10 +113,10 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
 
         {/* Mobile Brand indicator */}
         <div className="lg:hidden flex items-center gap-2">
-          <img
-            src="/msir-logo.png"
-            alt="MSIR INDIA Calibration"
-            className="h-7 w-auto object-contain rounded-md"
+          <BrandLogo
+            logoUrl={role === 'super_admin' ? null : companyBranding?.logoUrl}
+            companyName={role === 'super_admin' ? 'AtomSI' : companyBranding?.displayName}
+            variant="compact"
           />
         </div>
 

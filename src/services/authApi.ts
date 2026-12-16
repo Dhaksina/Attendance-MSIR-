@@ -392,3 +392,369 @@ export async function fetchAbsenceProcessingRunsApi(): Promise<{
   });
   return parseApiResponse(res);
 }
+
+export interface SaasCompanyBrandingMetadata {
+  logoPath: string;
+  logoVersion: number;
+  logoContentType: string;
+  logoSizeBytes: number;
+  logoUpdatedAt: string;
+  logoUpdatedBy: string;
+}
+
+export type StorageWarningLevel = 'none' | 'warning_80' | 'warning_90' | 'blocked_100';
+
+export interface StorageCategoryBytes {
+  branding: number;
+  claims: number;
+  avatars: number;
+  leaves: number;
+  other?: number;
+}
+
+export interface StorageQuotaRequestRecord {
+  id?: string;
+  requestId: string;
+  companyId: string;
+  companyName: string;
+  requestedByEmployeeId: string;
+  currentQuotaBytes: number | null;
+  currentUsedBytes: number;
+  requestedQuotaBytes: number;
+  approvedQuotaBytes?: number | null;
+  reason: string;
+  status: 'Pending' | 'Approved' | 'Rejected';
+  resolutionNote?: string;
+  resolvedBy?: string;
+  resolvedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CompanyStorageStatusResponse {
+  success: boolean;
+  companyId: string;
+  storageQuotaBytes: number | null;
+  storageUsedBytes: number;
+  storageReservedBytes: number;
+  storageFileCount: number;
+  storageCategoryBytes: StorageCategoryBytes;
+  storageReconciledAt: string | null;
+  usagePercent: number;
+  warningLevel: StorageWarningLevel;
+  requests: StorageQuotaRequestRecord[];
+}
+
+export interface SaasCompanySummary {
+  companyId: string;
+  companyName: string;
+  status: 'Active' | 'Suspended';
+  packageType: 'HRMS Standard' | 'HRMS + Claims';
+  claimsEnabled: boolean;
+  adminEmployeeId: string;
+  branding?: SaasCompanyBrandingMetadata | null;
+  storageQuotaBytes?: number | null;
+  storageUsedBytes?: number;
+  storageReservedBytes?: number;
+  storageFileCount?: number;
+  storageCategoryBytes?: StorageCategoryBytes;
+  storageReconciledAt?: string | null;
+  usagePercent?: number;
+  warningLevel?: StorageWarningLevel;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export async function fetchCompanyStorageStatusApi(): Promise<CompanyStorageStatusResponse> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/auth/account?op=storage-status', {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function reserveStorageQuotaApi(payload: {
+  category: 'avatars' | 'claims' | 'leaves';
+  storagePath: string;
+  fileSizeBytes: number;
+}): Promise<{
+  success: boolean;
+  reservationId: string;
+  usedBytes: number;
+  reservedBytes: number;
+  quotaBytes: number | null;
+  usagePercent: number;
+  warningLevel: StorageWarningLevel;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/auth/account?op=storage-reserve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export async function commitStorageReservationApi(payload: {
+  reservationId: string;
+  storagePath: string;
+}): Promise<{
+  success: boolean;
+  alreadyCommitted: boolean;
+  actualBytes: number;
+  usedBytes: number;
+  quotaBytes: number | null;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/auth/account?op=storage-commit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export async function abortStorageReservationApi(reservationId: string): Promise<{ success: boolean }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/auth/account?op=storage-abort', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ reservationId }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function deleteTenantStorageObjectApi(storagePath: string): Promise<{
+  success: boolean;
+  deleted: boolean;
+  releasedBytes: number;
+  storageUsedBytes: number;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/auth/account?op=storage-delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ storagePath }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function requestAdditionalStorageApi(payload: {
+  requestedQuotaBytes: number;
+  reason: string;
+}): Promise<{ success: boolean; request: StorageQuotaRequestRecord }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/auth/account?op=storage-request', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export async function reconcileCompanyStorageApi(): Promise<{
+  success: boolean;
+  companyId: string;
+  storageUsedBytes: number;
+  storageFileCount: number;
+  storageCategoryBytes: StorageCategoryBytes;
+  reconciledAt: string;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/auth/account?op=storage-reconcile', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({}),
+  });
+  return parseApiResponse(res);
+}
+
+export async function setSaasCompanyStorageQuotaApi(
+  companyId: string,
+  storageQuotaBytes: number | null
+): Promise<{ success: boolean; companyId: string; storageQuotaBytes: number | null }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'set_company_storage_quota', companyId, storageQuotaBytes }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function reconcileSaasCompanyStorageApi(
+  companyId?: string
+): Promise<{ success: boolean; reconciledCount?: number; results: Array<Record<string, any>> }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'reconcile_company_storage', ...(companyId ? { companyId } : {}) }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function listSaasStorageRequestsApi(): Promise<{
+  success: boolean;
+  requests: StorageQuotaRequestRecord[];
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas?action=list_storage_requests', {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function resolveSaasStorageRequestApi(payload: {
+  requestId: string;
+  decision: 'approve' | 'reject';
+  approvedQuotaBytes?: number;
+  resolutionNote?: string;
+}): Promise<{ success: boolean; request: StorageQuotaRequestRecord }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'resolve_storage_request', ...payload }),
+  });
+  return parseApiResponse(res);
+}
+
+export interface PublicCompanyBrandingResponse {
+  found: boolean;
+  branding: {
+    companyId: string;
+    displayName: string;
+    logoPath: string | null;
+    logoVersion: number;
+  } | null;
+}
+
+export async function fetchPublicCompanyBrandingApi(
+  companyCode: string,
+  signal?: AbortSignal
+): Promise<PublicCompanyBrandingResponse> {
+  const res = await fetch(
+    `/api/auth/login?op=branding&companyCode=${encodeURIComponent(companyCode.trim().toUpperCase())}`,
+    {
+      method: 'GET',
+      signal,
+    }
+  );
+  return parseApiResponse<PublicCompanyBrandingResponse>(res);
+}
+
+export async function listSaasCompaniesApi(cursor?: string): Promise<{
+  success: boolean;
+  companies: SaasCompanySummary[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}> {
+  const token = await getBearerToken();
+  const qs = cursor ? `?action=list_companies&cursor=${encodeURIComponent(cursor)}` : '?action=list_companies';
+  const res = await fetch(`/api/saas${qs}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function createSaasCompanyApi(payload: {
+  companyId: string;
+  companyName: string;
+  packageType: 'HRMS Standard' | 'HRMS + Claims';
+  adminEmployeeId?: string;
+  adminName?: string;
+  adminEmail?: string;
+  timezone?: string;
+  logo?: {
+    fileName?: string;
+    contentType?: string;
+    dataBase64: string;
+  } | null;
+}): Promise<{
+  success: boolean;
+  company: SaasCompanySummary;
+  adminProvisioning: {
+    companyCode: string;
+    employeeId: string;
+    tempPassword: string;
+    mustChangePassword: boolean;
+  };
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'create_company', ...payload }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function uploadSaasCompanyLogoApi(
+  companyId: string,
+  logo: { fileName?: string; contentType?: string; dataBase64: string }
+): Promise<{
+  success: boolean;
+  companyId: string;
+  branding: SaasCompanyBrandingMetadata;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'upload_company_logo', companyId, logo }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function removeSaasCompanyLogoApi(
+  companyId: string
+): Promise<{
+  success: boolean;
+  companyId: string;
+  branding: null;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'remove_company_logo', companyId }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function activateSaasCompanyApi(companyId: string): Promise<{ success: boolean }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'activate_company', companyId }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function suspendSaasCompanyApi(companyId: string, reason: string): Promise<{ success: boolean }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'suspend_company', companyId, reason }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function resetSaasCompanyAdminPasswordApi(
+  companyId: string,
+  adminEmployeeId: string
+): Promise<{ success: boolean; tempPassword: string; adminEmployeeId: string; companyId: string }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'reset_company_admin_password', companyId, adminEmployeeId }),
+  });
+  return parseApiResponse(res);
+}

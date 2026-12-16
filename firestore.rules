@@ -34,6 +34,11 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Server-only Platform Super Admin directory (Admin SDK only)
+    match /sys_super_admins/{saId} {
+      allow read, write: if false;
+    }
+
     // ------------------------------------------------------------------
     // HELPER FUNCTIONS (VERIFIED BACKEND CUSTOM CLAIMS ONLY)
     // ------------------------------------------------------------------
@@ -64,6 +69,11 @@ service cloud.firestore {
       return get(empPath(companyId, empId));
     }
 
+    function companyNotSuspended(companyId) {
+      let comp = get(/databases/$(database)/documents/companies/$(companyId));
+      return comp == null || comp.data.get('status', 'Active') != 'Suspended';
+    }
+
     function hasValidAuthVersion(companyId) {
       let emp = empDoc(companyId, myEmpId()).data;
       return !('authVersion' in emp)
@@ -73,6 +83,7 @@ service cloud.firestore {
     function isActiveMember(companyId) {
       return isSignedIn()
         && myCompany() == companyId
+        && companyNotSuspended(companyId)
         && exists(empPath(companyId, myEmpId()))
         && empDoc(companyId, myEmpId()).data.status != 'Inactive'
         && empDoc(companyId, myEmpId()).data.authUid == request.auth.uid

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   ShieldCheck,
   Lock,
@@ -15,6 +15,9 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { isFirebaseConfigured } from '../lib/firebase';
+import { fetchPublicCompanyBrandingApi } from '../services/authApi';
+import { CompanyBrandingInfo, resolveCompanyLogoDownloadUrl } from '../utils/brandingValidation';
+import { BrandLogo } from '../components/common/BrandLogo';
 import { UserRole } from '../types';
 
 interface LoginPageProps {
@@ -22,7 +25,7 @@ interface LoginPageProps {
 }
 
 const resolveInitialCompanyCode = (): string => {
-  if (typeof window === 'undefined') return 'MSIR';
+  if (typeof window === 'undefined') return '';
   try {
     const urlParams = new URLSearchParams(window.location.search);
     const qp = urlParams.get('c') || urlParams.get('company');
@@ -41,13 +44,15 @@ const resolveInitialCompanyCode = (): string => {
       return savedCode.trim().toUpperCase();
     }
   } catch {}
-  return 'MSIR';
+  return '';
 };
 
 export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
   const { login } = useAuth();
   const firebaseReady = isFirebaseConfigured();
-  const initialCompany = useMemo(() => resolveInitialCompanyCode(), []);
+  const isSuperAdminRoute =
+    typeof window !== 'undefined' && /^\/superadmin(\/login)?\/?$/i.test(window.location.pathname);
+  const initialCompany = useMemo(() => (isSuperAdminRoute ? 'PLATFORM' : resolveInitialCompanyCode()), [isSuperAdminRoute]);
   const [companyCode, setCompanyCode] = useState(initialCompany);
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
@@ -55,15 +60,66 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [rememberMe, setRememberMe] = useState(true);
   const [isLoading, setIsLoading] = useState(false);
+  const [publicBranding, setPublicBranding] = useState<CompanyBrandingInfo | null>(null);
+
+  useEffect(() => {
+    if (isSuperAdminRoute) {
+      setPublicBranding(null);
+      return;
+    }
+
+    const cleaned = companyCode.trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{2,24}$/.test(cleaned) || cleaned === 'PLATFORM' || cleaned === 'SUPERADMIN') {
+      setPublicBranding(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    const delayMs = cleaned === initialCompany ? 0 : 250;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetchPublicCompanyBrandingApi(cleaned, controller.signal);
+        if (controller.signal.aborted) return;
+        if (!res.found || !res.branding) {
+          setPublicBranding(null);
+          return;
+        }
+        const logoUrl = res.branding.logoPath
+          ? await resolveCompanyLogoDownloadUrl(res.branding.logoPath)
+          : null;
+        if (controller.signal.aborted) return;
+        setPublicBranding({
+          companyId: res.branding.companyId,
+          displayName: res.branding.displayName,
+          logoPath: res.branding.logoPath,
+          logoUrl,
+          logoVersion: res.branding.logoVersion,
+        });
+      } catch {
+        if (!controller.signal.aborted) {
+          setPublicBranding(null);
+        }
+      }
+    }, delayMs);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [companyCode, initialCompany, isSuperAdminRoute]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
 
-    const cleanedCompany = companyCode.trim().toUpperCase();
+    const cleanedCompany = isSuperAdminRoute ? 'PLATFORM' : companyCode.trim().toUpperCase();
     const cleanedId = loginId.trim();
     if (!cleanedCompany || !cleanedId || !password) {
-      setErrorMessage('Company Code, User ID, and Password are required.');
+      setErrorMessage(
+        isSuperAdminRoute
+          ? 'Super Admin ID and Password are required.'
+          : 'Company Code, User ID, and Password are required.'
+      );
       return;
     }
 
@@ -75,9 +131,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
         password,
         rememberMe,
       });
-      try {
-        localStorage.setItem('aten_last_company_code', cleanedCompany);
-      } catch {}
+      if (!isSuperAdminRoute) {
+        try {
+          localStorage.setItem('aten_last_company_code', cleanedCompany);
+        } catch {}
+      }
       onSuccess(result.role);
     } catch (err: any) {
       setErrorMessage(err?.message || 'Invalid credentials or inactive account.');
@@ -96,10 +154,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
 
           <div className="relative z-10">
             <div className="flex items-center gap-3">
-              <img
-                src="/msir-logo.png"
-                alt="MSIR INDIA Calibration"
-                className="h-12 w-auto object-contain rounded-xl shadow-soft-sm bg-white/10 backdrop-blur-md p-1 border border-white/20"
+              <BrandLogo
+                logoUrl={isSuperAdminRoute ? null : publicBranding?.logoUrl}
+                companyName={isSuperAdminRoute ? 'AtomSI' : publicBranding?.displayName}
+                variant="dark"
               />
             </div>
 
@@ -142,7 +200,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
           </div>
 
           <div className="relative z-10 text-xs text-white/60 flex items-center justify-between">
-            <span>© 2026 Aten Systems Inc.</span>
+            <span>© 2026 AtomSI</span>
             <span>Secured Auth v5.0</span>
           </div>
         </div>
@@ -152,38 +210,49 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
           <div className="max-w-md w-full mx-auto space-y-6">
             <div>
               <h3 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight">
-                Sign In to Your Portal
+                {isSuperAdminRoute ? 'Platform Super Admin Sign-In' : 'Sign In to Your Portal'}
               </h3>
               <p className="text-sm text-[#667085] mt-1.5 leading-relaxed">
-                Enter your <strong>Company Code</strong>, <strong>Employee ID</strong> (or <code className="text-[#123B66] font-mono">admin</code> for Company Admin), and password.
+                {isSuperAdminRoute ? (
+                  <>
+                    Enter your <strong>Super Admin ID</strong> and password to access the platform console.
+                  </>
+                ) : (
+                  <>
+                    Enter your <strong>Company Code</strong>, <strong>Employee ID</strong> (or{' '}
+                    <code className="text-[#123B66] font-mono">admin</code> for Company Admin), and password.
+                  </>
+                )}
               </p>
             </div>
 
             <form onSubmit={handleSubmit} className="space-y-4 pt-1">
-              <div>
-                <label className="text-xs font-bold text-[#172033] block mb-1.5">
-                  Company Code
-                </label>
-                <div className="relative">
-                  <Building2 className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#667085]" />
-                  <input
-                    type="text"
-                    value={companyCode}
-                    onChange={(e) => {
-                      setCompanyCode(e.target.value.toUpperCase());
-                      if (errorMessage) setErrorMessage(null);
-                    }}
-                    placeholder="e.g. MSIR"
-                    required
-                    autoComplete="organization"
-                    className="w-full pl-10 pr-4 py-3 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-sm font-mono font-semibold text-[#172033] placeholder-[#94A3B8] focus:outline-none focus:border-[#3D78C5] focus:bg-white transition-all uppercase"
-                  />
+              {!isSuperAdminRoute && (
+                <div>
+                  <label className="text-xs font-bold text-[#172033] block mb-1.5">
+                    Company Code
+                  </label>
+                  <div className="relative">
+                    <Building2 className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#667085]" />
+                    <input
+                      type="text"
+                      value={companyCode}
+                      onChange={(e) => {
+                        setCompanyCode(e.target.value.toUpperCase());
+                        if (errorMessage) setErrorMessage(null);
+                      }}
+                      placeholder="e.g. REVA or MSIR"
+                      required
+                      autoComplete="organization"
+                      className="w-full pl-10 pr-4 py-3 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-sm font-mono font-semibold text-[#172033] placeholder-[#94A3B8] focus:outline-none focus:border-[#3D78C5] focus:bg-white transition-all uppercase"
+                    />
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div>
                 <label className="text-xs font-bold text-[#172033] block mb-1.5">
-                  Employee ID / Admin ID
+                  {isSuperAdminRoute ? 'Super Admin ID' : 'Employee ID / Admin ID'}
                 </label>
                 <div className="relative">
                   <User className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#667085]" />
@@ -194,7 +263,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
                       setLoginId(e.target.value);
                       if (errorMessage) setErrorMessage(null);
                     }}
-                    placeholder="Enter Employee ID or 'admin'"
+                    placeholder={isSuperAdminRoute ? 'Enter Super Admin ID (e.g. SA_ROOT)' : "Enter Employee ID or 'admin'"}
                     required
                     autoComplete="username"
                     className="w-full pl-10 pr-4 py-3 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-sm font-semibold text-[#172033] placeholder-[#94A3B8] focus:outline-none focus:border-[#3D78C5] focus:bg-white transition-all"

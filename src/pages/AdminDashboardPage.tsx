@@ -22,12 +22,15 @@ import {
   MapPin,
   ExternalLink,
   FileSpreadsheet,
+  HardDrive,
 } from 'lucide-react';
 import { useAttendance } from '../context/AttendanceContext';
 import { PageId, EmployeeDirectoryItem } from '../types';
 import { EmployeeLocationModal } from '../components/attendance/EmployeeLocationModal';
 import { getIstDateString, getIstNow, getIstNowParts } from '../utils/dateUtils';
 import { calculateAllEmployeesMonthlyAttendance, MONTH_NAMES } from '../utils/monthlyAttendanceReport';
+import { CompanyStorageStatusResponse, fetchCompanyStorageStatusApi } from '../services/authApi';
+import { formatStorageBytes, getStorageWarningMeta } from '../utils/storageFormat';
 
 interface AdminDashboardPageProps {
   onNavigate: (page: PageId) => void;
@@ -51,6 +54,19 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
   const [locationModalEmployee, setLocationModalEmployee] = useState<EmployeeDirectoryItem | null>(null);
   const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [storageStatus, setStorageStatus] = useState<CompanyStorageStatusResponse | null>(null);
+
+  React.useEffect(() => {
+    let active = true;
+    fetchCompanyStorageStatusApi()
+      .then((res) => {
+        if (active && res?.success) setStorageStatus(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleRegDecision = async (id: string, decision: 'approve' | 'reject') => {
     setActionBanner(null);
@@ -335,6 +351,64 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
           </span>
         </div>
       </div>
+
+      {/* Company Storage Usage Card */}
+      {storageStatus && (
+        <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#E4EAF1] shadow-soft-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div className="flex-1 space-y-2">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <div className="w-8 h-8 rounded-xl bg-[#EAF2FB] text-[#123B66] flex items-center justify-center">
+                <HardDrive className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-extrabold text-[#172033]">Company Storage Usage</h3>
+                <p className="text-xs text-[#667085]">
+                  {formatStorageBytes(storageStatus.storageUsedBytes)} used
+                  {storageStatus.storageQuotaBytes
+                    ? ` of ${formatStorageBytes(storageStatus.storageQuotaBytes)} (${storageStatus.usagePercent}%)`
+                    : ' (Quota not configured)'}
+                  {' • '}
+                  {storageStatus.storageFileCount} files
+                </p>
+              </div>
+              {storageStatus.storageQuotaBytes ? (
+                <span
+                  className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                    getStorageWarningMeta(storageStatus.warningLevel).badgeClass
+                  }`}
+                >
+                  {getStorageWarningMeta(storageStatus.warningLevel).label}
+                </span>
+              ) : null}
+            </div>
+            {storageStatus.storageQuotaBytes ? (
+              <div className="w-full max-w-xl h-2 bg-[#E4EAF1] rounded-full overflow-hidden">
+                <div
+                  className={`h-full transition-all ${getStorageWarningMeta(storageStatus.warningLevel).barClass}`}
+                  style={{ width: `${Math.min(100, storageStatus.usagePercent)}%` }}
+                />
+              </div>
+            ) : null}
+            {getStorageWarningMeta(storageStatus.warningLevel).message && (
+              <p className="text-xs font-semibold text-red-700">
+                {getStorageWarningMeta(storageStatus.warningLevel).message}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              try {
+                sessionStorage.setItem('aten_settings_tab', 'storage');
+              } catch {}
+              onNavigate('settings');
+            }}
+            className="px-4 py-2 rounded-xl border border-[#E4EAF1] bg-[#F8FAFC] hover:bg-[#EAF2FB] text-xs font-bold text-[#123B66] shrink-0"
+          >
+            Manage Storage & Usage
+          </button>
+        </div>
+      )}
 
       {/* Grid: Department Attendance Chart & Monthly Attendance Trend */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
