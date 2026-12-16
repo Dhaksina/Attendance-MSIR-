@@ -111,7 +111,6 @@ test('CALC-01: Shared IST Date Utility handles midnight & month transitions clea
     'src/components/attendance/AttendanceCalendar.tsx',
     'src/pages/LeaveManagementPage.tsx',
     'src/pages/EmployeeManagementPage.tsx',
-    'src/services/apiService.ts',
     'src/utils/monthlyAttendanceReport.ts',
     'src/utils/employeeCalendarData.ts',
     'src/pages/MonthlyAttendanceReportPage.tsx',

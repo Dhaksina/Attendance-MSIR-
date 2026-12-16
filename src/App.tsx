@@ -6,24 +6,55 @@ import { MainLayout } from './layouts/MainLayout';
 import { ForcePasswordChangeModal } from './components/auth/ForcePasswordChangeModal';
 import { PageId } from './types';
 
-// Pages
+// Eagerly loaded shell & unauthenticated entry
 import { LoginPage } from './pages/LoginPage';
-import { DashboardPage } from './pages/DashboardPage';
-import { AttendancePage } from './pages/AttendancePage';
-import { AttendanceHistoryPage } from './pages/AttendanceHistoryPage';
-import { LeaveManagementPage } from './pages/LeaveManagementPage';
-import { ProfilePage } from './pages/ProfilePage';
-import { NotificationsPage } from './pages/NotificationsPage';
-import { AdminDashboardPage } from './pages/AdminDashboardPage';
-import { AdminApprovalsPage } from './pages/AdminApprovalsPage';
-import { EmployeeManagementPage } from './pages/EmployeeManagementPage';
-import { ManagerDashboardPage } from './pages/ManagerDashboardPage';
-import { ReportsPage } from './pages/ReportsPage';
-import { MonthlyAttendanceReportPage } from './pages/MonthlyAttendanceReportPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { ClaimsPortalPage } from './pages/ClaimsPortalPage';
-import { ClaimsSettingsPage } from './pages/ClaimsSettingsPage';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
+
+const lazyRouteResetters = new Set<() => void>();
+
+function lazyNamed<T extends Record<string, React.ComponentType<any>>, K extends keyof T>(
+  loader: () => Promise<T>,
+  exportName: K
+): React.FC<React.ComponentProps<T[K]>> {
+  const makeLazy = () =>
+    React.lazy(() => loader().then((mod) => ({ default: mod[exportName] })));
+  let CurrentLazy = makeLazy();
+  lazyRouteResetters.add(() => {
+    CurrentLazy = makeLazy();
+  });
+  return function LazyRouteWrapper(props: React.ComponentProps<T[K]>) {
+    return <CurrentLazy {...props} />;
+  };
+}
+
+// Lazily loaded authenticated routes (15 pages)
+const DashboardPage = lazyNamed(() => import('./pages/DashboardPage'), 'DashboardPage');
+const AttendancePage = lazyNamed(() => import('./pages/AttendancePage'), 'AttendancePage');
+const AttendanceHistoryPage = lazyNamed(() => import('./pages/AttendanceHistoryPage'), 'AttendanceHistoryPage');
+const LeaveManagementPage = lazyNamed(() => import('./pages/LeaveManagementPage'), 'LeaveManagementPage');
+const ProfilePage = lazyNamed(() => import('./pages/ProfilePage'), 'ProfilePage');
+const NotificationsPage = lazyNamed(() => import('./pages/NotificationsPage'), 'NotificationsPage');
+const AdminDashboardPage = lazyNamed(() => import('./pages/AdminDashboardPage'), 'AdminDashboardPage');
+const AdminApprovalsPage = lazyNamed(() => import('./pages/AdminApprovalsPage'), 'AdminApprovalsPage');
+const EmployeeManagementPage = lazyNamed(() => import('./pages/EmployeeManagementPage'), 'EmployeeManagementPage');
+const ManagerDashboardPage = lazyNamed(() => import('./pages/ManagerDashboardPage'), 'ManagerDashboardPage');
+const ReportsPage = lazyNamed(() => import('./pages/ReportsPage'), 'ReportsPage');
+const MonthlyAttendanceReportPage = lazyNamed(
+  () => import('./pages/MonthlyAttendanceReportPage'),
+  'MonthlyAttendanceReportPage'
+);
+const SettingsPage = lazyNamed(() => import('./pages/SettingsPage'), 'SettingsPage');
+const ClaimsPortalPage = lazyNamed(() => import('./pages/ClaimsPortalPage'), 'ClaimsPortalPage');
+const ClaimsSettingsPage = lazyNamed(() => import('./pages/ClaimsSettingsPage'), 'ClaimsSettingsPage');
+
+const RouteLoadingFallback: React.FC = () => (
+  <div className="min-h-[50vh] w-full flex items-center justify-center p-6">
+    <div className="text-center space-y-2">
+      <div className="w-7 h-7 border-4 border-[#123B66] border-t-transparent rounded-full animate-spin mx-auto" />
+      <p className="text-xs font-bold text-[#667085]">Loading module...</p>
+    </div>
+  </div>
+);
 
 const CLAIMS_ROUTE_IDS: PageId[] = ['claims', 'manager-claims', 'admin-claims', 'claims-settings'];
 
@@ -199,7 +230,15 @@ const AppContent: React.FC = () => {
 
   return (
     <MainLayout currentPage={currentPage} onNavigate={setCurrentPage}>
-      {renderPage()}
+      <ErrorBoundary
+        key={currentPage}
+        title="Unable to load page"
+        onRetry={() => lazyRouteResetters.forEach((reset) => reset())}
+      >
+        <React.Suspense fallback={<RouteLoadingFallback />}>
+          {renderPage()}
+        </React.Suspense>
+      </ErrorBoundary>
     </MainLayout>
   );
 };
