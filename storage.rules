@@ -14,7 +14,7 @@ service firebase.storage {
 
     function companyNotSuspended(companyId) {
       return !firestore.exists(/databases/(default)/documents/companies/$(companyId))
-        || firestore.get(/databases/(default)/documents/companies/$(companyId)).data.get('status', 'Active') != 'Suspended';
+        || !(firestore.get(/databases/(default)/documents/companies/$(companyId)).data.get('status', 'Active') in ['Suspended', 'Pending Payment', 'Expired']);
     }
 
     function isActiveMember(companyId) {

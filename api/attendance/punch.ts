@@ -9,6 +9,7 @@ import {
   sendJson,
 } from '../_lib/firebaseAdmin.js';
 import { handleAbsenceProcessing } from './_absenceProcessor.js';
+import { handleBillingCron } from '../saas/_billingAutomation.js';
 
 const DEFAULT_OFFICE = {
   latitude: 12.9516,
@@ -163,6 +164,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     bodyAction === 'get_absence_runs'
   ) {
     return handleAbsenceProcessing(req, res);
+  }
+  if (op === 'process-billing' || rawUrl.includes('/api/attendance/process-billing')) {
+    return handleBillingCron(req, res);
   }
 
   if (req.method !== 'POST') {

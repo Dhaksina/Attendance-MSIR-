@@ -19,7 +19,9 @@ import {
   Receipt,
   Sparkles,
   HardDrive,
+  CreditCard,
 } from 'lucide-react';
+import { CompanyBillingPage } from './CompanyBillingPage';
 import { useAuth } from '../context/AuthContext';
 import { useAttendance } from '../context/AttendanceContext';
 import { useClaims } from '../context/ClaimsContext';
@@ -42,10 +44,11 @@ export const SettingsPage: React.FC = () => {
   const { addNotification, employees, leaveRequests, attendanceHistory, regularizationRequests, refreshAttendanceSettings } = useAttendance();
   const { companyId, entitlement, claimsEnabled } = useClaims();
 
-  const [activeTab, setActiveTab] = useState<'profile' | 'attendance' | 'notifications' | 'security' | 'appearance' | 'database' | 'package' | 'storage'>(() => {
+  const [activeTab, setActiveTab] = useState<'profile' | 'attendance' | 'notifications' | 'security' | 'appearance' | 'database' | 'package' | 'storage' | 'billing'>(() => {
     try {
-      if (typeof window !== 'undefined' && sessionStorage.getItem('aten_settings_tab') === 'storage') {
-        return 'storage';
+      const saved = typeof window !== 'undefined' ? sessionStorage.getItem('aten_settings_tab') : null;
+      if (saved === 'storage' || saved === 'billing') {
+        return saved;
       }
     } catch {}
     return 'profile';
@@ -53,9 +56,10 @@ export const SettingsPage: React.FC = () => {
 
   useEffect(() => {
     try {
-      if (typeof window !== 'undefined' && sessionStorage.getItem('aten_settings_tab') === 'storage') {
+      const saved = typeof window !== 'undefined' ? sessionStorage.getItem('aten_settings_tab') : null;
+      if (saved === 'storage' || saved === 'billing') {
         sessionStorage.removeItem('aten_settings_tab');
-        setActiveTab('storage');
+        setActiveTab(saved);
       }
     } catch {}
   }, []);
@@ -450,6 +454,7 @@ export const SettingsPage: React.FC = () => {
             { id: 'appearance' as const, label: 'Appearance', icon: Palette },
             ...(role === 'admin'
               ? [
+                  { id: 'billing' as const, label: 'Billing & Subscription', icon: CreditCard },
                   { id: 'storage' as const, label: 'Storage & Usage', icon: HardDrive },
                   { id: 'database' as const, label: 'Database & Sync', icon: Database },
                   { id: 'package' as const, label: 'Package & Modules', icon: Receipt },
@@ -1555,6 +1560,11 @@ export const SettingsPage: React.FC = () => {
                 </>
               ) : null}
             </div>
+          )}
+
+          {/* Billing & Subscription Tab (Admin Only) */}
+          {activeTab === 'billing' && role === 'admin' && (
+            <CompanyBillingPage />
           )}
 
           {settingsFeedback && (

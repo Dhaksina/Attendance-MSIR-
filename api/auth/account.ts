@@ -3,6 +3,7 @@ import { sendJson } from '../_lib/firebaseAdmin.js';
 import handleProfileUpdate from './_profileUpdate.js';
 import handleChangePassword from './_changePassword.js';
 import handleStorageQuota from './_storageQuota.js';
+import handleCompanyBilling from './_companyBilling.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   const op = String((req.query as any)?.op || (req.body as any)?.op || '').trim().toLowerCase();
@@ -16,6 +17,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
   if (op.startsWith('storage-')) {
     return handleStorageQuota(req, res);
+  }
+  if (op.startsWith('billing-')) {
+    return handleCompanyBilling(req, res);
   }
 
   return sendJson(res, 400, {

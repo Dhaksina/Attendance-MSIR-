@@ -47,11 +47,18 @@ export async function listCompanies(
     return {
       companyId: d.id,
       companyName: data.companyName || data.name || d.id,
-      status: data.status === 'Suspended' ? 'Suspended' : 'Active',
+      status:
+        data.status === 'Suspended' ||
+        data.status === 'Pending Payment' ||
+        data.status === 'Expired'
+          ? data.status
+          : 'Active',
       packageType: data.packageType === 'HRMS + Claims' ? 'HRMS + Claims' : 'HRMS Standard',
       claimsEnabled: Boolean(data.claimsEnabled),
       adminEmployeeId: data.adminEmployeeId || 'ADMIN',
       branding: data.branding || null,
+      subscription: data.subscription || null,
+      billingDetails: data.billingDetails || null,
       ...buildCompanyStorageSummary(data),
       createdAt: data.createdAt || null,
       updatedAt: data.updatedAt || null,

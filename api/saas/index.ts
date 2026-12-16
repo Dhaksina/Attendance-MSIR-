@@ -13,6 +13,23 @@ import {
   resolveStorageRequest,
   setCompanyStorageQuota,
 } from './_storage.js';
+import {
+  getSupplierBillingConfig,
+  listSubscriptionPlans,
+  saveSubscriptionPlan,
+  saveSupplierBillingConfig,
+} from './_plans.js';
+import {
+  assignCompanySubscription,
+  cancelCompanySubscription,
+  getSaasBillingDashboard,
+  getSaasPaymentProof,
+  grantManualActivationOverride,
+  listSaasInvoices,
+  reissueOnboardingInvoice,
+  reviewOrRecordPayment,
+} from './_billing.js';
+import { runBillingAutomationHandler } from './_billingAutomation.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   let caller;
@@ -35,6 +52,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
   if (req.method === 'GET' && action === 'list_storage_requests') {
     return listStorageRequests(req, res, caller);
+  }
+  if (req.method === 'GET' && action === 'list_subscription_plans') {
+    return listSubscriptionPlans(req, res, caller);
+  }
+  if (req.method === 'GET' && action === 'get_billing_config') {
+    return getSupplierBillingConfig(req, res, caller);
+  }
+  if (req.method === 'GET' && action === 'list_invoices') {
+    return listSaasInvoices(req, res, caller);
+  }
+  if (req.method === 'GET' && action === 'get_billing_dashboard') {
+    return getSaasBillingDashboard(req, res, caller);
+  }
+  if (req.method === 'GET' && action === 'get_payment_proof') {
+    return getSaasPaymentProof(req, res, caller);
   }
 
   if (req.method !== 'POST') {
@@ -60,6 +92,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return reconcileSaasStorage(req, res, caller);
     case 'resolve_storage_request':
       return resolveStorageRequest(req, res, caller);
+    case 'save_subscription_plan':
+      return saveSubscriptionPlan(req, res, caller);
+    case 'save_billing_config':
+      return saveSupplierBillingConfig(req, res, caller);
+    case 'assign_company_subscription':
+      return assignCompanySubscription(req, res, caller);
+    case 'reissue_onboarding_invoice':
+      return reissueOnboardingInvoice(req, res, caller);
+    case 'review_payment':
+      return reviewOrRecordPayment(req, res, caller);
+    case 'cancel_company_subscription':
+      return cancelCompanySubscription(req, res, caller);
+    case 'grant_manual_activation_override':
+      return grantManualActivationOverride(req, res, caller);
+    case 'run_billing_automation':
+      return runBillingAutomationHandler(req, res, caller);
     default:
       return sendJson(res, 400, { error: `Unknown SaaS action "${action}".` });
   }

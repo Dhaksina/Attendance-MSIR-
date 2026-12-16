@@ -333,7 +333,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       db.doc(`sys_auth_directory/${authMapId}`).get(),
     ]);
 
-    if (!companySnap.exists || companySnap.data()?.status === 'Suspended' || !authMapSnap.exists) {
+    const compStatus = companySnap.exists ? String(companySnap.data()?.status || 'Active') : '';
+    if (!companySnap.exists || compStatus === 'Suspended' || !authMapSnap.exists) {
       await recordFailure();
       await delayUntil(startMs);
       return sendJson(res, 401, { error: 'Invalid credentials or inactive account.' });
@@ -348,6 +349,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       await recordFailure(normalizedCompany, employeeId, String(empData?.role || 'unknown'));
       await delayUntil(startMs);
       return sendJson(res, 401, { error: 'Invalid credentials or inactive account.' });
+    }
+
+    // Phase B2: Pending Payment / Expired onboarding companies allow ONLY Company Admin into the restricted Billing Portal
+    if ((compStatus === 'Pending Payment' || compStatus === 'Expired') && empData.role !== 'admin') {
+      await recordFailure(normalizedCompany, employeeId, String(empData?.role || 'unknown'));
+      await delayUntil(startMs);
+      return sendJson(res, 401, { error: 'Company account is pending activation. Contact your Company Administrator.' });
     }
 
     let userRecord;
@@ -446,10 +454,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const customToken = await auth.createCustomToken(userRecord.uid, expectedClaims);
 
+    const companyStatusFinal = String(companySnap.exists ? companySnap.data()?.status || 'Active' : 'Active');
+    const restrictedBillingOnly =
+      canonicalRole === 'admin' && (companyStatusFinal === 'Pending Payment' || companyStatusFinal === 'Expired');
+
     return sendJson(res, 200, {
       customToken,
       mustChangePassword: mustRotate,
       forcePasswordChange: mustRotate,
+      companyStatus: companyStatusFinal,
+      restrictedBillingOnly,
     });
   } catch (err: any) {
     if (err?.statusCode === 429) {

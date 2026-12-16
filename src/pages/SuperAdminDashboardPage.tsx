@@ -3,6 +3,7 @@ import {
   Building2,
   CheckCircle2,
   Copy,
+  CreditCard,
   HardDrive,
   Image as ImageIcon,
   KeyRound,
@@ -36,8 +37,15 @@ import {
 } from '../utils/brandingValidation';
 import { formatStorageBytes, getStorageWarningMeta } from '../utils/storageFormat';
 import { BrandLogo } from '../components/common/BrandLogo';
+import {
+  CompanySubscriptionModal,
+  SaasBillingTabs,
+  SaasPortalTab,
+} from '../components/saas/SaasBillingTabs';
 
 export const SuperAdminDashboardPage: React.FC = () => {
+  const [activeTab, setActiveTab] = useState<SaasPortalTab>('companies');
+  const [subscriptionTarget, setSubscriptionTarget] = useState<SaasCompanySummary | null>(null);
   const [companies, setCompanies] = useState<SaasCompanySummary[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -454,6 +462,41 @@ export const SuperAdminDashboardPage: React.FC = () => {
         </div>
       </div>
 
+      <div className="flex flex-wrap items-center gap-2 border-b border-[#E4EAF1] pb-3">
+        {(
+          [
+            { id: 'companies', label: 'Companies & Storage' },
+            { id: 'billing-dashboard', label: 'Billing Dashboard' },
+            { id: 'plans', label: 'Subscription Plans' },
+            { id: 'invoices', label: 'Invoices & Payments' },
+            { id: 'billing-config', label: 'Billing Config' },
+          ] as Array<{ id: SaasPortalTab; label: string }>
+        ).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setActiveTab(tab.id)}
+            className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-colors ${
+              activeTab === tab.id
+                ? 'bg-[#123B66] text-white'
+                : 'bg-white border border-[#E4EAF1] text-[#475467] hover:bg-[#F8FAFC]'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {activeTab !== 'companies' && (
+        <SaasBillingTabs
+          activeTab={activeTab}
+          companies={companies}
+          onRefreshCompanies={loadCompanies}
+        />
+      )}
+
+      {activeTab === 'companies' && (
+      <div className="space-y-6">
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white rounded-2xl border border-[#E4EAF1] p-4 shadow-sm">
           <p className="text-[11px] font-bold uppercase tracking-wider text-[#667085]">Total Platform Storage Used</p>
@@ -625,6 +668,15 @@ export const SuperAdminDashboardPage: React.FC = () => {
                       </span>
                     </td>
                     <td className="px-6 py-4 text-right space-x-2">
+                      <button
+                        type="button"
+                        disabled={actionBusyId === c.companyId}
+                        onClick={() => setSubscriptionTarget(c)}
+                        className="px-3 py-1.5 rounded-lg border border-[#E4EAF1] bg-white text-[#123B66] font-bold hover:bg-[#F8FAFC] inline-flex items-center gap-1"
+                      >
+                        <CreditCard className="w-3.5 h-3.5" />
+                        <span>Subscription</span>
+                      </button>
                       <button
                         type="button"
                         disabled={actionBusyId === c.companyId}
@@ -1153,6 +1205,16 @@ export const SuperAdminDashboardPage: React.FC = () => {
             </div>
           </form>
         </div>
+      )}
+
+      {subscriptionTarget && (
+        <CompanySubscriptionModal
+          company={subscriptionTarget}
+          onClose={() => setSubscriptionTarget(null)}
+          onSaved={loadCompanies}
+        />
+      )}
+      </div>
       )}
     </div>
   );

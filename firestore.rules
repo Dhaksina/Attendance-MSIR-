@@ -71,7 +71,23 @@ service cloud.firestore {
 
     function companyNotSuspended(companyId) {
       let comp = get(/databases/$(database)/documents/companies/$(companyId));
-      return comp == null || comp.data.get('status', 'Active') != 'Suspended';
+      return comp == null || !(comp.data.get('status', 'Active') in ['Suspended', 'Pending Payment', 'Expired']);
+    }
+
+    function companyBillingRestricted(companyId) {
+      let comp = get(/databases/$(database)/documents/companies/$(companyId));
+      return comp != null && (comp.data.get('status', 'Active') in ['Pending Payment', 'Expired']);
+    }
+
+    function isBillingRestrictedAdmin(companyId) {
+      return isSignedIn()
+        && myCompany() == companyId
+        && myRole() == 'admin'
+        && companyBillingRestricted(companyId)
+        && exists(empPath(companyId, myEmpId()))
+        && empDoc(companyId, myEmpId()).data.status != 'Inactive'
+        && empDoc(companyId, myEmpId()).data.authUid == request.auth.uid
+        && hasValidAuthVersion(companyId);
     }
 
     function hasValidAuthVersion(companyId) {
@@ -116,8 +132,8 @@ service cloud.firestore {
     // MULTI-TENANT COMPANY HIERARCHY (/companies/{companyId}/...)
     // ------------------------------------------------------------------
     match /companies/{companyId} {
-      // Company members may read metadata/entitlement; Company Admins CANNOT modify packageType or claimsEnabled
-      allow read: if isActiveMember(companyId);
+      // Company members may read metadata/entitlement; Company Admins CANNOT modify packageType, claimsEnabled, or subscription
+      allow read: if isActiveMember(companyId) || isBillingRestrictedAdmin(companyId);
       allow create, delete: if false;
       allow update: if isCompanyAdmin(companyId)
         && request.resource.data.companyId == companyId
@@ -134,6 +150,7 @@ service cloud.firestore {
       match /employees/{empId} {
         allow read: if isCompanyAdmin(companyId)
           || (isActiveMember(companyId) && isSelf(empId))
+          || (isBillingRestrictedAdmin(companyId) && isSelf(empId))
           || (isCompanyManager(companyId) && resource.data.managerEmployeeId == myEmpId());
 
         allow create, update, delete: if false;

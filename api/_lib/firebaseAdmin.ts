@@ -367,10 +367,22 @@ export async function requireVerifiedCaller(
     db.doc(`companies/${companyId}`).get(),
     db.doc(`companies/${companyId}/employees/${employeeId}`).get(),
   ]);
-  if (companySnap.exists && companySnap.data()?.status === 'Suspended') {
-    const err: any = new Error('Company account is suspended. Please contact platform support.');
-    err.statusCode = 403;
-    throw err;
+  if (companySnap.exists) {
+    const compStatus = String(companySnap.data()?.status || 'Active');
+    if (compStatus === 'Suspended') {
+      const err: any = new Error('Company account is suspended. Please contact platform support.');
+      err.statusCode = 403;
+      throw err;
+    }
+    if (compStatus === 'Pending Payment' || compStatus === 'Expired') {
+      const err: any = new Error(
+        compStatus === 'Expired'
+          ? 'Company onboarding payment deadline has expired. Operational HRMS access is disabled until payment is verified.'
+          : 'Company subscription payment is pending verification. Only the Company Admin Billing Portal is accessible.'
+      );
+      err.statusCode = 403;
+      throw err;
+    }
   }
   if (!empSnap.exists) {
     const err: any = new Error('Employee profile no longer exists.');

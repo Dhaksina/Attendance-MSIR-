@@ -22,6 +22,11 @@ import {
   fromPaise,
   validateDualMoneyInput,
 } from '../../src/utils/moneyEngine.js';
+import {
+  computeEmployeeUsage,
+  countActiveSubscriptionEmployees,
+  isCountedSubscriptionEmployee,
+} from '../_lib/billingEngine.js';
 
 const EMP_ID_REGEX = /^[A-Z0-9_-]{2,24}$/;
 const VALID_STATUSES = new Set(['Active', 'On Probation', 'Inactive']);
@@ -346,6 +351,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         }
       }
 
+      // Phase B2: Pre-check company subscription employee limit BEFORE touching Firebase Auth
+      let preCreateMaxLimit: number | null = null;
+      if (initialStatus !== 'Inactive') {
+        const compSnapPre = await db.doc(`companies/${caller.companyId}`).get();
+        const subLimit = compSnapPre.data()?.subscription?.maxEmployeeLimit;
+        if (typeof subLimit === 'number' && Number.isInteger(subLimit) && subLimit > 0) {
+          preCreateMaxLimit = subLimit;
+          const activeCountPre = await countActiveSubscriptionEmployees(db, caller.companyId);
+          if (activeCountPre + 1 > subLimit) {
+            return sendJson(res, 403, {
+              error: `Employee limit reached (${activeCountPre}/${subLimit}). Upgrade your subscription package to add more active employees.`,
+              code: 'EMPLOYEE_LIMIT_REACHED',
+              employeeUsage: computeEmployeeUsage(activeCountPre, subLimit),
+            });
+          }
+        }
+      }
+
       // All validation succeeded — now create Auth user with strict rollback on downstream failure
       const internalAuthEmail = `u.${crypto.randomUUID()}@auth.atenhr.invalid`;
       let createdAuthUid: string | null = null;
@@ -431,6 +454,45 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               const subErr: any = new Error(`Subordinate employee ${uniqueSubIds[i]} no longer exists.`);
               subErr.statusCode = 400;
               throw subErr;
+            }
+          }
+
+          // Phase B2: Concurrency-safe employee limit check inside transaction
+          if (initialStatus !== 'Inactive' && preCreateMaxLimit !== null) {
+            const [compTxSnap, empsTxSnap] = await Promise.all([
+              tx.get(db.doc(`companies/${caller.companyId}`)),
+              tx.get(db.collection(`companies/${caller.companyId}/employees`)),
+            ]);
+            const txLimit = compTxSnap.data()?.subscription?.maxEmployeeLimit;
+            if (typeof txLimit === 'number' && Number.isInteger(txLimit) && txLimit > 0) {
+              let txActiveCount = 0;
+              for (const d of empsTxSnap.docs) {
+                if (isCountedSubscriptionEmployee(d.data())) txActiveCount += 1;
+              }
+              if (txActiveCount + 1 > txLimit) {
+                const limitErr: any = new Error(
+                  `Employee limit reached (${txActiveCount}/${txLimit}). Upgrade your subscription package to add more active employees.`
+                );
+                limitErr.statusCode = 403;
+                throw limitErr;
+              }
+              const nextUsage = computeEmployeeUsage(txActiveCount + 1, txLimit);
+              if (nextUsage.warningLevel !== 'none') {
+                const warnRef = db.collection(`companies/${caller.companyId}/notifications`).doc();
+                tx.set(warnRef, {
+                  companyId: caller.companyId,
+                  targetRole: 'admin',
+                  type: 'EMPLOYEE_LIMIT_WARNING',
+                  title: nextUsage.warningLevel === 'blocked_100'
+                    ? 'Employee Allowance Reached (100%)'
+                    : `Employee Allowance Warning (${nextUsage.usagePercent}%)`,
+                  message: `Active employees: ${nextUsage.activeCount}/${nextUsage.maxLimit} (${nextUsage.usagePercent}%).`,
+                  activeEmployees: nextUsage.activeCount,
+                  maxEmployeeLimit: nextUsage.maxLimit,
+                  read: false,
+                  createdAt: nowIso,
+                });
+              }
             }
           }
 
@@ -619,7 +681,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const nowIso = new Date().toISOString();
       return await withEmployeeAuthLock(db, caller.companyId, empId, 'admin_update', async () => {
         const txOutcome = await db.runTransaction(async (tx) => {
-          const [empSnap, mapSnap, allCompanyEmpsSnap, pendingLeavesSnap, pendingRegsSnap, openClaimsSnap] =
+          const [empSnap, mapSnap, allCompanyEmpsSnap, pendingLeavesSnap, pendingRegsSnap, openClaimsSnap, compSnapForUpdate] =
             await Promise.all([
               tx.get(empRef),
               tx.get(mapRef),
@@ -641,7 +703,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                   .collection(`companies/${caller.companyId}/claims`)
                   .where('employeeId', '==', empId)
               ),
+              tx.get(db.doc(`companies/${caller.companyId}`)),
             ]);
+          if (empSnap.exists) {
+            const existingForCap = empSnap.data()!;
+            const resolvedNextStatus = p.status !== undefined ? p.status : existingForCap.status;
+            if (existingForCap.status === 'Inactive' && resolvedNextStatus !== 'Inactive' && existingForCap.role !== 'admin') {
+              const txLimit = compSnapForUpdate.data()?.subscription?.maxEmployeeLimit;
+              if (typeof txLimit === 'number' && Number.isInteger(txLimit) && txLimit > 0) {
+                let txActiveCount = 0;
+                for (const d of allCompanyEmpsSnap.docs) {
+                  if (isCountedSubscriptionEmployee(d.data())) txActiveCount += 1;
+                }
+                if (txActiveCount + 1 > txLimit) {
+                  const limitErr: any = new Error(
+                    `Employee limit reached (${txActiveCount}/${txLimit}). Upgrade your subscription package before reactivating this employee.`
+                  );
+                  limitErr.statusCode = 403;
+                  throw limitErr;
+                }
+              }
+            }
+          }
 
           if (!empSnap.exists) {
             const err: any = new Error(`Employee ${empId} no longer exists.`);
@@ -1059,7 +1142,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const mapRef = db.doc(`sys_auth_directory/${authDirectoryDocId(caller.companyId, empId)}`);
       return await withEmployeeAuthLock(db, caller.companyId, empId, 'admin_set_status', async () => {
         const statusTx = await db.runTransaction(async (tx) => {
-          const [snap, mapSnap] = await Promise.all([tx.get(empRef), tx.get(mapRef)]);
+          const [snap, mapSnap, compSnapStatus, empsSnapStatus] = await Promise.all([
+            tx.get(empRef),
+            tx.get(mapRef),
+            tx.get(db.doc(`companies/${caller.companyId}`)),
+            tx.get(db.collection(`companies/${caller.companyId}/employees`)),
+          ]);
           if (!snap.exists) {
             const err: any = new Error('Employee not found.');
             err.statusCode = 404;
@@ -1073,6 +1161,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           }
 
           const nextStatus = p.status || (emp.status === 'Inactive' ? 'Active' : 'Inactive');
+          if (emp.status === 'Inactive' && nextStatus !== 'Inactive') {
+            const txLimit = compSnapStatus.data()?.subscription?.maxEmployeeLimit;
+            if (typeof txLimit === 'number' && Number.isInteger(txLimit) && txLimit > 0) {
+              let txActiveCount = 0;
+              for (const d of empsSnapStatus.docs) {
+                if (isCountedSubscriptionEmployee(d.data())) txActiveCount += 1;
+              }
+              if (txActiveCount + 1 > txLimit) {
+                const limitErr: any = new Error(
+                  `Employee limit reached (${txActiveCount}/${txLimit}). Upgrade your subscription package before reactivating this employee.`
+                );
+                limitErr.statusCode = 403;
+                throw limitErr;
+              }
+            }
+          }
           const istToday = getIstNowParts().dateStr;
           let nextRelievingDate: string | null = null;
           if (nextStatus === 'Inactive') {
@@ -1588,10 +1692,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           };
 
           await db.runTransaction(async (tx) => {
-            const [txEmpSnap, txMapSnap] = await Promise.all([tx.get(empRef), tx.get(mapRef)]);
+            const [txEmpSnap, txMapSnap, compTxSnap, empsTxSnap] = await Promise.all([
+              tx.get(empRef),
+              tx.get(mapRef),
+              tx.get(db.doc(`companies/${caller.companyId}`)),
+              tx.get(db.collection(`companies/${caller.companyId}/employees`)),
+            ]);
             if (txEmpSnap.exists || txMapSnap.exists) {
               throw new Error('Duplicate Employee ID already exists.');
             }
+            const txLimit = compTxSnap.data()?.subscription?.maxEmployeeLimit;
+            if (typeof txLimit === 'number' && Number.isInteger(txLimit) && txLimit > 0) {
+              let txActiveCount = 0;
+              for (const d of empsTxSnap.docs) {
+                if (isCountedSubscriptionEmployee(d.data())) txActiveCount += 1;
+              }
+              if (txActiveCount + 1 > txLimit) {
+                const limitErr: any = new Error(
+                  `Employee limit reached (${txActiveCount}/${txLimit}). Upgrade your subscription package to add more active employees.`
+                );
+                limitErr.statusCode = 403;
+                throw limitErr;
+              }
+            }
+
             tx.create(mapRef, {
               companyId: caller.companyId,
               loginId: empId,

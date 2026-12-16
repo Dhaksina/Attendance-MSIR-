@@ -50,6 +50,10 @@ const SuperAdminDashboardPage = lazyNamed(
   () => import('./pages/SuperAdminDashboardPage'),
   'SuperAdminDashboardPage'
 );
+const CompanyBillingPage = lazyNamed(
+  () => import('./pages/CompanyBillingPage'),
+  'CompanyBillingPage'
+);
 
 const RouteLoadingFallback: React.FC = () => (
   <div className="min-h-[50vh] w-full flex items-center justify-center p-6">
@@ -63,7 +67,7 @@ const RouteLoadingFallback: React.FC = () => (
 const CLAIMS_ROUTE_IDS: PageId[] = ['claims', 'manager-claims', 'admin-claims', 'claims-settings'];
 
 const AppContent: React.FC = () => {
-  const { isAuthenticated, isAuthInitializing, mustChangePassword, role } = useAuth();
+  const { isAuthenticated, isAuthInitializing, mustChangePassword, role, restrictedBillingOnly } = useAuth();
   const { claimsEnabled } = useClaims();
   const [currentPage, setCurrentPage] = useState<PageId>('dashboard');
 
@@ -129,6 +133,14 @@ const AppContent: React.FC = () => {
 
   if (mustChangePassword) {
     return <ForcePasswordChangeModal />;
+  }
+
+  if (restrictedBillingOnly) {
+    return (
+      <React.Suspense fallback={<RouteLoadingFallback />}>
+        <CompanyBillingPage restrictedMode />
+      </React.Suspense>
+    );
   }
 
   const renderPage = () => {

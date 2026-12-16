@@ -29,7 +29,12 @@ import { PageId, EmployeeDirectoryItem } from '../types';
 import { EmployeeLocationModal } from '../components/attendance/EmployeeLocationModal';
 import { getIstDateString, getIstNow, getIstNowParts } from '../utils/dateUtils';
 import { calculateAllEmployeesMonthlyAttendance, MONTH_NAMES } from '../utils/monthlyAttendanceReport';
-import { CompanyStorageStatusResponse, fetchCompanyStorageStatusApi } from '../services/authApi';
+import {
+  CompanyBillingOverviewResponse,
+  CompanyStorageStatusResponse,
+  fetchCompanyStorageStatusApi,
+  getCompanyBillingOverviewApi,
+} from '../services/authApi';
 import { formatStorageBytes, getStorageWarningMeta } from '../utils/storageFormat';
 
 interface AdminDashboardPageProps {
@@ -55,12 +60,18 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
   const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [storageStatus, setStorageStatus] = useState<CompanyStorageStatusResponse | null>(null);
+  const [billingOverview, setBillingOverview] = useState<CompanyBillingOverviewResponse | null>(null);
 
   React.useEffect(() => {
     let active = true;
     fetchCompanyStorageStatusApi()
       .then((res) => {
         if (active && res?.success) setStorageStatus(res);
+      })
+      .catch(() => {});
+    getCompanyBillingOverviewApi()
+      .then((res) => {
+        if (active && res?.success) setBillingOverview(res);
       })
       .catch(() => {});
     return () => {
@@ -351,6 +362,64 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
           </span>
         </div>
       </div>
+
+      {/* Company Employee Allowance & Subscription Card */}
+      {billingOverview && (
+        <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#E4EAF1] shadow-soft-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div className="flex-1 space-y-2">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <div className="w-8 h-8 rounded-xl bg-[#EAF2FB] text-[#123B66] flex items-center justify-center">
+                <Users className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-extrabold text-[#172033]">Employee Allowance &amp; Subscription</h3>
+                <p className="text-xs text-[#667085]">
+                  {billingOverview.employeeUsage.activeCount} active employee(s)
+                  {billingOverview.employeeUsage.maxLimit
+                    ? ` of ${billingOverview.employeeUsage.maxLimit} (${billingOverview.employeeUsage.usagePercent}%) • ${billingOverview.employeeUsage.remainingSlots} remaining`
+                    : ' (Unrestricted / Legacy Tenant)'}
+                </p>
+              </div>
+              {billingOverview.employeeUsage.warningLevel === 'blocked_100' && (
+                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full border bg-red-50 text-red-700 border-red-200">
+                  Limit Reached (100%)
+                </span>
+              )}
+              {billingOverview.employeeUsage.warningLevel === 'warning_80' && (
+                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full border bg-amber-50 text-amber-800 border-amber-200">
+                  Approaching Limit (&ge;80%)
+                </span>
+              )}
+            </div>
+            {billingOverview.employeeUsage.maxLimit ? (
+              <div className="w-full max-w-xl h-2 bg-[#E4EAF1] rounded-full overflow-hidden">
+                <div
+                  className={`h-full transition-all ${
+                    billingOverview.employeeUsage.warningLevel === 'blocked_100'
+                      ? 'bg-red-500'
+                      : billingOverview.employeeUsage.warningLevel === 'warning_80'
+                      ? 'bg-amber-500'
+                      : 'bg-emerald-500'
+                  }`}
+                  style={{ width: `${Math.min(100, billingOverview.employeeUsage.usagePercent)}%` }}
+                />
+              </div>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              try {
+                sessionStorage.setItem('aten_settings_tab', 'billing');
+              } catch {}
+              onNavigate('settings');
+            }}
+            className="px-4 py-2 rounded-xl border border-[#E4EAF1] bg-[#F8FAFC] hover:bg-[#EAF2FB] text-xs font-bold text-[#123B66] shrink-0"
+          >
+            Billing &amp; Subscription
+          </button>
+        </div>
+      )}
 
       {/* Company Storage Usage Card */}
       {storageStatus && (

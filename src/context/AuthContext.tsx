@@ -46,6 +46,8 @@ interface AuthContextType {
   user: UserProfile | null;
   role: UserRole;
   companyId: string | null;
+  companyStatus: string;
+  restrictedBillingOnly: boolean;
   companyBranding: CompanyBrandingInfo | null;
   isAuthenticated: boolean;
   isAuthInitializing: boolean;
@@ -62,6 +64,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<UserProfile | null>(null);
   const [role, setRole] = useState<UserRole>('employee');
   const [companyId, setCompanyId] = useState<string | null>(null);
+  const [companyStatus, setCompanyStatus] = useState<string>('Active');
   const [companyBranding, setCompanyBranding] = useState<CompanyBrandingInfo | null>(null);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [isAuthInitializing, setIsAuthInitializing] = useState<boolean>(true);
@@ -72,6 +75,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(null);
       setRole('employee');
       setCompanyId(null);
+      setCompanyStatus('Active');
       setCompanyBranding(null);
       setIsAuthenticated(false);
       setMustChangePassword(false);
@@ -112,6 +116,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUser(saProfile);
         setRole('super_admin');
         setCompanyId(null);
+        setCompanyStatus('Active');
         setCompanyBranding(null);
         setMustChangePassword(Boolean(claims.mustChangePassword));
         setIsAuthenticated(true);
@@ -209,6 +214,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const compSnap = await getDoc(doc(db, 'companies', claimCompanyId));
         if (compSnap.exists()) {
           const compData = compSnap.data() as Record<string, any>;
+          const resolvedStatus = String(compData.status || 'Active');
+          setCompanyStatus(resolvedStatus);
           const displayName = String(compData.companyName || compData.name || claimCompanyId);
           const logoPath =
             typeof compData.branding?.logoPath === 'string' &&
@@ -353,12 +360,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     );
   };
 
+  const restrictedBillingOnly =
+    role === 'admin' && (companyStatus === 'Pending Payment' || companyStatus === 'Expired');
+
   return (
     <AuthContext.Provider
       value={{
         user,
         role,
         companyId,
+        companyStatus,
+        restrictedBillingOnly,
         companyBranding,
         isAuthenticated,
         isAuthInitializing,

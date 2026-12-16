@@ -758,3 +758,443 @@ export async function resetSaasCompanyAdminPasswordApi(
   });
   return parseApiResponse(res);
 }
+
+// ============================================================================
+// Phase B2: Subscription & Billing Management API Clients
+// ============================================================================
+
+export type SubscriptionPackageTier = 'startup' | 'growth' | 'business' | 'business_plus' | 'enterprise';
+export type SubscriptionEdition = 'standard' | 'standard_plus_claims';
+export type BillingCycleType = 'monthly' | 'annual';
+export type PaymentModeType = 'NEFT' | 'IMPS' | 'RTGS' | 'UPI' | 'Cheque';
+
+export interface SubscriptionPlanTemplate {
+  planId: string;
+  tier: SubscriptionPackageTier;
+  tierLabel: string;
+  edition: SubscriptionEdition;
+  editionLabel: string;
+  claimsEnabled: boolean;
+  isCustomPricing: boolean;
+  monthlyPricePaise: number | null;
+  annualPricePaise: number | null;
+  employeeLimit: number | null;
+  storageAllowanceBytes: number | null;
+  isActive: boolean;
+  version: number;
+  updatedAt?: string;
+  updatedBy?: string;
+  history?: Array<Record<string, any>>;
+}
+
+export interface SupplierBillingConfig {
+  legalName: string;
+  brandName: string;
+  gstin: string;
+  pan: string;
+  state: string;
+  address: string;
+  email: string;
+  phone: string;
+  bankDetails: string;
+  upiId: string;
+  gstEnabled: boolean;
+  gstRatePercent: number | null;
+  logoUrl?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface CustomerBillingDetails {
+  legalName: string;
+  billingContactName: string;
+  billingEmail: string;
+  billingPhone: string;
+  address: string;
+  city: string;
+  state: string;
+  pincode: string;
+  gstin?: string;
+  pan?: string;
+  updatedAt?: string;
+}
+
+export interface SubscriptionInvoiceRecord {
+  invoiceId: string;
+  invoiceNumber: string;
+  financialYear: string;
+  sequenceNumber: number;
+  companyId: string;
+  companyName: string;
+  invoiceType: 'Initial' | 'Renewal' | 'Upgrade' | 'Adjustment';
+  status: 'Issued' | 'Payment Verification Pending' | 'Paid' | 'Past Due' | 'Superseded' | 'Cancelled' | 'Expired';
+  currency: 'INR';
+  issueDate: string;
+  dueDate: string;
+  billingPeriodStart: string;
+  billingPeriodEnd: string;
+  packageTier: SubscriptionPackageTier;
+  packageTierLabel: string;
+  edition: SubscriptionEdition;
+  editionLabel: string;
+  billingCycle: BillingCycleType;
+  maxEmployeeLimit: number | null;
+  storageAllowanceBytes: number | null;
+  subtotalPaise: number;
+  discountPercent: number;
+  discountPaise: number;
+  taxableAmountPaise: number;
+  gstEnabled: boolean;
+  gstRatePercent: number;
+  gstType: 'CGST_SGST' | 'IGST' | 'NONE';
+  cgstPaise: number;
+  sgstPaise: number;
+  igstPaise: number;
+  totalTaxPaise: number;
+  totalPayablePaise: number;
+  supplierSnapshot: Record<string, any>;
+  customerSnapshot: Record<string, any>;
+  paymentSubmission?: {
+    submittedAt: string;
+    submittedBy: string;
+    paymentMode: PaymentModeType;
+    transactionReference: string;
+    paymentDate: string;
+    amountPaidPaise: number;
+    proofStoragePath?: string | null;
+    proofFileName?: string | null;
+    notes?: string;
+    submittedOnTime?: boolean;
+  } | null;
+  paymentRejection?: {
+    rejectedAt: string;
+    rejectedBy: string;
+    reason: string;
+    resubmitDeadline: string;
+  } | null;
+  paymentVerification?: {
+    verifiedAt: string;
+    verifiedBy: string;
+    paymentMode: PaymentModeType;
+    transactionReference: string;
+    paymentDate: string;
+    amountPaidPaise: number;
+    notes?: string;
+  } | null;
+  supersededByInvoiceId?: string | null;
+  supersededInvoiceId?: string | null;
+  remindersSent?: string[];
+  createdAt?: string;
+}
+
+export interface SaasBillingDashboardSummary {
+  totalCompanies: number;
+  activeSubscriptions: number;
+  pendingPaymentCompanies: number;
+  suspendedCompanies: number;
+  expiredCompanies: number;
+  pastDueCompanies: number;
+  cancelledCompanies: number;
+  contractedMrrPaise: number;
+  contractedAnnualValuePaise: number;
+  collectedCashTotalPaise: number;
+  outstandingInvoicesCount: number;
+  outstandingInvoicesPaise: number;
+  pendingPaymentVerificationCount: number;
+  pendingPaymentVerificationPaise: number;
+}
+
+export async function listSaasSubscriptionPlansApi(): Promise<{
+  success: boolean;
+  plans: SubscriptionPlanTemplate[];
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas?action=list_subscription_plans', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function saveSaasSubscriptionPlanApi(payload: {
+  tier: SubscriptionPackageTier;
+  edition: SubscriptionEdition;
+  monthlyPricePaise: number | null;
+  employeeLimit: number | null;
+  storageAllowanceBytes: number | null;
+  isActive?: boolean;
+  reason?: string;
+}): Promise<{ success: boolean; plan: SubscriptionPlanTemplate }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'save_subscription_plan', ...payload }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function getSaasBillingConfigApi(): Promise<{
+  success: boolean;
+  config: SupplierBillingConfig | null;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas?action=get_billing_config', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function saveSaasBillingConfigApi(
+  payload: Partial<SupplierBillingConfig>
+): Promise<{ success: boolean; config: SupplierBillingConfig }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'save_billing_config', ...payload }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function assignSaasCompanySubscriptionApi(payload: {
+  companyId: string;
+  mode: 'assign_existing' | 'onboarding' | 'schedule_price_change' | 'schedule_downgrade';
+  packageTier: SubscriptionPackageTier;
+  edition: SubscriptionEdition;
+  billingCycle: BillingCycleType;
+  monthlyPricePaise: number;
+  maxEmployeeLimit: number;
+  storageAllowanceBytes?: number | null;
+  periodStartDate?: string;
+  reason?: string;
+}): Promise<{
+  success: boolean;
+  companyId: string;
+  subscription: Record<string, any>;
+  invoice?: SubscriptionInvoiceRecord | null;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'assign_company_subscription', ...payload }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function reissueSaasOnboardingInvoiceApi(payload: {
+  companyId: string;
+  reason?: string;
+}): Promise<{ success: boolean; invoice: SubscriptionInvoiceRecord }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'reissue_onboarding_invoice', ...payload }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function reviewSaasPaymentApi(payload: {
+  invoiceId: string;
+  decision: 'approve' | 'reject' | 'record_verified';
+  paymentMode?: PaymentModeType;
+  transactionReference?: string;
+  paymentDate?: string;
+  amountPaidPaise?: number;
+  reason?: string;
+  notes?: string;
+}): Promise<{ success: boolean; invoice: SubscriptionInvoiceRecord; companyStatus?: string }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'review_payment', ...payload }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function cancelSaasCompanySubscriptionApi(payload: {
+  companyId: string;
+  reason: string;
+}): Promise<{ success: boolean; companyId: string; accessUntil?: string | null }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'cancel_company_subscription', ...payload }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function grantSaasManualOverrideApi(payload: {
+  companyId: string;
+  days: number;
+  reason: string;
+}): Promise<{ success: boolean; companyId: string; expiresAt: string; expiresIstDate: string }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'grant_manual_activation_override', ...payload }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function listSaasInvoicesApi(filters?: {
+  companyId?: string;
+  status?: string;
+}): Promise<{ success: boolean; invoices: SubscriptionInvoiceRecord[] }> {
+  const token = await getBearerToken();
+  const qs = new URLSearchParams({ action: 'list_invoices' });
+  if (filters?.companyId) qs.set('companyId', filters.companyId);
+  if (filters?.status) qs.set('status', filters.status);
+  const res = await fetch(`/api/saas?${qs.toString()}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function getSaasBillingDashboardApi(): Promise<{
+  success: boolean;
+  summary: SaasBillingDashboardSummary;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas?action=get_billing_dashboard', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function getSaasPaymentProofApi(
+  invoiceId: string,
+  submissionId?: string
+): Promise<{
+  success: boolean;
+  invoiceId: string;
+  companyId: string;
+  fileName: string;
+  contentType: string;
+  sizeBytes: number;
+  dataBase64: string;
+}> {
+  const token = await getBearerToken();
+  const qs = new URLSearchParams({ action: 'get_payment_proof', invoiceId });
+  if (submissionId) qs.set('submissionId', submissionId);
+  const res = await fetch(`/api/saas?${qs.toString()}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function runSaasBillingAutomationApi(payload?: {
+  asOfIstDate?: string;
+}): Promise<{
+  success: boolean;
+  asOfIstDate: string;
+  companiesScanned: number;
+  renewalInvoicesCreated: number;
+  remindersSent: number;
+  onboardingExpired: number;
+  graceSuspended: number;
+  overridesWarned: number;
+  overridesExpired: number;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'run_billing_automation', ...(payload || {}) }),
+  });
+  return parseApiResponse(res);
+}
+
+export interface CompanyBillingOverviewResponse {
+  success: boolean;
+  companyId: string;
+  companyName: string;
+  companyStatus: string;
+  restrictedBillingOnly: boolean;
+  subscription: Record<string, any> | null;
+  billingDetails: CustomerBillingDetails | null;
+  employeeUsage: {
+    activeCount: number;
+    maxLimit: number | null;
+    remainingSlots: number | null;
+    usagePercent: number;
+    warningLevel: 'none' | 'warning_80' | 'blocked_100';
+  };
+  storage: {
+    usedBytes: number;
+    quotaBytes: number | null;
+  };
+  supplierSummary: {
+    legalName: string;
+    brandName: string;
+    bankDetails: string;
+    upiId: string;
+    email: string;
+    phone: string;
+    gstEnabled: boolean;
+    gstRatePercent: number | null;
+  } | null;
+  availablePlans: SubscriptionPlanTemplate[];
+  invoices: SubscriptionInvoiceRecord[];
+}
+
+export async function getCompanyBillingOverviewApi(): Promise<CompanyBillingOverviewResponse> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/auth/account?op=billing-overview', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function updateCompanyBillingDetailsApi(
+  payload: CustomerBillingDetails
+): Promise<{ success: boolean; billingDetails: CustomerBillingDetails }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/auth/account?op=billing-update-details', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export async function submitCompanyBillingPaymentApi(payload: {
+  invoiceId: string;
+  paymentMode: PaymentModeType;
+  transactionReference: string;
+  paymentDate: string;
+  amountPaidPaise: number;
+  notes?: string;
+  proof?: {
+    fileName: string;
+    contentType: string;
+    dataBase64: string;
+  } | null;
+}): Promise<{ success: boolean; invoice: SubscriptionInvoiceRecord }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/auth/account?op=billing-submit-payment', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export async function requestCompanySubscriptionUpgradeApi(payload: {
+  targetTier: SubscriptionPackageTier;
+  targetEdition: SubscriptionEdition;
+  targetBillingCycle?: BillingCycleType;
+  notes?: string;
+}): Promise<{ success: boolean; invoice: SubscriptionInvoiceRecord; proration: Record<string, any> }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/auth/account?op=billing-request-upgrade', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
