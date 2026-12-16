@@ -45,6 +45,10 @@ export const LeaveManagementPage: React.FC = () => {
     cancelLeaveRequest,
     compOffCredits,
     compOffPayouts,
+    isLoadingCompOffHistory,
+    compOffHistoryError,
+    hasLoadedFullCompOffHistory,
+    loadHistoricalCompOffData,
     attendanceCalendarPolicy,
   } = useAttendance();
   const { user } = useAuth();
@@ -313,15 +317,38 @@ export const LeaveManagementPage: React.FC = () => {
               1 credit earned per approved configured weekly-off attendance; unused credits encashed at month-end (monthly gross ÷ 30).
             </p>
           </div>
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="px-3 py-1 rounded-full font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono">
               Available Credits: {availableCompOffCount}
             </span>
             <span className="px-3 py-1 rounded-full font-bold bg-blue-50 text-[#123B66] border border-blue-200 font-mono">
               Total Earned: {myCompOffCredits.filter((c) => c.status !== 'Rejected').length}
             </span>
+            {!hasLoadedFullCompOffHistory && (
+              <button
+                type="button"
+                disabled={isLoadingCompOffHistory}
+                onClick={() => void loadHistoricalCompOffData()}
+                className="px-3 py-1 rounded-full font-bold text-[#123B66] bg-[#EAF2FB] hover:bg-[#d8e8fa] border border-[#CBE0F7] disabled:opacity-50"
+              >
+                {isLoadingCompOffHistory ? 'Loading...' : 'Load Full History'}
+              </button>
+            )}
           </div>
         </div>
+
+        {compOffHistoryError && (
+          <div className="p-3 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-2 text-xs text-red-800">
+            <span>{compOffHistoryError}</span>
+            <button
+              type="button"
+              onClick={() => void loadHistoricalCompOffData()}
+              className="px-3 py-1 rounded-xl bg-red-600 text-white font-bold hover:bg-red-700"
+            >
+              Retry
+            </button>
+          </div>
+        )}
 
         {myCompOffCredits.length === 0 ? (
           <p className="text-xs text-[#667085]">No Comp Off credits recorded yet.</p>

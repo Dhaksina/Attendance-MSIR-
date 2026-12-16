@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Receipt,
   ShieldCheck,
@@ -23,7 +23,13 @@ import { useAuth } from '../context/AuthContext';
 import { useClaims } from '../context/ClaimsContext';
 import { useAttendance } from '../context/AttendanceContext';
 import { getAssignedEmployeesForManager } from '../utils/managerScope';
-import { formatINR, formatPaiseAsINR, sumPaise, toPaise } from '../utils/claimsCurrency';
+import { formatPaiseAsINR, sumPaise, toPaise } from '../utils/claimsCurrency';
+import {
+  getClaimTotalsPaise,
+  getClaimsSettingsPaise,
+  getPaymentAmountPaise,
+  getSiteAllowancePaise,
+} from '../utils/claimsMoneyHelpers';
 import { ClaimStatus, ExpenseCategoryKey, MonthlyClaim } from '../types/claims';
 import { PageId } from '../types';
 import { ClaimBuilderModal } from '../components/claims/ClaimBuilderModal';
@@ -82,7 +88,14 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
     advances,
     payments,
     siteAllowanceRuns,
+    moneyIntegrityWarnings,
     generateMonthlySiteAllowance,
+    claimsLoadError,
+    ensureHistoricalFinancialsForMonth,
+    retryHistoricalFinancials,
+    isLoadingHistoricalFinancials,
+    historicalFinancialsError,
+    isHistoricalFinancialsReady,
   } = useClaims();
 
   const [isBuilderOpen, setIsBuilderOpen] = useState(false);
@@ -96,6 +109,13 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
   const [filters, setFilters] = useState<ClaimsFilterCriteria>(DEFAULT_CLAIMS_FILTERS);
   const [selectedReport, setSelectedReport] = useState<ClaimsReportType>('monthly_expense_summary');
   const [exportBanner, setExportBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    void ensureHistoricalFinancialsForMonth(filters.monthKey);
+  }, [filters.monthKey, ensureHistoricalFinancialsForMonth]);
+
+  const blockHistoricalClaimsExport =
+    isLoadingHistoricalFinancials || Boolean(historicalFinancialsError) || !isHistoricalFinancialsReady;
 
   const [saMonth, setSaMonth] = useState(() => {
     const ist = getIstNowParts();
@@ -190,6 +210,7 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
   );
 
   const handleExportReport = (reportType: ClaimsReportType = selectedReport) => {
+    if (blockHistoricalClaimsExport) return;
     setExportBanner(null);
     try {
       const filename = downloadClaimsExcelReport({
@@ -268,13 +289,13 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
         claimMonthKey: saMonth,
       });
       const sa = res.claim.siteAllowance;
+      const saP = getSiteAllowancePaise(sa);
       setSaBanner({
         type: 'ok',
-        text: `Generated Site Allowance for ${res.claim.employeeName} (${saMonth}): ${
-          sa?.eligiblePresentDays || 0
-        } approved onsite day(s) × ${formatINR(sa?.dailyRate || 50)} = ${formatINR(
-          sa?.generatedAmount || 0
-        )}.`,
+        text: `Generated Site Allowance for ${res.claim.employeeName} (${saMonth}): ${sa?.eligiblePresentDays || 0
+          } approved onsite day(s) × ${formatPaiseAsINR(saP.dailyRatePaise || 5000)} = ${formatPaiseAsINR(
+            saP.generatedPaise
+          )}.`,
       });
     } catch (err: any) {
       setSaBanner({ type: 'err', text: err?.message || 'Site allowance generation failed.' });
@@ -294,8 +315,8 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
               {portalMode === 'admin'
                 ? 'Admin Claims Hub'
                 : portalMode === 'manager'
-                ? 'Manager Team Claims'
-                : 'Employee Claims & Advances'}
+                  ? 'Manager Team Claims'
+                  : 'Employee Claims & Advances'}
             </span>
             <span className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
               {entitlement.packageType} • {companyId}
@@ -306,15 +327,15 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
             {portalMode === 'admin'
               ? 'Claims, Advances & Reimbursements'
               : portalMode === 'manager'
-              ? 'Team Expense Claim Approvals'
-              : 'My Monthly Expense Claims & Advances'}
+                ? 'Team Expense Claim Approvals'
+                : 'My Monthly Expense Claims & Advances'}
           </h2>
           <p className="text-xs sm:text-sm text-[#667085] mt-1 max-w-2xl">
             {portalMode === 'admin'
               ? 'Company-wide claims review, site-wise advance ledgers, automatic site allowance, payments, and Excel reporting.'
               : portalMode === 'manager'
-              ? `Review, approve, reject, or return monthly expense claims for your ${assignedTeam.length} assigned team member(s).`
-              : 'Submit consolidated monthly customer/site visit claims, upload bills/tickets, track manager/admin comments, and monitor advances.'}
+                ? `Review, approve, reject, or return monthly expense claims for your ${assignedTeam.length} assigned team member(s).`
+                : 'Submit consolidated monthly customer/site visit claims, upload bills/tickets, track manager/admin comments, and monitor advances.'}
           </p>
         </div>
 
@@ -331,8 +352,8 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
                   ? currentMonthClaim.status === 'Draft'
                     ? `Continue ${activeClaimMonth} Draft`
                     : currentMonthClaim.status === 'Returned'
-                    ? `Fix & Resubmit ${activeClaimMonth}`
-                    : `Apply Claim (New Month)`
+                      ? `Fix & Resubmit ${activeClaimMonth}`
+                      : `Apply Claim (New Month)`
                   : `Apply Monthly Claim`}
               </span>
             </button>
@@ -362,6 +383,22 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
         </div>
       </div>
 
+      {moneyIntegrityWarnings.length > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-900 space-y-1">
+          <div className="flex items-center gap-2 font-extrabold">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              Financial Precision Notice ({moneyIntegrityWarnings.length} record{moneyIntegrityWarnings.length === 1 ? '' : 's'}): Displaying authoritative paise values without modifying stored records.
+            </span>
+          </div>
+          <ul className="list-disc pl-6 space-y-0.5 text-[11px] font-medium">
+            {moneyIntegrityWarnings.slice(0, 3).map((warn, idx) => (
+              <li key={idx}>{warn}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* Role-Based Dashboard KPIs (Derived strictly from scoped live Firestore records) */}
       {isLoadingClaims && roleScoped.claims.length === 0 ? (
         <div className="bg-white rounded-3xl p-8 border border-[#E4EAF1] shadow-soft-xs text-center text-xs font-semibold text-[#667085]">
@@ -373,7 +410,7 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
             <span className="text-[11px] font-bold text-[#667085] uppercase">Total Submitted Claims</span>
             <p className="text-2xl font-extrabold text-[#172033] mt-1.5 font-mono">{kpis.totalSubmittedCount}</p>
             <span className="text-[11px] text-[#667085] mt-0.5 block">
-              Claimed: {formatINR(kpis.totalClaimedAmount)}
+              Claimed: {formatPaiseAsINR(toPaise(kpis.totalClaimedAmount))}
             </span>
           </div>
           <div className="bg-white rounded-2xl p-5 border border-[#E4EAF1] shadow-soft-xs">
@@ -388,22 +425,22 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
           <div className="bg-white rounded-2xl p-5 border border-[#E4EAF1] shadow-soft-xs">
             <span className="text-[11px] font-bold text-[#667085] uppercase">Approved & Payable</span>
             <p className="text-xl font-extrabold text-[#123B66] mt-1.5 font-mono">
-              {formatINR(kpis.approvedAmount)}
+              {formatPaiseAsINR(toPaise(kpis.approvedAmount))}
             </p>
             <span className="text-[11px] text-[#667085] mt-0.5 block">
-              Paid: <strong className="text-emerald-700">{formatINR(kpis.paidAmount)}</strong> • Due:{' '}
-              <strong className="text-amber-700">{formatINR(kpis.outstandingPaymentAmount)}</strong>
+              Paid: <strong className="text-emerald-700">{formatPaiseAsINR(toPaise(kpis.paidAmount))}</strong> • Due:{' '}
+              <strong className="text-amber-700">{formatPaiseAsINR(toPaise(kpis.outstandingPaymentAmount))}</strong>
             </span>
           </div>
           <div className="bg-white rounded-2xl p-5 border border-[#E4EAF1] shadow-soft-xs">
             <span className="text-[11px] font-bold text-[#667085] uppercase">Advances & Site Allowance</span>
             <p className="text-xl font-extrabold text-indigo-700 mt-1.5 font-mono">
-              {formatINR(kpis.advanceBalanceTotal)}
+              {formatPaiseAsINR(toPaise(kpis.advanceBalanceTotal))}
             </p>
             <span className="text-[11px] text-emerald-700 font-semibold mt-0.5 block">
-              Site Allowance: {formatINR(kpis.siteAllowanceTotal)} ({kpis.siteAllowanceDaysCount}d)
+              Site Allowance: {formatPaiseAsINR(toPaise(kpis.siteAllowanceTotal))} ({kpis.siteAllowanceDaysCount}d)
               {kpis.advanceShortfallTotal > 0 && (
-                <span className="text-rose-700"> • Shortfall: {formatINR(kpis.advanceShortfallTotal)}</span>
+                <span className="text-rose-700"> • Shortfall: {formatPaiseAsINR(toPaise(kpis.advanceShortfallTotal))}</span>
               )}
             </span>
           </div>
@@ -430,10 +467,10 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
           <div className="bg-white rounded-2xl p-5 border border-[#E4EAF1] shadow-soft-xs">
             <span className="text-[11px] font-bold text-[#667085] uppercase">Team Expense Summary</span>
             <p className="text-xl font-extrabold text-[#123B66] mt-1.5 font-mono">
-              {formatINR(kpis.totalClaimedAmount)}
+              {formatPaiseAsINR(toPaise(kpis.totalClaimedAmount))}
             </p>
             <span className="text-[11px] text-emerald-700 font-semibold mt-0.5 block">
-              Approved: {formatINR(kpis.approvedAmount)}
+              Approved: {formatPaiseAsINR(toPaise(kpis.approvedAmount))}
             </span>
           </div>
         </div>
@@ -443,27 +480,27 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
             <span className="text-[11px] font-bold text-[#667085] uppercase">My Claims</span>
             <p className="text-2xl font-extrabold text-[#172033] mt-1.5 font-mono">{kpis.totalClaimsCount}</p>
             <span className="text-[11px] text-[#667085] mt-0.5 block">
-              Pending Review: {formatINR(kpis.pendingAmount)}
+              Pending Review: {formatPaiseAsINR(toPaise(kpis.pendingAmount))}
             </span>
           </div>
           <div className="bg-white rounded-2xl p-5 border border-[#E4EAF1] shadow-soft-xs">
             <span className="text-[11px] font-bold text-[#667085] uppercase">Approved Amount</span>
             <p className="text-xl font-extrabold text-emerald-700 mt-1.5 font-mono">
-              {formatINR(kpis.approvedAmount)}
+              {formatPaiseAsINR(toPaise(kpis.approvedAmount))}
             </p>
             <span className="text-[11px] text-[#667085] mt-0.5 block">
-              Paid: <strong className="text-emerald-700">{formatINR(kpis.paidAmount)}</strong>
+              Paid: <strong className="text-emerald-700">{formatPaiseAsINR(toPaise(kpis.paidAmount))}</strong>
             </span>
           </div>
           <div className="bg-white rounded-2xl p-5 border border-[#E4EAF1] shadow-soft-xs">
             <span className="text-[11px] font-bold text-[#667085] uppercase">Outstanding & Advances</span>
             <p className="text-xl font-extrabold text-[#123B66] mt-1.5 font-mono">
-              {formatINR(kpis.outstandingPaymentAmount)}
+              {formatPaiseAsINR(toPaise(kpis.outstandingPaymentAmount))}
             </p>
             <span className="text-[11px] text-indigo-700 font-semibold mt-0.5 block">
-              Active Advances: {formatINR(kpis.advanceBalanceTotal)}
+              Active Advances: {formatPaiseAsINR(toPaise(kpis.advanceBalanceTotal))}
               {kpis.advanceShortfallTotal > 0 && (
-                <span className="text-rose-700"> • Shortfall: {formatINR(kpis.advanceShortfallTotal)}</span>
+                <span className="text-rose-700"> • Shortfall: {formatPaiseAsINR(toPaise(kpis.advanceShortfallTotal))}</span>
               )}
             </span>
           </div>
@@ -471,23 +508,46 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
             <span className="text-[11px] font-bold text-[#667085] uppercase">My Site Allowance</span>
             <p className="text-xl font-extrabold text-[#172033] mt-1.5 font-mono">
               {kpis.siteAllowanceTotal > 0
-                ? formatINR(kpis.siteAllowanceTotal)
+                ? formatPaiseAsINR(toPaise(kpis.siteAllowanceTotal))
                 : mySiteAllowance?.enabled
-                ? `${formatINR(mySiteAllowance.dailyRate)}/d`
-                : 'Not Enabled'}
+                  ? `${formatPaiseAsINR(toPaise(mySiteAllowance.dailyRate))}/d`
+                  : 'Not Enabled'}
             </p>
             <span className="text-[11px] text-[#667085] mt-0.5 block">
               {kpis.siteAllowanceDaysCount > 0
                 ? `${kpis.siteAllowanceDaysCount} approved onsite day(s)`
                 : mySiteAllowance?.enabled
-                ? 'Per approved onsite day'
-                : 'Configured by Admin'}
+                  ? 'Per approved onsite day'
+                  : 'Configured by Admin'}
             </span>
           </div>
         </div>
       )}
 
       {/* Role-Scoped Filters & 7 Genuine Excel (.xlsx) Reports Bar */}
+      {(claimsLoadError || isLoadingHistoricalFinancials || historicalFinancialsError) && (
+        <div className="space-y-2">
+          {isLoadingHistoricalFinancials && (
+            <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 text-xs font-semibold text-blue-800">
+              Loading historical claims, advances, payments, and site allowance runs for {filters.monthKey}...
+            </div>
+          )}
+          {(historicalFinancialsError || claimsLoadError) && (
+            <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-3">
+              <span className="text-xs font-semibold text-red-800">
+                {historicalFinancialsError || claimsLoadError}
+              </span>
+              <button
+                type="button"
+                onClick={() => void retryHistoricalFinancials()}
+                className="px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#E4EAF1] shadow-soft-xs space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#E4EAF1]">
           <div className="flex items-center gap-2">
@@ -638,11 +698,10 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
         <div className="pt-3 border-t border-[#E4EAF1] space-y-3">
           {exportBanner && (
             <div
-              className={`p-3 rounded-2xl border text-xs font-semibold flex items-center gap-2 ${
-                exportBanner.type === 'ok'
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                  : 'bg-red-50 border-red-200 text-red-900'
-              }`}
+              className={`p-3 rounded-2xl border text-xs font-semibold flex items-center gap-2 ${exportBanner.type === 'ok'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-red-50 border-red-200 text-red-900'
+                }`}
             >
               {exportBanner.type === 'ok' ? (
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
@@ -675,7 +734,8 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
             <button
               type="button"
               onClick={() => handleExportReport(selectedReport)}
-              className="px-5 py-2.5 rounded-xl font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 shadow-soft-xs flex items-center justify-center gap-2 shrink-0"
+              disabled={blockHistoricalClaimsExport}
+              className="px-5 py-2.5 rounded-xl font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 shadow-soft-xs flex items-center justify-center gap-2 shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Download className="w-4 h-4" />
               <span>Export Selected .xlsx</span>
@@ -687,8 +747,9 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
               <button
                 key={rep.id}
                 type="button"
+                disabled={blockHistoricalClaimsExport}
                 onClick={() => handleExportReport(rep.id)}
-                className="px-2.5 py-1 rounded-xl text-[11px] font-bold text-[#123B66] bg-[#EAF2FB] hover:bg-[#d7e8fb] border border-[#CBE0F7] inline-flex items-center gap-1"
+                className="px-2.5 py-1 rounded-xl text-[11px] font-bold text-[#123B66] bg-[#EAF2FB] hover:bg-[#d7e8fb] border border-[#CBE0F7] inline-flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
                 title={rep.description}
               >
                 <Download className="w-3 h-3" />
@@ -707,8 +768,8 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
               {portalMode === 'employee'
                 ? 'My Monthly Claims History'
                 : portalMode === 'manager'
-                ? 'Assigned Team Monthly Claims'
-                : 'All Company Monthly Claims'}
+                  ? 'Assigned Team Monthly Claims'
+                  : 'All Company Monthly Claims'}
             </h3>
             <p className="text-xs text-[#667085] mt-0.5">
               Synced live across devices via Cloud Firestore ({companyId}).
@@ -793,15 +854,21 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
                     <div className="grid grid-cols-3 gap-2 font-mono text-[11px] bg-white p-2.5 rounded-xl border border-[#E4EAF1]">
                       <div>
                         <span className="text-[#667085] block text-[10px]">Claimed</span>
-                        <span className="font-extrabold text-[#172033]">{formatINR(claim.totalClaimed)}</span>
+                        <span className="font-extrabold text-[#172033]">
+                          {formatPaiseAsINR(getClaimTotalsPaise(claim).totalClaimedPaise)}
+                        </span>
                       </div>
                       <div>
                         <span className="text-[#667085] block text-[10px]">Approved</span>
-                        <span className="font-bold text-emerald-700">{formatINR(claim.totalApproved)}</span>
+                        <span className="font-bold text-emerald-700">
+                          {formatPaiseAsINR(getClaimTotalsPaise(claim).totalApprovedPaise)}
+                        </span>
                       </div>
                       <div>
                         <span className="text-[#667085] block text-[10px]">Payable</span>
-                        <span className="font-bold text-[#123B66]">{formatINR(claim.outstandingPayable)}</span>
+                        <span className="font-bold text-[#123B66]">
+                          {formatPaiseAsINR(getClaimTotalsPaise(claim).outstandingPayablePaise)}
+                        </span>
                       </div>
                     </div>
 
@@ -822,8 +889,8 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
                             : (portalMode === 'manager' && claim.status === 'Submitted') ||
                               (portalMode === 'admin' &&
                                 ['Manager Approved', 'Pending Admin Review'].includes(claim.status))
-                            ? 'Review'
-                            : 'Inspect'}
+                              ? 'Review'
+                              : 'Inspect'}
                         </button>
                         <button
                           type="button"
@@ -837,7 +904,7 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
                           ['Awaiting Payment', 'Partially Paid', 'Approved', 'Partially Approved'].includes(
                             claim.status
                           ) &&
-                          (claim.outstandingPayable || 0) > 0 && (
+                          getClaimTotalsPaise(claim).outstandingPayablePaise > 0 && (
                             <button
                               type="button"
                               onClick={() => setPaymentModalClaim(claim)}
@@ -855,130 +922,130 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
 
             <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-left border-collapse min-w-[760px]">
-              <thead>
-                <tr className="border-b border-[#E4EAF1] text-[11px] font-bold uppercase tracking-wider text-[#667085]">
-                  <th className="py-3 px-3">Claim Month</th>
-                  {portalMode !== 'employee' && <th className="py-3 px-3">Employee</th>}
-                  <th className="py-3 px-3">Visits & Items</th>
-                  <th className="py-3 px-3">Total Claimed</th>
-                  <th className="py-3 px-3">Personal / Advance</th>
-                  <th className="py-3 px-3">Status</th>
-                  <th className="py-3 px-3 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E4EAF1]/70 text-xs">
-                {scopedClaims.map((claim) => {
-                  const expenseCount = claim.visits.reduce(
-                    (sum, v) => sum + (v.expenses?.length || 0),
-                    0
-                  );
-                  const canEditOwn =
-                    portalMode === 'employee' &&
-                    (claim.status === 'Draft' || claim.status === 'Returned');
+                <thead>
+                  <tr className="border-b border-[#E4EAF1] text-[11px] font-bold uppercase tracking-wider text-[#667085]">
+                    <th className="py-3 px-3">Claim Month</th>
+                    {portalMode !== 'employee' && <th className="py-3 px-3">Employee</th>}
+                    <th className="py-3 px-3">Visits & Items</th>
+                    <th className="py-3 px-3">Total Claimed</th>
+                    <th className="py-3 px-3">Personal / Advance</th>
+                    <th className="py-3 px-3">Status</th>
+                    <th className="py-3 px-3 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E4EAF1]/70 text-xs">
+                  {scopedClaims.map((claim) => {
+                    const expenseCount = claim.visits.reduce(
+                      (sum, v) => sum + (v.expenses?.length || 0),
+                      0
+                    );
+                    const canEditOwn =
+                      portalMode === 'employee' &&
+                      (claim.status === 'Draft' || claim.status === 'Returned');
 
-                  return (
-                    <tr key={claim.id} className="hover:bg-[#F8FAFC]">
-                      <td className="py-3 px-3 font-mono font-bold text-[#123B66]">
-                        <div>{claim.claimMonthKey}</div>
-                        {claim.currentVersion > 0 && (
-                          <span className="text-[10px] text-[#667085] font-normal">
-                            Rev v{claim.currentVersion}
-                          </span>
-                        )}
-                      </td>
-                      {portalMode !== 'employee' && (
-                        <td className="py-3 px-3">
-                          <p className="font-bold text-[#172033]">{claim.employeeName}</p>
-                          <p className="text-[11px] text-[#667085] font-mono">
-                            {claim.employeeId} • {claim.designation}
-                          </p>
+                    return (
+                      <tr key={claim.id} className="hover:bg-[#F8FAFC]">
+                        <td className="py-3 px-3 font-mono font-bold text-[#123B66]">
+                          <div>{claim.claimMonthKey}</div>
+                          {claim.currentVersion > 0 && (
+                            <span className="text-[10px] text-[#667085] font-normal">
+                              Rev v{claim.currentVersion}
+                            </span>
+                          )}
                         </td>
-                      )}
-                      <td className="py-3 px-3">
-                        <p className="font-semibold text-[#172033]">
-                          {claim.visits.length} site visit(s) • {expenseCount} expense(s)
-                        </p>
-                        {claim.hasExcessClaims && (
-                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-orange-700 mt-0.5">
-                            <AlertTriangle className="w-3 h-3" />
-                            Excess Above Cap Flagged
-                          </span>
+                        {portalMode !== 'employee' && (
+                          <td className="py-3 px-3">
+                            <p className="font-bold text-[#172033]">{claim.employeeName}</p>
+                            <p className="text-[11px] text-[#667085] font-mono">
+                              {claim.employeeId} • {claim.designation}
+                            </p>
+                          </td>
                         )}
-                      </td>
-                      <td className="py-3 px-3 font-mono font-extrabold text-[#172033]">
-                        {formatINR(claim.totalClaimed)}
-                      </td>
-                      <td className="py-3 px-3 text-[11px] font-mono">
-                        <span className="text-emerald-700 font-bold block">
-                          Personal: {formatINR(claim.personalClaimed)}
-                        </span>
-                        <span className="text-indigo-700 font-bold block">
-                          Advance: {formatINR(claim.advanceClaimed)}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3">
-                        <span
-                          className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${getStatusBadgeClasses(
-                            claim.status
-                          )}`}
-                        >
-                          {claim.status}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 text-right whitespace-nowrap space-x-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenClaim(claim)}
-                          className="px-3 py-1.5 rounded-xl text-xs font-bold text-[#123B66] bg-[#EAF2FB] hover:bg-[#d8e8fa] border border-[#CBE0F7] inline-flex items-center gap-1"
-                        >
-                          {canEditOwn ? (
-                            <>
-                              <Edit2 className="w-3.5 h-3.5" />
-                              <span>{claim.status === 'Returned' ? 'Fix & Resubmit' : 'Edit Draft'}</span>
-                            </>
-                          ) : (
-                            <>
-                              <Eye className="w-3.5 h-3.5" />
-                              <span>
-                                {(portalMode === 'manager' && claim.status === 'Submitted') ||
-                                (portalMode === 'admin' &&
-                                  ['Manager Approved', 'Pending Admin Review'].includes(claim.status))
-                                  ? 'Review'
-                                  : 'Inspect'}
-                              </span>
-                            </>
+                        <td className="py-3 px-3">
+                          <p className="font-semibold text-[#172033]">
+                            {claim.visits.length} site visit(s) • {expenseCount} expense(s)
+                          </p>
+                          {claim.hasExcessClaims && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-orange-700 mt-0.5">
+                              <AlertTriangle className="w-3 h-3" />
+                              Excess Above Cap Flagged
+                            </span>
                           )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setReviewModalClaim({ claim, tab: 'history' })}
-                          className="px-2.5 py-1.5 rounded-xl text-xs font-bold text-[#667085] hover:text-[#123B66] bg-white hover:bg-[#F8FAFC] border border-[#E4EAF1] inline-flex items-center gap-1"
-                          title="View Immutable Revisions & Audit History"
-                        >
-                          <History className="w-3.5 h-3.5" />
-                          <span>History</span>
-                        </button>
-                        {portalMode === 'admin' &&
-                          role === 'admin' &&
-                          ['Awaiting Payment', 'Partially Paid', 'Approved', 'Partially Approved'].includes(
-                            claim.status
-                          ) &&
-                          (claim.outstandingPayable || 0) > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => setPaymentModalClaim(claim)}
-                              className="px-3 py-1.5 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 inline-flex items-center gap-1"
-                            >
-                              <CreditCard className="w-3.5 h-3.5" />
-                              <span>Pay</span>
-                            </button>
-                          )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                        </td>
+                        <td className="py-3 px-3 font-mono font-extrabold text-[#172033]">
+                          {formatPaiseAsINR(getClaimTotalsPaise(claim).totalClaimedPaise)}
+                        </td>
+                        <td className="py-3 px-3 text-[11px] font-mono">
+                          <span className="text-emerald-700 font-bold block">
+                            Personal: {formatPaiseAsINR(getClaimTotalsPaise(claim).personalClaimedPaise)}
+                          </span>
+                          <span className="text-indigo-700 font-bold block">
+                            Advance: {formatPaiseAsINR(getClaimTotalsPaise(claim).advanceClaimedPaise)}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3">
+                          <span
+                            className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${getStatusBadgeClasses(
+                              claim.status
+                            )}`}
+                          >
+                            {claim.status}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3 text-right whitespace-nowrap space-x-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenClaim(claim)}
+                            className="px-3 py-1.5 rounded-xl text-xs font-bold text-[#123B66] bg-[#EAF2FB] hover:bg-[#d8e8fa] border border-[#CBE0F7] inline-flex items-center gap-1"
+                          >
+                            {canEditOwn ? (
+                              <>
+                                <Edit2 className="w-3.5 h-3.5" />
+                                <span>{claim.status === 'Returned' ? 'Fix & Resubmit' : 'Edit Draft'}</span>
+                              </>
+                            ) : (
+                              <>
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>
+                                  {(portalMode === 'manager' && claim.status === 'Submitted') ||
+                                    (portalMode === 'admin' &&
+                                      ['Manager Approved', 'Pending Admin Review'].includes(claim.status))
+                                    ? 'Review'
+                                    : 'Inspect'}
+                                </span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setReviewModalClaim({ claim, tab: 'history' })}
+                            className="px-2.5 py-1.5 rounded-xl text-xs font-bold text-[#667085] hover:text-[#123B66] bg-white hover:bg-[#F8FAFC] border border-[#E4EAF1] inline-flex items-center gap-1"
+                            title="View Immutable Revisions & Audit History"
+                          >
+                            <History className="w-3.5 h-3.5" />
+                            <span>History</span>
+                          </button>
+                          {portalMode === 'admin' &&
+                            role === 'admin' &&
+                            ['Awaiting Payment', 'Partially Paid', 'Approved', 'Partially Approved'].includes(
+                              claim.status
+                            ) &&
+                            getClaimTotalsPaise(claim).outstandingPayablePaise > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setPaymentModalClaim(claim)}
+                                className="px-3 py-1.5 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 inline-flex items-center gap-1"
+                              >
+                                <CreditCard className="w-3.5 h-3.5" />
+                                <span>Pay</span>
+                              </button>
+                            )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           </>
         )}
@@ -1001,11 +1068,10 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
 
           {saBanner && (
             <div
-              className={`p-3 rounded-2xl border text-xs font-semibold flex items-center gap-2 ${
-                saBanner.type === 'ok'
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                  : 'bg-red-50 border-red-200 text-red-900'
-              }`}
+              className={`p-3 rounded-2xl border text-xs font-semibold flex items-center gap-2 ${saBanner.type === 'ok'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-red-50 border-red-200 text-red-900'
+                }`}
             >
               {saBanner.type === 'ok' ? (
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
@@ -1081,8 +1147,8 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
                 {portalMode === 'admin'
                   ? 'Claims Reimbursement Payments Ledger'
                   : portalMode === 'manager'
-                  ? 'Assigned Team Payment Instalments'
-                  : 'My Reimbursement Payment History'}
+                    ? 'Assigned Team Payment Instalments'
+                    : 'My Reimbursement Payment History'}
               </span>
             </h3>
             <p className="text-xs text-[#667085] mt-0.5">
@@ -1092,7 +1158,7 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
           <span className="font-mono text-xs font-extrabold text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full">
             Total Paid:{' '}
             {formatPaiseAsINR(
-              sumPaise(scopedPayments.map((p) => toPaise(p.amountPaid || 0)))
+              sumPaise(scopedPayments.map((p) => getPaymentAmountPaise(p)))
             )}
           </span>
         </div>
@@ -1114,7 +1180,7 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
                       {pay.paymentDate} • #{pay.instalmentNumber}
                     </span>
                     <span className="font-mono font-extrabold text-emerald-700">
-                      {formatINR(pay.amountPaid)}
+                      {formatPaiseAsINR(getPaymentAmountPaise(pay))}
                     </span>
                   </div>
                   {portalMode !== 'employee' && (
@@ -1131,49 +1197,49 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
             </div>
 
             <div className="hidden md:block overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[740px] text-xs">
-              <thead>
-                <tr className="border-b border-[#E4EAF1] text-[11px] font-bold uppercase tracking-wider text-[#667085]">
-                  <th className="py-2.5 px-3">Date & Instalment</th>
-                  {portalMode !== 'employee' && <th className="py-2.5 px-3">Employee</th>}
-                  <th className="py-2.5 px-3">Claim Month</th>
-                  <th className="py-2.5 px-3">Mode & Ref #</th>
-                  <th className="py-2.5 px-3">Amount Paid</th>
-                  <th className="py-2.5 px-3">Recorded By</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E4EAF1]/70">
-                {scopedPayments.map((pay) => (
-                  <tr key={pay.id} className="hover:bg-[#F8FAFC]">
-                    <td className="py-3 px-3 font-mono font-bold text-[#123B66]">
-                      {pay.paymentDate}
-                      <span className="block text-[10px] font-normal text-[#667085]">
-                        Instalment #{pay.instalmentNumber}
-                      </span>
-                    </td>
-                    {portalMode !== 'employee' && (
-                      <td className="py-3 px-3">
-                        <p className="font-bold text-[#172033]">{pay.employeeName}</p>
-                        <p className="font-mono text-[11px] text-[#667085]">{pay.employeeId}</p>
-                      </td>
-                    )}
-                    <td className="py-3 px-3 font-mono font-bold text-[#172033]">
-                      {pay.claimMonthKey}
-                    </td>
-                    <td className="py-3 px-3">
-                      <span className="font-semibold text-[#172033] block">{pay.paymentMode}</span>
-                      <span className="font-mono text-[11px] text-[#667085]">
-                        {pay.referenceNo || pay.remarks || '—'}
-                      </span>
-                    </td>
-                    <td className="py-3 px-3 font-mono font-extrabold text-emerald-700">
-                      {formatINR(pay.amountPaid)}
-                    </td>
-                    <td className="py-3 px-3 text-[#667085]">{pay.recordedBy}</td>
+              <table className="w-full text-left border-collapse min-w-[740px] text-xs">
+                <thead>
+                  <tr className="border-b border-[#E4EAF1] text-[11px] font-bold uppercase tracking-wider text-[#667085]">
+                    <th className="py-2.5 px-3">Date & Instalment</th>
+                    {portalMode !== 'employee' && <th className="py-2.5 px-3">Employee</th>}
+                    <th className="py-2.5 px-3">Claim Month</th>
+                    <th className="py-2.5 px-3">Mode & Ref #</th>
+                    <th className="py-2.5 px-3">Amount Paid</th>
+                    <th className="py-2.5 px-3">Recorded By</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-[#E4EAF1]/70">
+                  {scopedPayments.map((pay) => (
+                    <tr key={pay.id} className="hover:bg-[#F8FAFC]">
+                      <td className="py-3 px-3 font-mono font-bold text-[#123B66]">
+                        {pay.paymentDate}
+                        <span className="block text-[10px] font-normal text-[#667085]">
+                          Instalment #{pay.instalmentNumber}
+                        </span>
+                      </td>
+                      {portalMode !== 'employee' && (
+                        <td className="py-3 px-3">
+                          <p className="font-bold text-[#172033]">{pay.employeeName}</p>
+                          <p className="font-mono text-[11px] text-[#667085]">{pay.employeeId}</p>
+                        </td>
+                      )}
+                      <td className="py-3 px-3 font-mono font-bold text-[#172033]">
+                        {pay.claimMonthKey}
+                      </td>
+                      <td className="py-3 px-3">
+                        <span className="font-semibold text-[#172033] block">{pay.paymentMode}</span>
+                        <span className="font-mono text-[11px] text-[#667085]">
+                          {pay.referenceNo || pay.remarks || '—'}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 font-mono font-extrabold text-emerald-700">
+                        {formatPaiseAsINR(getPaymentAmountPaise(pay))}
+                      </td>
+                      <td className="py-3 px-3 text-[#667085]">{pay.recordedBy}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           </>
         )}
@@ -1181,89 +1247,89 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
 
       {/* Live Company Claims Policy Snapshot */}
       <div className="bg-white rounded-3xl p-6 border border-[#E4EAF1] shadow-soft-xs space-y-4">
-          <div className="flex items-center justify-between pb-3 border-b border-[#E4EAF1]">
-            <h3 className="font-extrabold text-[#172033] text-base flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-[#3D78C5]" />
-              Active Reimbursement Policy Rules ({companyId})
-            </h3>
-            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#EAF2FB] text-[#123B66]">
-              Synced from Firestore
-            </span>
-          </div>
+        <div className="flex items-center justify-between pb-3 border-b border-[#E4EAF1]">
+          <h3 className="font-extrabold text-[#172033] text-base flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-[#3D78C5]" />
+            Active Reimbursement Policy Rules ({companyId})
+          </h3>
+          <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#EAF2FB] text-[#123B66]">
+            Synced from Firestore
+          </span>
+        </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-            <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
-              <span className="text-[11px] font-bold text-[#667085] uppercase">Own Bike Rate</span>
-              <p className="text-base font-extrabold text-[#123B66] font-mono mt-0.5">
-                {formatINR(claimsSettings.ownBikeRatePerKm)} / km
-              </p>
-              <p className="text-[11px] text-[#667085] mt-0.5">No separate petrol claims allowed</p>
-            </div>
-
-            <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
-              <span className="text-[11px] font-bold text-[#667085] uppercase">Meal Receipt Rule</span>
-              <p className="text-base font-extrabold text-[#123B66] font-mono mt-0.5">
-                Optional ≤ {formatINR(claimsSettings.mealReceiptRequiredAbove)}/day
-              </p>
-              <p className="text-[11px] text-[#667085] mt-0.5">
-                Receipt mandatory above threshold (personal + advance combined)
-              </p>
-            </div>
-
-            <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
-              <span className="text-[11px] font-bold text-[#667085] uppercase">Monthly Cutoff</span>
-              <p className="text-base font-extrabold text-[#123B66] mt-0.5 flex items-center gap-1.5">
-                <CalendarClock className="w-4 h-4 text-[#3D78C5]" />
-                {deadlineLabel}
-              </p>
-              <p className="text-[11px] text-[#667085] mt-0.5">
-                Day {claimsSettings.submissionDeadlineDay} of following month
-              </p>
-            </div>
-
-            <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
-              <span className="text-[11px] font-bold text-[#667085] uppercase">
-                {myDesignationCap ? `Your Caps (${user?.designation})` : 'Active Categories'}
-              </span>
-              {myDesignationCap ? (
-                <>
-                  <p className="text-xs font-bold text-[#123B66] mt-1 font-mono">
-                    Meals: {formatINR(myDesignationCap.mealLocalDailyCap)} Local /{' '}
-                    {formatINR(myDesignationCap.mealOutstationDailyCap)} Out
-                  </p>
-                  <p className="text-xs font-bold text-[#123B66] mt-0.5 font-mono">
-                    Lodge: {formatINR(myDesignationCap.lodgeLocalDailyCap)} Local /{' '}
-                    {formatINR(myDesignationCap.lodgeOutstationDailyCap)} Out
-                  </p>
-                </>
-              ) : (
-                <>
-                  <p className="text-base font-extrabold text-[#123B66] font-mono mt-0.5">
-                    {enabledCategories.length} / {claimsSettings.categories.length} Enabled
-                  </p>
-                  <p className="text-[11px] text-[#667085] mt-0.5">
-                    Public transport, Cab, Bike, Lodge, Meals, Parking, Tolls
-                  </p>
-                </>
-              )}
-            </div>
-          </div>
-
-          <div className="pt-2">
-            <p className="text-[11px] font-bold text-[#667085] uppercase tracking-wider mb-2">
-              Enabled Claim Categories
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
+            <span className="text-[11px] font-bold text-[#667085] uppercase">Own Bike Rate</span>
+            <p className="text-base font-extrabold text-[#123B66] font-mono mt-0.5">
+              {formatPaiseAsINR(getClaimsSettingsPaise(claimsSettings).ownBikeRatePerKmPaise)} / km
             </p>
-            <div className="flex flex-wrap gap-1.5">
-              {enabledCategories.map((cat) => (
-                <span
-                  key={cat.key}
-                  className="text-[11px] font-semibold px-2.5 py-1 rounded-xl bg-[#EAF2FB] text-[#123B66] border border-[#CBE0F7]"
-                >
-                  {cat.label}
-                </span>
-              ))}
-            </div>
+            <p className="text-[11px] text-[#667085] mt-0.5">No separate petrol claims allowed</p>
           </div>
+
+          <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
+            <span className="text-[11px] font-bold text-[#667085] uppercase">Meal Receipt Rule</span>
+            <p className="text-base font-extrabold text-[#123B66] font-mono mt-0.5">
+              Optional ≤ {formatPaiseAsINR(getClaimsSettingsPaise(claimsSettings).mealReceiptRequiredAbovePaise)}/day
+            </p>
+            <p className="text-[11px] text-[#667085] mt-0.5">
+              Receipt mandatory above threshold (personal + advance combined)
+            </p>
+          </div>
+
+          <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
+            <span className="text-[11px] font-bold text-[#667085] uppercase">Monthly Cutoff</span>
+            <p className="text-base font-extrabold text-[#123B66] mt-0.5 flex items-center gap-1.5">
+              <CalendarClock className="w-4 h-4 text-[#3D78C5]" />
+              {deadlineLabel}
+            </p>
+            <p className="text-[11px] text-[#667085] mt-0.5">
+              Day {claimsSettings.submissionDeadlineDay} of following month
+            </p>
+          </div>
+
+          <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
+            <span className="text-[11px] font-bold text-[#667085] uppercase">
+              {myDesignationCap ? `Your Caps (${user?.designation})` : 'Active Categories'}
+            </span>
+            {myDesignationCap ? (
+              <>
+                <p className="text-xs font-bold text-[#123B66] mt-1 font-mono">
+                  Meals: {formatPaiseAsINR(toPaise(myDesignationCap.mealLocalDailyCap))} Local /{' '}
+                  {formatPaiseAsINR(toPaise(myDesignationCap.mealOutstationDailyCap))} Out
+                </p>
+                <p className="text-xs font-bold text-[#123B66] mt-0.5 font-mono">
+                  Lodge: {formatPaiseAsINR(toPaise(myDesignationCap.lodgeLocalDailyCap))} Local /{' '}
+                  {formatPaiseAsINR(toPaise(myDesignationCap.lodgeOutstationDailyCap))} Out
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="text-base font-extrabold text-[#123B66] font-mono mt-0.5">
+                  {enabledCategories.length} / {claimsSettings.categories.length} Enabled
+                </p>
+                <p className="text-[11px] text-[#667085] mt-0.5">
+                  Public transport, Cab, Bike, Lodge, Meals, Parking, Tolls
+                </p>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="pt-2">
+          <p className="text-[11px] font-bold text-[#667085] uppercase tracking-wider mb-2">
+            Enabled Claim Categories
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {enabledCategories.map((cat) => (
+              <span
+                key={cat.key}
+                className="text-[11px] font-semibold px-2.5 py-1 rounded-xl bg-[#EAF2FB] text-[#123B66] border border-[#CBE0F7]"
+              >
+                {cat.label}
+              </span>
+            ))}
+          </div>
+        </div>
       </div>
 
       {/* Monthly Claim Builder Modal */}

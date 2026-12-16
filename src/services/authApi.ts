@@ -106,6 +106,7 @@ export async function submitClaimApi<T = { success: boolean; claim: any }>(body:
   action: 'draft' | 'submit' | 'resubmit';
   claimMonthKey: string;
   visits: any[];
+  idempotencyKey?: string;
 }): Promise<T> {
   const token = await getBearerToken();
   const res = await fetch('/api/claims/submit', {
@@ -132,7 +133,13 @@ export async function reviewClaimApi<T = { success: boolean; claim: any }>(body:
     | 'admin_return';
   comments?: string;
   reductionReason?: string;
-  expenseEdits?: Array<{ expenseId: string; approvedAmount: number; reductionReason?: string }>;
+  expenseEdits?: Array<{
+    expenseId: string;
+    approvedAmount: number;
+    approvedPaise?: number;
+    reductionReason?: string;
+  }>;
+  idempotencyKey?: string;
 }): Promise<T> {
   const token = await getBearerToken();
   const res = await fetch('/api/claims/review', {
@@ -152,7 +159,9 @@ export async function siteAllowanceApi<T = { success: boolean; claim: any; run?:
   claimMonthKey?: string;
   claimId?: string;
   approvedAmount?: number;
+  approvedPaise?: number;
   reason?: string;
+  idempotencyKey?: string;
 }): Promise<T> {
   const token = await getBearerToken();
   const res = await fetch('/api/claims/site-allowance', {
@@ -186,6 +195,7 @@ export async function recordClaimPaymentApi<
 >(body: {
   claimId: string;
   amountPaid: number;
+  amountPaidPaise?: number;
   paymentDate: string;
   paymentMode: 'Cash' | 'Bank Transfer' | 'UPI';
   referenceNo?: string;
@@ -205,7 +215,8 @@ export async function recordClaimPaymentApi<
 }
 
 export async function updateClaimsSettingsApi<T = { success: boolean; settings: any }>(
-  settings: Record<string, any>
+  settings: Record<string, any>,
+  idempotencyKey?: string
 ): Promise<T> {
   const token = await getBearerToken();
   const res = await fetch('/api/claims/settings', {
@@ -214,7 +225,7 @@ export async function updateClaimsSettingsApi<T = { success: boolean; settings: 
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({ settings }),
+    body: JSON.stringify(idempotencyKey ? { settings, idempotencyKey } : { settings }),
   });
   return parseApiResponse<T>(res);
 }
@@ -321,6 +332,13 @@ export async function updateAttendanceSettingsApi(body: {
   shiftStart: string;
   shiftEnd: string;
   gracePeriodMinutes: number;
+  absenceProcessingDelayMinutes?: number;
+  attendanceGoLiveDate?: string | null;
+  attendanceCycleStartDay?: number;
+  timezone?: string;
+  effectiveFrom?: string;
+  confirmRetroactive?: boolean;
+  changeReason?: string;
   geofenceRadiusMeters: number;
   autoCheckout: boolean;
   weeklyOffDays?: number[];
@@ -336,6 +354,41 @@ export async function updateAttendanceSettingsApi(body: {
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify(body),
+  });
+  return parseApiResponse(res);
+}
+
+export async function triggerAbsenceProcessingApi(targetDate?: string): Promise<{
+  success: boolean;
+  result: Record<string, any>;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/attendance/punch', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      action: 'process_absences',
+      ...(targetDate ? { targetDate } : {}),
+    }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function fetchAbsenceProcessingRunsApi(): Promise<{
+  success: boolean;
+  runs: Array<Record<string, any>>;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/attendance/punch', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ action: 'get_absence_runs' }),
   });
   return parseApiResponse(res);
 }

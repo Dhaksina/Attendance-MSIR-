@@ -26,7 +26,7 @@ import {
 import { useAttendance } from '../context/AttendanceContext';
 import { PageId, EmployeeDirectoryItem } from '../types';
 import { EmployeeLocationModal } from '../components/attendance/EmployeeLocationModal';
-import { getIstDateString, getIstNow, getIstNowParts, normalizeToIsoDateString } from '../utils/dateUtils';
+import { getIstDateString, getIstNow, getIstNowParts } from '../utils/dateUtils';
 import { calculateAllEmployeesMonthlyAttendance, MONTH_NAMES } from '../utils/monthlyAttendanceReport';
 
 interface AdminDashboardPageProps {
@@ -40,6 +40,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
     leaveRequests,
     regularizationRequests,
     attendanceCalendarPolicy,
+    getEmployeeTodayStatus,
     approveRegularization,
     rejectRegularization,
     pendingRegularizationCount,
@@ -96,23 +97,20 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
 
   const getEffectiveTodayStatus = (emp: EmployeeDirectoryItem) => {
     if (emp.status === 'Inactive') return 'Inactive';
-    if (normalizeToIsoDateString(emp.todayDate) === todayIst) {
-      return emp.todayStatus || 'Not Checked In';
-    }
-    return 'Not Checked In';
+    return getEmployeeTodayStatus(emp).status;
   };
 
   const activeEmployees = employees.filter((e) => e.status !== 'Inactive');
   const totalStaff = activeEmployees.length;
   const presentToday = activeEmployees.filter((e) => {
     const st = getEffectiveTodayStatus(e);
-    return st === 'Present' || st === 'Late' || st === 'Half Day Leave' || st === 'Half Day';
+    return st === 'Present' || st === 'Half Day';
   }).length;
   const absentToday = activeEmployees.filter((e) => getEffectiveTodayStatus(e) === 'Absent').length;
   const onLeaveToday = activeEmployees.filter((e) => getEffectiveTodayStatus(e) === 'Leave').length;
   const lateToday = activeEmployees.filter((e) => {
     const st = getEffectiveTodayStatus(e);
-    return st === 'Late' || st === 'Half Day Leave' || st === 'Half Day';
+    return st === 'Half Day';
   }).length;
   const turnoutRate = totalStaff > 0 ? ((presentToday / totalStaff) * 100).toFixed(1) : '0';
   const absentRate = totalStaff > 0 ? ((absentToday / totalStaff) * 100).toFixed(1) : '0';
@@ -125,7 +123,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
       if (!map[dept]) map[dept] = { total: 0, present: 0, leave: 0, absent: 0 };
       map[dept].total += 1;
       const st = getEffectiveTodayStatus(emp);
-      if (st === 'Present' || st === 'Late' || st === 'Half Day Leave' || st === 'Half Day') {
+      if (st === 'Present' || st === 'Half Day') {
         map[dept].present += 1;
       } else if (st === 'Leave') {
         map[dept].leave += 1;
@@ -166,11 +164,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
       const avg =
         summaries.length > 0
           ? Number(
-              (
-                summaries.reduce((acc, s) => acc + s.attendancePercentage, 0) /
-                summaries.length
-              ).toFixed(1)
-            )
+            (
+              summaries.reduce((acc, s) => acc + s.attendancePercentage, 0) /
+              summaries.length
+            ).toFixed(1)
+          )
           : 0;
       const label = MONTH_NAMES[mo]?.slice(0, 3) || String(mo + 1);
       points.push({
@@ -497,11 +495,10 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
         <div className="space-y-3">
           {actionBanner && (
             <div
-              className={`p-3 rounded-2xl border flex items-center justify-between gap-2 text-xs ${
-                actionBanner.type === 'error'
+              className={`p-3 rounded-2xl border flex items-center justify-between gap-2 text-xs ${actionBanner.type === 'error'
                   ? 'bg-red-50 border-red-200 text-red-700'
                   : 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              }`}
+                }`}
             >
               <span className="font-semibold">{actionBanner.message}</span>
               <button
@@ -519,70 +516,68 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
             </div>
           ) : (
             pendingRegsOnly.slice(0, 3).map((item) => (
-            <div
-              key={item.id}
-              className={`p-4 rounded-2xl border transition-all ${
-                item.status === 'Pending'
-                  ? 'bg-[#F4F8FD] border-[#CBE0F7]'
-                  : 'bg-[#F8FAFC] border-[#E4EAF1]'
-              } flex flex-col md:flex-row md:items-center justify-between gap-4`}
-            >
-              <div className="flex items-start gap-3.5">
-                <img
-                  src={item.avatarUrl}
-                  alt={item.employeeName}
-                  className="w-10 h-10 rounded-xl object-cover border border-[#E4EAF1]"
-                />
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-sm text-[#172033]">{item.employeeName}</span>
-                    <span className="text-xs font-mono font-semibold text-[#3D78C5]">({item.employeeId})</span>
-                    <span className="text-[10px] font-semibold px-2 py-0.2 rounded-full bg-white text-[#123B66] border border-[#E4EAF1]">
-                      {item.department}
-                    </span>
+              <div
+                key={item.id}
+                className={`p-4 rounded-2xl border transition-all ${item.status === 'Pending'
+                    ? 'bg-[#F4F8FD] border-[#CBE0F7]'
+                    : 'bg-[#F8FAFC] border-[#E4EAF1]'
+                  } flex flex-col md:flex-row md:items-center justify-between gap-4`}
+              >
+                <div className="flex items-start gap-3.5">
+                  <img
+                    src={item.avatarUrl}
+                    alt={item.employeeName}
+                    className="w-10 h-10 rounded-xl object-cover border border-[#E4EAF1]"
+                  />
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-sm text-[#172033]">{item.employeeName}</span>
+                      <span className="text-xs font-mono font-semibold text-[#3D78C5]">({item.employeeId})</span>
+                      <span className="text-[10px] font-semibold px-2 py-0.2 rounded-full bg-white text-[#123B66] border border-[#E4EAF1]">
+                        {item.department}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#667085] mt-1">
+                      Missed Date: <strong className="text-[#172033]">{item.date}</strong> • Requested: <span className="font-mono font-bold text-[#3D78C5]">{item.requestedCheckIn} → {item.requestedCheckOut}</span>
+                    </p>
+                    <p className="text-xs text-[#667085] mt-0.5 italic">
+                      Reason: "{item.reason}" ({item.category})
+                    </p>
                   </div>
-                  <p className="text-xs text-[#667085] mt-1">
-                    Missed Date: <strong className="text-[#172033]">{item.date}</strong> • Requested: <span className="font-mono font-bold text-[#3D78C5]">{item.requestedCheckIn} → {item.requestedCheckOut}</span>
-                  </p>
-                  <p className="text-xs text-[#667085] mt-0.5 italic">
-                    Reason: "{item.reason}" ({item.category})
-                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 flex-shrink-0">
+                  {item.status === 'Pending' ? (
+                    <>
+                      <button
+                        disabled={busyId === item.id}
+                        onClick={() => handleRegDecision(item.id, 'reject')}
+                        className="px-3.5 py-1.5 rounded-xl text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors disabled:opacity-50"
+                      >
+                        Reject
+                      </button>
+                      <button
+                        disabled={busyId === item.id}
+                        onClick={() => handleRegDecision(item.id, 'approve')}
+                        className="px-4 py-1.5 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 shadow-soft-xs transition-colors flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>{busyId === item.id ? 'Processing...' : 'Approve & Grant Present'}</span>
+                      </button>
+                    </>
+                  ) : (
+                    <span
+                      className={`text-xs font-bold px-3 py-1 rounded-full ${item.status === 'Approved'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : 'bg-red-50 text-red-600 border border-red-200'
+                        }`}
+                    >
+                      {item.status === 'Approved' ? 'Regularized as Present' : 'Rejected'}
+                    </span>
+                  )}
                 </div>
               </div>
-
-              <div className="flex items-center gap-2 flex-shrink-0">
-                {item.status === 'Pending' ? (
-                  <>
-                    <button
-                      disabled={busyId === item.id}
-                      onClick={() => handleRegDecision(item.id, 'reject')}
-                      className="px-3.5 py-1.5 rounded-xl text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors disabled:opacity-50"
-                    >
-                      Reject
-                    </button>
-                    <button
-                      disabled={busyId === item.id}
-                      onClick={() => handleRegDecision(item.id, 'approve')}
-                      className="px-4 py-1.5 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 shadow-soft-xs transition-colors flex items-center gap-1.5 disabled:opacity-50"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      <span>{busyId === item.id ? 'Processing...' : 'Approve & Grant Present'}</span>
-                    </button>
-                  </>
-                ) : (
-                  <span
-                    className={`text-xs font-bold px-3 py-1 rounded-full ${
-                      item.status === 'Approved'
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                        : 'bg-red-50 text-red-600 border border-red-200'
-                    }`}
-                  >
-                    {item.status === 'Approved' ? 'Regularized as Present' : 'Rejected'}
-                  </span>
-                )}
-              </div>
-            </div>
-          )))}
+            )))}
         </div>
       </div>
 
@@ -606,65 +601,64 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
           {activeEmployees.slice(0, 8).map((emp) => {
-            const effStatus = getEffectiveTodayStatus(emp);
-            const hasTodayPunch = normalizeToIsoDateString(emp.todayDate) === todayIst;
+            const todayRes = getEmployeeTodayStatus(emp);
+            const effStatus = emp.status === 'Inactive' ? 'Inactive' : todayRes.status;
             return (
-            <div
-              key={emp.id}
-              className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center gap-3 group relative hover:border-[#CBD5E1] transition-all"
-            >
-              <img
-                src={emp.avatarUrl}
-                alt={emp.fullName}
-                className="w-10 h-10 rounded-xl object-cover border border-[#E4EAF1]"
-              />
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-bold text-[#172033] truncate">{emp.fullName}</p>
-                <p className="text-[10px] text-[#667085] truncate">{emp.designation}</p>
-                <div className="flex items-center gap-1.5 mt-1">
-                  <span
-                    className={`w-2 h-2 rounded-full ${
-                      effStatus === 'Present'
-                        ? 'bg-emerald-500'
-                        : effStatus === 'Late' || effStatus === 'Half Day Leave' || effStatus === 'Half Day'
-                        ? 'bg-orange-500'
-                        : effStatus === 'Leave'
-                        ? 'bg-yellow-400'
-                        : effStatus === 'Absent'
-                        ? 'bg-red-400'
-                        : 'bg-slate-400'
-                    }`}
-                  />
-                  <span className="text-[10px] font-semibold text-[#667085]">
-                    {effStatus} {hasTodayPunch && emp.todayCheckIn ? `(${emp.todayCheckIn})` : ''}
-                  </span>
+              <div
+                key={emp.id}
+                className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center gap-3 group relative hover:border-[#CBD5E1] transition-all"
+              >
+                <img
+                  src={emp.avatarUrl}
+                  alt={emp.fullName}
+                  className="w-10 h-10 rounded-xl object-cover border border-[#E4EAF1]"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-bold text-[#172033] truncate">{emp.fullName}</p>
+                  <p className="text-[10px] text-[#667085] truncate">{emp.designation}</p>
+                  <div className="flex items-center gap-1.5 mt-1">
+                    <span
+                      className={`w-2 h-2 rounded-full ${effStatus === 'Present'
+                          ? 'bg-emerald-500'
+                          : effStatus === 'Half Day'
+                            ? 'bg-orange-500'
+                            : effStatus === 'Leave'
+                              ? 'bg-yellow-400'
+                              : effStatus === 'Absent'
+                                ? 'bg-red-400'
+                                : 'bg-slate-400'
+                        }`}
+                    />
+                    <span className="text-[10px] font-semibold text-[#667085]">
+                      {effStatus} {todayRes.checkIn ? `(${todayRes.checkIn})` : ''}
+                    </span>
+                  </div>
+
+                  {/* Where the employee is - Location indicator */}
+                  {todayRes.checkIn && emp.todayLocation && (
+                    <button
+                      onClick={() => setLocationModalEmployee(emp)}
+                      className="text-[10px] text-[#123B66] bg-[#EAF2FB] hover:bg-[#d5e7fa] px-2 py-0.5 rounded-lg flex items-center gap-1 mt-1.5 transition-colors max-w-full text-left font-medium"
+                      title={`View ${emp.fullName}'s exact punch location`}
+                    >
+                      <MapPin className="w-3 h-3 text-[#3D78C5] flex-shrink-0" />
+                      <span className="truncate">{emp.todayLocation}</span>
+                    </button>
+                  )}
                 </div>
 
-                {/* Where the employee is - Location indicator */}
-                {hasTodayPunch && emp.todayLocation && (
-                  <button
-                    onClick={() => setLocationModalEmployee(emp)}
-                    className="text-[10px] text-[#123B66] bg-[#EAF2FB] hover:bg-[#d5e7fa] px-2 py-0.5 rounded-lg flex items-center gap-1 mt-1.5 transition-colors max-w-full text-left font-medium"
-                    title={`View ${emp.fullName}'s exact punch location`}
-                  >
-                    <MapPin className="w-3 h-3 text-[#3D78C5] flex-shrink-0" />
-                    <span className="truncate">{emp.todayLocation}</span>
-                  </button>
-                )}
+                <button
+                  disabled={busyId === emp.id}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleDeactivateEmployee(emp);
+                  }}
+                  className="p-1.5 rounded-lg text-[#667085] hover:text-red-600 hover:bg-red-50 transition-colors opacity-0 group-hover:opacity-100 disabled:opacity-40"
+                  title={`Deactivate / relieve ${emp.fullName}`}
+                >
+                  <UserX className="w-4 h-4" />
+                </button>
               </div>
-
-              <button
-                disabled={busyId === emp.id}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void handleDeactivateEmployee(emp);
-                }}
-                className="p-1.5 rounded-lg text-[#667085] hover:text-red-600 hover:bg-red-50 transition-colors opacity-0 group-hover:opacity-100 disabled:opacity-40"
-                title={`Deactivate / relieve ${emp.fullName}`}
-              >
-                <UserX className="w-4 h-4" />
-              </button>
-            </div>
             );
           })}
         </div>

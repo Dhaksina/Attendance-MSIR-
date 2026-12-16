@@ -130,7 +130,7 @@ test('CALC-01: Shared IST Date Utility handles midnight & month transitions clea
 
 test('CALC-02: Employee with zero attendance history gets 0 present days and zero synthetic punches', () => {
   const emp = makeEmp({ employeeId: 'EMP99001', joiningDate: '2026-10-01' });
-  const systemDate = dateUtils.parseIsoDateLocal('2026-10-12'); // Mon Oct 12
+  const systemDate = new Date('2026-10-12T19:00:00+05:30'); // Mon Oct 12 post-cutoff
 
   const summary = monthlyReport.calculateEmployeeMonthlyAttendance(
     emp,
@@ -160,7 +160,7 @@ test('CALC-02: Employee with zero attendance history gets 0 present days and zer
 test('CALC-02/03: Real attendance history used for any employeeId, including Half Day Leave & missing check-out', () => {
   const emp = makeEmp({ employeeId: 'EMP41005', joiningDate: '2026-10-01' });
   const empOther = makeEmp({ employeeId: 'EMP41001', joiningDate: '2026-10-01' });
-  const systemDate = dateUtils.parseIsoDateLocal('2026-10-07'); // Wed Oct 7
+  const systemDate = new Date('2026-10-07T19:00:00+05:30'); // Wed Oct 7 post-cutoff
 
   const history = [
     {

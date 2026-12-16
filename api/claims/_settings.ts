@@ -9,12 +9,15 @@ import {
 import {
   buildDefaultServerClaimsSettings,
   ExpenseCategoryKey,
+  extractIdempotencyKey,
   fromPaise,
+  idempotencyDocId,
   MANUAL_CATEGORY_KEYS,
+  MONEY_PRECISION_VERSION,
   parseIsoDateParts,
   parseMonthKey,
   stripUndefinedDeep,
-  toPaise,
+  validateDualMoneyInput,
 } from './_shared.js';
 
 const ALL_CATEGORY_KEYS = new Set<ExpenseCategoryKey>([
@@ -42,28 +45,51 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   const payload = (body.settings || body) as Record<string, any>;
+  const idempCheck = extractIdempotencyKey(req, body);
+  if (!idempCheck.ok) {
+    return sendJson(res, 400, { error: idempCheck.error });
+  }
+  const idempKey = idempCheck.key;
   const defaults = buildDefaultServerClaimsSettings(caller.companyId);
 
-  // Strict numeric bounds validation
-  const ownBikeRate =
-    payload.ownBikeRatePerKm !== undefined
-      ? Number(payload.ownBikeRatePerKm)
-      : defaults.ownBikeRatePerKm;
-  if (!Number.isFinite(ownBikeRate) || ownBikeRate <= 0 || ownBikeRate > 100) {
-    return sendJson(res, 400, {
-      error: 'Invalid ownBikeRatePerKm: must be between ₹0.01 and ₹100.00 per km.',
-    });
+  // Strict dual-money bounds validation
+  const bikeRateCheck = validateDualMoneyInput(
+    payload.ownBikeRatePerKmPaise,
+    payload.ownBikeRatePerKm,
+    {
+      allowNegative: false,
+      allowZero: false,
+      maxPaise: 10_000,
+      maxDecimalPlaces: 2,
+      fieldName: 'ownBikeRatePerKm',
+      paiseFieldName: 'ownBikeRatePerKmPaise',
+    }
+  );
+  if (!bikeRateCheck.ok) {
+    return sendJson(res, 400, { error: bikeRateCheck.error });
   }
+  const ownBikeRatePerKmPaise = bikeRateCheck.provided
+    ? bikeRateCheck.paise!
+    : defaults.ownBikeRatePerKmPaise;
 
-  const mealThreshold =
-    payload.mealReceiptRequiredAbove !== undefined
-      ? Number(payload.mealReceiptRequiredAbove)
-      : defaults.mealReceiptRequiredAbove;
-  if (!Number.isFinite(mealThreshold) || mealThreshold < 0 || mealThreshold > 50000) {
-    return sendJson(res, 400, {
-      error: 'Invalid mealReceiptRequiredAbove: must be between ₹0 and ₹50,000.',
-    });
+  const mealThresholdCheck = validateDualMoneyInput(
+    payload.mealReceiptRequiredAbovePaise,
+    payload.mealReceiptRequiredAbove,
+    {
+      allowNegative: false,
+      allowZero: true,
+      maxPaise: 5_000_000,
+      maxDecimalPlaces: 2,
+      fieldName: 'mealReceiptRequiredAbove',
+      paiseFieldName: 'mealReceiptRequiredAbovePaise',
+    }
+  );
+  if (!mealThresholdCheck.ok) {
+    return sendJson(res, 400, { error: mealThresholdCheck.error });
   }
+  const mealReceiptRequiredAbovePaise = mealThresholdCheck.provided
+    ? mealThresholdCheck.paise!
+    : defaults.mealReceiptRequiredAbovePaise;
 
   const submissionDeadlineDay =
     payload.submissionDeadlineDay !== undefined
@@ -85,15 +111,42 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     });
   }
 
-  const validateCap = (val: any, label: string): number | null => {
-    if (val === null || val === undefined || val === '') return null;
-    const n = Number(val);
-    if (!Number.isFinite(n) || n < 0 || n > 1_000_000) {
-      const err: any = new Error(`Invalid ${label}: must be between ₹0 and ₹10,00,000.`);
+  const validateDualCapPaise = (
+    paiseVal: unknown,
+    rupeeVal: unknown,
+    label: string,
+    defaultPaise: number | null = null,
+    maxPaise = 100_000_000
+  ): number | null => {
+    const isRupeeClear = rupeeVal === null || rupeeVal === '';
+    const isPaiseClear = paiseVal === null;
+    const isRupeeOmitted = rupeeVal === undefined;
+    const isPaiseOmitted = paiseVal === undefined;
+
+    if (isRupeeOmitted && isPaiseOmitted) return defaultPaise;
+    if ((isRupeeClear && (isPaiseOmitted || isPaiseClear)) || (isPaiseClear && (isRupeeOmitted || isRupeeClear))) {
+      return null;
+    }
+    if ((isRupeeClear && !isPaiseOmitted && !isPaiseClear) || (isPaiseClear && !isRupeeOmitted && !isRupeeClear)) {
+      const err: any = new Error(`Conflicting ${label} clear and ${label}Paise value inputs.`);
       err.statusCode = 400;
       throw err;
     }
-    return fromPaise(toPaise(n));
+
+    const resDual = validateDualMoneyInput(paiseVal, rupeeVal, {
+      allowNegative: false,
+      allowZero: true,
+      maxPaise,
+      maxDecimalPlaces: 2,
+      fieldName: label,
+      paiseFieldName: `${label}Paise`,
+    });
+    if (!resDual.ok) {
+      const err: any = new Error(resDual.error);
+      err.statusCode = 400;
+      throw err;
+    }
+    return resDual.provided && resDual.paise !== undefined ? resDual.paise : defaultPaise;
   };
 
   let sanitizedCategories;
@@ -107,14 +160,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const raw = rawCategories.find((c: any) => c && ALL_CATEGORY_KEYS.has(c.key) && c.key === defCat.key);
       if (!raw) return defCat;
       const hasCap = Boolean(raw.hasCap);
+      const localCapPaise = hasCap
+        ? validateDualCapPaise(raw.localCapPaise, raw.localCap, `${defCat.key} localCap`)
+        : null;
+      const outstationCapPaise = hasCap
+        ? validateDualCapPaise(raw.outstationCapPaise, raw.outstationCap, `${defCat.key} outstationCap`)
+        : null;
       return {
         key: defCat.key,
         label: String(raw.label || defCat.label).trim().slice(0, 120),
         enabled: raw.enabled !== false,
         requiresReceipt: Boolean(raw.requiresReceipt),
         hasCap,
-        localCap: hasCap ? validateCap(raw.localCap, `${defCat.key} localCap`) : null,
-        outstationCap: hasCap ? validateCap(raw.outstationCap, `${defCat.key} outstationCap`) : null,
+        localCap: localCapPaise !== null ? fromPaise(localCapPaise) : null,
+        localCapPaise,
+        outstationCap: outstationCapPaise !== null ? fromPaise(outstationCapPaise) : null,
+        outstationCapPaise,
         capByDesignation: Boolean(raw.capByDesignation),
         notes: typeof raw.notes === 'string' ? raw.notes.slice(0, 300) : '',
       };
@@ -123,13 +184,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const rawDesignations = Array.isArray(payload.designationCaps) ? payload.designationCaps : [];
     sanitizedDesignationCaps = rawDesignations
       .filter((dc: any) => dc && typeof dc.designation === 'string' && dc.designation.trim())
-      .map((dc: any) => ({
-        designation: dc.designation.trim().slice(0, 120),
-        mealLocalDailyCap: validateCap(dc.mealLocalDailyCap ?? 350, 'mealLocalDailyCap') ?? 0,
-        mealOutstationDailyCap: validateCap(dc.mealOutstationDailyCap ?? 500, 'mealOutstationDailyCap') ?? 0,
-        lodgeLocalDailyCap: validateCap(dc.lodgeLocalDailyCap ?? 1200, 'lodgeLocalDailyCap') ?? 0,
-        lodgeOutstationDailyCap: validateCap(dc.lodgeOutstationDailyCap ?? 2000, 'lodgeOutstationDailyCap') ?? 0,
-      }));
+      .map((dc: any) => {
+        const mealLocalDailyCapPaise =
+          validateDualCapPaise(dc.mealLocalDailyCapPaise, dc.mealLocalDailyCap, 'mealLocalDailyCap', 35000) ?? 0;
+        const mealOutstationDailyCapPaise =
+          validateDualCapPaise(dc.mealOutstationDailyCapPaise, dc.mealOutstationDailyCap, 'mealOutstationDailyCap', 50000) ?? 0;
+        const lodgeLocalDailyCapPaise =
+          validateDualCapPaise(dc.lodgeLocalDailyCapPaise, dc.lodgeLocalDailyCap, 'lodgeLocalDailyCap', 120000) ?? 0;
+        const lodgeOutstationDailyCapPaise =
+          validateDualCapPaise(dc.lodgeOutstationDailyCapPaise, dc.lodgeOutstationDailyCap, 'lodgeOutstationDailyCap', 200000) ?? 0;
+        return {
+          designation: dc.designation.trim().slice(0, 120),
+          mealLocalDailyCap: fromPaise(mealLocalDailyCapPaise),
+          mealLocalDailyCapPaise,
+          mealOutstationDailyCap: fromPaise(mealOutstationDailyCapPaise),
+          mealOutstationDailyCapPaise,
+          lodgeLocalDailyCap: fromPaise(lodgeLocalDailyCapPaise),
+          lodgeLocalDailyCapPaise,
+          lodgeOutstationDailyCap: fromPaise(lodgeOutstationDailyCapPaise),
+          lodgeOutstationDailyCapPaise,
+        };
+      });
 
     if (payload.employeeSiteAllowance && typeof payload.employeeSiteAllowance === 'object') {
       for (const [empId, cfg] of Object.entries(payload.employeeSiteAllowance)) {
@@ -139,16 +214,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             error: 'Self-transaction restricted: Administrators cannot configure site allowance for themselves.',
           });
         }
-        const rate = Number((cfg as any).dailyRate ?? 50);
-        if (!Number.isFinite(rate) || rate < 0 || rate > 50_000) {
-          return sendJson(res, 400, {
-            error: `Invalid site allowance dailyRate for ${empId}: must be ₹0–₹50,000.`,
-          });
-        }
+        const ratePaise =
+          validateDualCapPaise(
+            (cfg as any).dailyRatePaise,
+            (cfg as any).dailyRate,
+            `site allowance dailyRate (${empId})`,
+            5000,
+            5_000_000
+          ) ?? 5000;
         sanitizedEmpAllowances[empId.trim()] = {
           employeeId: empId.trim(),
           enabled: Boolean((cfg as any).enabled),
-          dailyRate: fromPaise(toPaise(rate)),
+          dailyRate: fromPaise(ratePaise),
+          dailyRatePaise: ratePaise,
           updatedAt: new Date().toISOString(),
           updatedBy: String(caller.employeeDoc.fullName || caller.employeeId),
         };
@@ -192,25 +270,41 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const db = getAdminDb();
   const companyRef = db.doc(`companies/${caller.companyId}`);
   const settingsRef = db.doc(`companies/${caller.companyId}/claims_settings/config`);
+  const idempRef = idempKey
+    ? db.doc(`companies/${caller.companyId}/claims_idempotency/${idempotencyDocId('settings', idempKey)}`)
+    : null;
   const nowIso = new Date().toISOString();
 
   try {
-    const updated = await db.runTransaction(async (tx) => {
-      const [companySnap, prevSettingsSnap] = await Promise.all([
+    const outcome = await db.runTransaction(async (tx) => {
+      const [companySnap, prevSettingsSnap, idempSnap] = await Promise.all([
         tx.get(companyRef),
         tx.get(settingsRef),
+        idempRef ? tx.get(idempRef) : Promise.resolve(null),
       ]);
       if (!companySnap.exists || companySnap.data()?.claimsEnabled !== true) {
         const err: any = new Error('Claims module is not enabled for this company.');
         err.statusCode = 403;
         throw err;
       }
+      if (idempSnap && idempSnap.exists) {
+        const prevIdemp = idempSnap.data()!;
+        if (prevIdemp.action !== 'CLAIMS_SETTINGS_UPDATED') {
+          const err: any = new Error('Idempotency key was already used for a different operation.');
+          err.statusCode = 409;
+          throw err;
+        }
+        return { settings: prevIdemp.settings, idempotentReplay: true };
+      }
+
       const prevSettings = prevSettingsSnap.exists ? prevSettingsSnap.data() || {} : null;
 
       const nextDoc = stripUndefinedDeep({
         companyId: caller.companyId,
-        ownBikeRatePerKm: fromPaise(toPaise(ownBikeRate)),
-        mealReceiptRequiredAbove: fromPaise(toPaise(mealThreshold)),
+        ownBikeRatePerKm: fromPaise(ownBikeRatePerKmPaise),
+        ownBikeRatePerKmPaise,
+        mealReceiptRequiredAbove: fromPaise(mealReceiptRequiredAbovePaise),
+        mealReceiptRequiredAbovePaise,
         submissionDeadlineDay,
         allowLateSubmissionsWithException: payload.allowLateSubmissionsWithException !== false,
         advanceSettlementMaxDays,
@@ -219,11 +313,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         designationCaps: sanitizedDesignationCaps,
         employeeSiteAllowance: sanitizedEmpAllowances,
         lateSubmissionExceptions: sanitizedExceptions,
+        moneyPrecisionVersion: MONEY_PRECISION_VERSION,
         updatedAt: nowIso,
         updatedBy: `${caller.employeeDoc.fullName || caller.employeeId} (${caller.employeeId})`,
       });
 
       tx.set(settingsRef, nextDoc);
+
+      if (idempRef) {
+        tx.create(idempRef, {
+          key: idempKey,
+          scope: 'settings',
+          action: 'CLAIMS_SETTINGS_UPDATED',
+          actorEmployeeId: caller.employeeId,
+          settings: nextDoc,
+          createdAt: nowIso,
+        });
+      }
 
       appendAuditLogInTx(tx, db, {
         companyId: caller.companyId,
@@ -236,31 +342,45 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         before: prevSettings
           ? {
               ownBikeRatePerKm: prevSettings.ownBikeRatePerKm ?? null,
+              ownBikeRatePerKmPaise: prevSettings.ownBikeRatePerKmPaise ?? null,
               mealReceiptRequiredAbove: prevSettings.mealReceiptRequiredAbove ?? null,
+              mealReceiptRequiredAbovePaise: prevSettings.mealReceiptRequiredAbovePaise ?? null,
               submissionDeadlineDay: prevSettings.submissionDeadlineDay ?? null,
               advanceSettlementMaxDays: prevSettings.advanceSettlementMaxDays ?? null,
               allowLateSubmissionsWithException: prevSettings.allowLateSubmissionsWithException ?? null,
+              moneyPrecisionVersion: prevSettings.moneyPrecisionVersion ?? null,
             }
           : null,
         after: {
           ownBikeRatePerKm: nextDoc.ownBikeRatePerKm,
+          ownBikeRatePerKmPaise,
           mealReceiptRequiredAbove: nextDoc.mealReceiptRequiredAbove,
+          mealReceiptRequiredAbovePaise,
           submissionDeadlineDay,
           advanceSettlementMaxDays,
           allowLateSubmissionsWithException: nextDoc.allowLateSubmissionsWithException,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
         },
         details: {
           ownBikeRatePerKm: nextDoc.ownBikeRatePerKm,
+          ownBikeRatePerKmPaise,
           mealReceiptRequiredAbove: nextDoc.mealReceiptRequiredAbove,
+          mealReceiptRequiredAbovePaise,
           submissionDeadlineDay,
           advanceSettlementMaxDays,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
+          ...(idempKey ? { idempotencyKey: idempKey } : {}),
         },
       });
 
-      return nextDoc;
+      return { settings: nextDoc, idempotentReplay: false };
     });
 
-    return sendJson(res, 200, { success: true, settings: updated });
+    return sendJson(res, 200, {
+      success: true,
+      settings: outcome.settings,
+      ...(outcome.idempotentReplay ? { idempotentReplay: true } : {}),
+    });
   } catch (err: any) {
     return sendJson(res, err?.statusCode || 500, {
       error: err?.message || 'Failed to update Claims settings.',

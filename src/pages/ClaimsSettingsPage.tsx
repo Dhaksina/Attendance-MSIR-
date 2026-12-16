@@ -24,7 +24,11 @@ import {
   ExpenseCategoryConfig,
   LateSubmissionException,
 } from '../types/claims';
-import { formatINR } from '../utils/claimsCurrency';
+import { formatPaiseAsINR, toPaise } from '../utils/claimsCurrency';
+import {
+  parseExactRupeeInputToPaise,
+  syncClaimsSettingsMoneyFields,
+} from '../utils/claimsMoneyHelpers';
 import { addDaysIso, getIstDateString, getIstNowParts } from '../utils/dateUtils';
 
 export const ClaimsSettingsPage: React.FC = () => {
@@ -61,12 +65,24 @@ export const ClaimsSettingsPage: React.FC = () => {
   const [excExtendedDate, setExcExtendedDate] = useState(() => addDaysIso(getIstDateString(), 3));
   const [excReason, setExcReason] = useState('');
 
+  const parseSettingsMoney = (raw: string, label: string): { rupees: number; paise: number } | null => {
+    const trimmed = raw.trim();
+    const parsed = parseExactRupeeInputToPaise(trimmed === '' ? '0' : trimmed, { allowZero: true });
+    if (!parsed.ok) {
+      setSaveError(`${label}: ${parsed.error}`);
+      return null;
+    }
+    setSaveError(null);
+    return { rupees: parsed.rupees, paise: parsed.paise };
+  };
+
   const handleSaveSettings = async () => {
     setIsSaving(true);
     setSaveBanner(null);
     setSaveError(null);
     try {
-      await updateClaimsSettings(draft);
+      const syncedDraft = syncClaimsSettingsMoneyFields(draft);
+      await updateClaimsSettings(syncedDraft);
       setEditedDraft(null);
       setSaveBanner('All company Claims policies, caps, and site allowance rates saved to Firestore.');
       setTimeout(() => setSaveBanner(null), 4000);
@@ -80,25 +96,39 @@ export const ClaimsSettingsPage: React.FC = () => {
   const handleCategoryChange = (
     key: ExpenseCategoryConfig['key'],
     field: keyof ExpenseCategoryConfig,
-    value: any
+    value: any,
+    paiseOverride?: number
   ) => {
     setDraft((prev) => ({
       ...prev,
-      categories: prev.categories.map((cat) =>
-        cat.key === key ? { ...cat, [field]: value } : cat
-      ),
+      categories: prev.categories.map((cat) => {
+        if (cat.key !== key) return cat;
+        const next: ExpenseCategoryConfig = { ...cat, [field]: value };
+        if (field === 'localCap' && paiseOverride !== undefined) {
+          next.localCapPaise = paiseOverride;
+        }
+        if (field === 'outstationCap' && paiseOverride !== undefined) {
+          next.outstationCapPaise = paiseOverride;
+        }
+        return next;
+      }),
     }));
   };
 
   const handleDesignationCapChange = (
     designation: string,
     field: 'mealLocalDailyCap' | 'mealOutstationDailyCap' | 'lodgeLocalDailyCap' | 'lodgeOutstationDailyCap',
-    value: number
+    rawValue: string
   ) => {
+    const parsed = parseSettingsMoney(rawValue, `${designation} (${field})`);
+    if (!parsed) return;
+    const paiseField = `${field}Paise` as const;
     setDraft((prev) => ({
       ...prev,
       designationCaps: prev.designationCaps.map((dc) =>
-        dc.designation === designation ? { ...dc, [field]: Math.max(0, value || 0) } : dc
+        dc.designation === designation
+          ? { ...dc, [field]: parsed.rupees, [paiseField]: parsed.paise }
+          : dc
       ),
     }));
   };
@@ -106,13 +136,15 @@ export const ClaimsSettingsPage: React.FC = () => {
   const handleSiteAllowanceChange = (
     employeeId: string,
     field: 'enabled' | 'dailyRate',
-    value: boolean | number
+    value: boolean | number,
+    dailyRatePaise?: number
   ) => {
     setDraft((prev) => {
       const existing = prev.employeeSiteAllowance[employeeId] || {
         employeeId,
         enabled: false,
         dailyRate: 50,
+        dailyRatePaise: 5000,
       };
       return {
         ...prev,
@@ -121,6 +153,7 @@ export const ClaimsSettingsPage: React.FC = () => {
           [employeeId]: {
             ...existing,
             [field]: value,
+            ...(field === 'dailyRate' && dailyRatePaise !== undefined ? { dailyRatePaise } : {}),
             updatedAt: new Date().toISOString(),
             updatedBy: user?.name || 'HR Administrator',
           },
@@ -291,9 +324,16 @@ export const ClaimsSettingsPage: React.FC = () => {
                 step="0.10"
                 min="0"
                 value={draft.ownBikeRatePerKm}
-                onChange={(e) =>
-                  setDraft((p) => ({ ...p, ownBikeRatePerKm: parseFloat(e.target.value) || 0 }))
-                }
+                onChange={(e) => {
+                  const parsed = parseSettingsMoney(e.target.value, 'Own Bike Reimbursement Rate');
+                  if (parsed) {
+                    setDraft((p) => ({
+                      ...p,
+                      ownBikeRatePerKm: parsed.rupees,
+                      ownBikeRatePerKmPaise: parsed.paise,
+                    }));
+                  }
+                }}
                 className="w-full px-3.5 py-2.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-sm font-mono font-bold text-[#172033] focus:outline-none focus:border-[#3D78C5]"
               />
               <p className="text-[11px] text-[#667085] mt-1">
@@ -309,12 +349,16 @@ export const ClaimsSettingsPage: React.FC = () => {
                 type="number"
                 min="0"
                 value={draft.mealReceiptRequiredAbove}
-                onChange={(e) =>
-                  setDraft((p) => ({
-                    ...p,
-                    mealReceiptRequiredAbove: parseFloat(e.target.value) || 0,
-                  }))
-                }
+                onChange={(e) => {
+                  const parsed = parseSettingsMoney(e.target.value, 'Meal Receipt Threshold');
+                  if (parsed) {
+                    setDraft((p) => ({
+                      ...p,
+                      mealReceiptRequiredAbove: parsed.rupees,
+                      mealReceiptRequiredAbovePaise: parsed.paise,
+                    }));
+                  }
+                }}
                 className="w-full px-3.5 py-2.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-sm font-mono font-bold text-[#172033] focus:outline-none focus:border-[#3D78C5]"
               />
               <p className="text-[11px] text-[#667085] mt-1">
@@ -462,7 +506,7 @@ export const ClaimsSettingsPage: React.FC = () => {
                   <td className="py-3 px-3">
                     {cat.key === 'meals' ? (
                       <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
-                        Required &gt; {formatINR(draft.mealReceiptRequiredAbove)}/day
+                        Required &gt; {formatPaiseAsINR(toPaise(draft.mealReceiptRequiredAbove))}/day
                       </span>
                     ) : cat.requiresReceipt ? (
                       <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-[#123B66] border border-blue-200">
@@ -480,9 +524,12 @@ export const ClaimsSettingsPage: React.FC = () => {
                         type="number"
                         min="0"
                         value={cat.localCap ?? 0}
-                        onChange={(e) =>
-                          handleCategoryChange(cat.key, 'localCap', parseFloat(e.target.value) || 0)
-                        }
+                        onChange={(e) => {
+                          const parsed = parseSettingsMoney(e.target.value, `${cat.label} Local Cap`);
+                          if (parsed) {
+                            handleCategoryChange(cat.key, 'localCap', parsed.rupees, parsed.paise);
+                          }
+                        }}
                         className="w-28 px-2.5 py-1.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-lg font-mono font-bold text-[#172033]"
                       />
                     ) : (
@@ -495,13 +542,12 @@ export const ClaimsSettingsPage: React.FC = () => {
                         type="number"
                         min="0"
                         value={cat.outstationCap ?? 0}
-                        onChange={(e) =>
-                          handleCategoryChange(
-                            cat.key,
-                            'outstationCap',
-                            parseFloat(e.target.value) || 0
-                          )
-                        }
+                        onChange={(e) => {
+                          const parsed = parseSettingsMoney(e.target.value, `${cat.label} Outstation Cap`);
+                          if (parsed) {
+                            handleCategoryChange(cat.key, 'outstationCap', parsed.rupees, parsed.paise);
+                          }
+                        }}
                         className="w-28 px-2.5 py-1.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-lg font-mono font-bold text-[#172033]"
                       />
                     ) : (
@@ -564,7 +610,7 @@ export const ClaimsSettingsPage: React.FC = () => {
                           handleDesignationCapChange(
                             dc.designation,
                             'mealLocalDailyCap',
-                            parseFloat(e.target.value)
+                            e.target.value
                           )
                         }
                         className="w-28 px-2.5 py-1.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-lg font-mono font-bold"
@@ -579,7 +625,7 @@ export const ClaimsSettingsPage: React.FC = () => {
                           handleDesignationCapChange(
                             dc.designation,
                             'mealOutstationDailyCap',
-                            parseFloat(e.target.value)
+                            e.target.value
                           )
                         }
                         className="w-28 px-2.5 py-1.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-lg font-mono font-bold"
@@ -594,7 +640,7 @@ export const ClaimsSettingsPage: React.FC = () => {
                           handleDesignationCapChange(
                             dc.designation,
                             'lodgeLocalDailyCap',
-                            parseFloat(e.target.value)
+                            e.target.value
                           )
                         }
                         className="w-28 px-2.5 py-1.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-lg font-mono font-bold"
@@ -609,7 +655,7 @@ export const ClaimsSettingsPage: React.FC = () => {
                           handleDesignationCapChange(
                             dc.designation,
                             'lodgeOutstationDailyCap',
-                            parseFloat(e.target.value)
+                            e.target.value
                           )
                         }
                         className="w-28 px-2.5 py-1.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-lg font-mono font-bold"
@@ -704,13 +750,20 @@ export const ClaimsSettingsPage: React.FC = () => {
                             min="0"
                             disabled={!cfg.enabled}
                             value={cfg.dailyRate}
-                            onChange={(e) =>
-                              handleSiteAllowanceChange(
-                                emp.employeeId,
-                                'dailyRate',
-                                parseFloat(e.target.value) || 0
-                              )
-                            }
+                            onChange={(e) => {
+                              const parsed = parseSettingsMoney(
+                                e.target.value,
+                                `${emp.fullName} Site Allowance Rate`
+                              );
+                              if (parsed) {
+                                handleSiteAllowanceChange(
+                                  emp.employeeId,
+                                  'dailyRate',
+                                  parsed.rupees,
+                                  parsed.paise
+                                );
+                              }
+                            }}
                             className="w-32 px-3 py-1.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-lg font-mono font-bold text-[#172033] disabled:opacity-45"
                           />
                         </td>

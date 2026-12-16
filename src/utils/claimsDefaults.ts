@@ -122,7 +122,7 @@ export const DEFAULT_EXPENSE_CATEGORIES: ExpenseCategoryConfig[] = [
   },
 ];
 
-const getTieredCapsForDesignation = (designation: string): DesignationCapConfig => {
+export const getTieredCapsForDesignation = (designation: string): DesignationCapConfig => {
   const lower = designation.toLowerCase();
   if (lower.includes('director') || lower.includes('chief') || lower.includes('head')) {
     return {

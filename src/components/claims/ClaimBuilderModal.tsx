@@ -33,7 +33,14 @@ import {
   evaluateClaimRulesAndTotals,
   MANUAL_EXPENSE_CATEGORY_KEYS,
 } from '../../utils/claimsValidation';
-import { computeBikeExpensePaise, formatINR, fromPaise } from '../../utils/claimsCurrency';
+import { computeBikeExpensePaise, formatPaiseAsINR, fromPaise } from '../../utils/claimsCurrency';
+import {
+  getAdvanceTotalsPaise,
+  getClaimsSettingsPaise,
+  getExpenseClaimedPaise,
+  parseExactRupeeInputToPaise,
+  readClaimAmountPaise,
+} from '../../utils/claimsMoneyHelpers';
 import { uploadClaimReceiptFile } from '../../services/claimsStorageService';
 import { getIstDateString, getIstNowParts } from '../../utils/dateUtils';
 
@@ -171,8 +178,12 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
   );
 
   const evaluated = useMemo(
-    () => evaluateClaimRulesAndTotals(visits, designation, claimsSettings),
-    [visits, designation, claimsSettings]
+    () => evaluateClaimRulesAndTotals(visits, designation, claimsSettings, initialClaim?.siteAllowance),
+    [visits, designation, claimsSettings, initialClaim?.siteAllowance]
+  );
+  const { ownBikeRatePerKmPaise, mealReceiptRequiredAbovePaise } = useMemo(
+    () => getClaimsSettingsPaise(claimsSettings),
+    [claimsSettings]
   );
 
   if (!isOpen) return null;
@@ -274,8 +285,12 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
             const merged = { ...e, ...updates };
             if (merged.category === 'own_bike') {
               const km = Number(merged.kilometres || 0);
-              merged.ratePerKm = claimsSettings.ownBikeRatePerKm;
-              merged.claimedAmount = fromPaise(computeBikeExpensePaise(claimsSettings.ownBikeRatePerKm, km));
+              const rateRupees = fromPaise(ownBikeRatePerKmPaise);
+              const bikePaise = computeBikeExpensePaise(rateRupees, km);
+              merged.ratePerKm = rateRupees;
+              merged.ratePerKmPaise = ownBikeRatePerKmPaise;
+              merged.claimedAmount = fromPaise(bikePaise);
+              merged.claimedPaise = bikePaise;
             }
             return merged;
           }),
@@ -663,7 +678,7 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
                       <option value="">Personal / Select per expense</option>
                       {myActiveAdvances.map((adv) => (
                         <option key={adv.id} value={adv.id}>
-                          {adv.customerName} ({adv.siteLocation}) — Bal {formatINR(adv.outstandingBalance)}
+                          {adv.customerName} ({adv.siteLocation}) — Bal {formatPaiseAsINR(getAdvanceTotalsPaise(adv).outstandingPaise)}
                         </option>
                       ))}
                     </select>
@@ -739,11 +754,11 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
                                 </td>
                                 <td className="py-2 px-3 text-[#667085] max-w-[160px] truncate">
                                   {exp.category === 'own_bike'
-                                    ? `${exp.kilometres || 0} km × ₹${claimsSettings.ownBikeRatePerKm.toFixed(2)}`
+                                    ? `${exp.kilometres || 0} km × ${formatPaiseAsINR(ownBikeRatePerKmPaise)}`
                                     : exp.description || '—'}
                                 </td>
                                 <td className="py-2 px-3 font-mono font-extrabold text-[#172033]">
-                                  {formatINR(exp.claimedAmount)}
+                                  {formatPaiseAsINR(getExpenseClaimedPaise(exp))}
                                 </td>
                                 <td className="py-2 px-3 text-[11px]">
                                   <span className="font-semibold text-[#123B66]">
@@ -806,7 +821,7 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
                           : undefined;
                       const mealNeedsReceipt =
                         dailyMealInfo &&
-                        dailyMealInfo.total > claimsSettings.mealReceiptRequiredAbove;
+                        dailyMealInfo.totalPaise > mealReceiptRequiredAbovePaise;
                       const isReceiptMandatory =
                         exp.category === 'own_bike'
                           ? false
@@ -827,8 +842,8 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
                               {exp.isAboveCap && (
                                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-100 text-orange-800 border border-orange-200 flex items-center gap-1">
                                   <AlertTriangle className="w-3 h-3" />
-                                  Excess Above Cap ({formatINR(exp.excessAmount)} over{' '}
-                                  {formatINR(exp.capLimitApplied || 0)})
+                                  Excess Above Cap ({formatPaiseAsINR(readClaimAmountPaise(exp as Record<string, any>, 'excessPaise', 'excessAmount'))} over{' '}
+                                  {formatPaiseAsINR(readClaimAmountPaise(exp as Record<string, any>, 'capLimitAppliedPaise', 'capLimitApplied'))})
                                 </span>
                               )}
                             </div>
@@ -896,15 +911,22 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
                                   disabled={isLockedReadOnly}
                                   placeholder="km"
                                   value={exp.kilometres ?? ''}
-                                  onChange={(e) =>
+                                  onChange={(e) => {
+                                    const rawKm = e.target.value.trim();
+                                    const km = rawKm === '' ? 0 : Number(rawKm);
+                                    if (!Number.isFinite(km) || km < 0) {
+                                      setErrorBanner('Kilometres must be a valid non-negative number.');
+                                      return;
+                                    }
+                                    setErrorBanner(null);
                                     updateExpenseField(visit.id, exp.id, {
-                                      kilometres: parseFloat(e.target.value) || 0,
-                                    })
-                                  }
+                                      kilometres: km,
+                                    });
+                                  }}
                                   className="w-full px-2.5 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-mono font-bold"
                                 />
                                 <span className="text-xs font-extrabold text-[#123B66] font-mono shrink-0">
-                                  = {formatINR(exp.claimedAmount)}
+                                  = {formatPaiseAsINR(getExpenseClaimedPaise(exp))}
                                 </span>
                               </div>
                             </div>
@@ -919,11 +941,22 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
                                 step="0.01"
                                 disabled={isLockedReadOnly}
                                 value={exp.claimedAmount || ''}
-                                onChange={(e) =>
+                                onChange={(e) => {
+                                  const rawAmt = e.target.value.trim();
+                                  const parsed = parseExactRupeeInputToPaise(
+                                    rawAmt === '' ? '0' : rawAmt,
+                                    { allowZero: true }
+                                  );
+                                  if (!parsed.ok) {
+                                    setErrorBanner(`Expense amount: ${parsed.error}`);
+                                    return;
+                                  }
+                                  setErrorBanner(null);
                                   updateExpenseField(visit.id, exp.id, {
-                                    claimedAmount: parseFloat(e.target.value) || 0,
-                                  })
-                                }
+                                    claimedAmount: parsed.rupees,
+                                    claimedPaise: parsed.paise,
+                                  });
+                                }}
                                 className="w-full px-2.5 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-mono font-bold"
                               />
                             </div>
@@ -998,7 +1031,7 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
                                   {myActiveAdvances.map((adv) => (
                                     <option key={adv.id} value={adv.id}>
                                       {adv.customerName} ({adv.siteLocation}) • Bal{' '}
-                                      {formatINR(adv.outstandingBalance)}
+                                      {formatPaiseAsINR(getAdvanceTotalsPaise(adv).outstandingPaise)}
                                     </option>
                                   ))}
                                 </select>
@@ -1059,12 +1092,12 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
                           >
                             <span>
                               Combined Meals on <strong>{exp.date}</strong> (Personal + Advance):{' '}
-                              <strong className="font-mono">{formatINR(dailyMealInfo.total)}</strong>
+                              <strong className="font-mono">{formatPaiseAsINR(dailyMealInfo.totalPaise)}</strong>
                             </span>
                             <span className="font-bold">
                               {mealNeedsReceipt
-                                ? `> ${formatINR(claimsSettings.mealReceiptRequiredAbove)} → Receipt Mandatory`
-                                : `≤ ${formatINR(claimsSettings.mealReceiptRequiredAbove)} → Receipt Optional`}
+                                ? `> ${formatPaiseAsINR(mealReceiptRequiredAbovePaise)} → Receipt Mandatory`
+                                : `≤ ${formatPaiseAsINR(mealReceiptRequiredAbovePaise)} → Receipt Optional`}
                             </span>
                           </div>
                         )}
@@ -1207,20 +1240,20 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
             <div>
               <span className="text-[#667085] block text-[11px]">Total Claimed</span>
               <span className="text-lg font-extrabold text-[#123B66] font-mono">
-                {formatINR(evaluated.totalClaimed)}
+                {formatPaiseAsINR(evaluated.totalClaimedPaise)}
               </span>
             </div>
             <div className="h-8 w-px bg-[#E4EAF1]" />
             <div>
               <span className="text-[#667085] block text-[11px]">Personal Money</span>
               <span className="text-sm font-extrabold text-emerald-700 font-mono">
-                {formatINR(evaluated.personalClaimed)}
+                {formatPaiseAsINR(evaluated.personalClaimedPaise)}
               </span>
             </div>
             <div>
               <span className="text-[#667085] block text-[11px]">Company Advance</span>
               <span className="text-sm font-extrabold text-indigo-700 font-mono">
-                {formatINR(evaluated.advanceClaimed)}
+                {formatPaiseAsINR(evaluated.advanceClaimedPaise)}
               </span>
             </div>
             {evaluated.hasExcessClaims && (

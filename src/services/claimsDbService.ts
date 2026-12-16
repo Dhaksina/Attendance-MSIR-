@@ -1,13 +1,24 @@
 import {
   collection,
   doc,
+  documentId,
+  Firestore,
   getDoc,
   getDocs,
+  getDocsFromServer,
+  limit,
   onSnapshot,
+  orderBy,
+  Query,
   query,
+  QueryConstraint,
+  QueryDocumentSnapshot,
+  QuerySnapshot,
+  startAfter,
   where,
 } from 'firebase/firestore';
 import { getFirestoreDb } from '../lib/firebase';
+import { mergeQueryBucketsById } from '../utils/queryHelpers';
 import { UserRole } from '../types';
 import {
   ClaimAuditLog,
@@ -24,6 +35,8 @@ import {
   buildDefaultEntitlement,
   DEFAULT_COMPANY_ID,
 } from '../utils/claimsDefaults';
+import { fromPaise } from '../utils/claimsCurrency';
+import { readClaimAmountPaise, readOptionalClaimAmountPaise } from '../utils/claimsMoneyHelpers';
 
 export interface ClaimsAccessScope {
   companyId: string;
@@ -71,7 +84,38 @@ function getTargetManagerEmployeeIds(scope: ClaimsAccessScope): string[] {
   return out;
 }
 
-function chunkIds(ids: string[], size: number = 10): string[][] {
+export const CLAIMS_IN_CHUNK_SIZE = 3;
+export const CLAIMS_OPERATIONAL_PAGE_SIZE = 100;
+export const CLAIMS_HISTORICAL_PAGE_SIZE = 500;
+export const CLAIMS_REVISIONS_PAGE_SIZE = 50;
+
+export interface ClaimsPaginationStats {
+  pagesFetched: number;
+  totalDocsFetched: number;
+}
+
+export interface ClaimsQueryOptions {
+  dbOverride?: Firestore;
+  throwOnError?: boolean;
+  pageSize?: number;
+  maxPages?: number;
+  signal?: AbortSignal;
+  onStats?: (stats: ClaimsPaginationStats) => void;
+  startDate?: string;
+  endDate?: string;
+  startMonthKey?: string;
+  endMonthKey?: string;
+  recentMonthKey?: string;
+  rollingStartDate?: string;
+  onError?: (err: Error) => void;
+}
+
+export function getRecentClaimsMonthKey(monthsBack: number = 3, referenceDate: Date = new Date()): string {
+  const d = new Date(Date.UTC(referenceDate.getUTCFullYear(), referenceDate.getUTCMonth() - monthsBack, 1));
+  return d.toISOString().slice(0, 7);
+}
+
+export function chunkIds(ids: string[], size: number = CLAIMS_IN_CHUNK_SIZE): string[][] {
   const chunks: string[][] = [];
   for (let i = 0; i < ids.length; i += size) {
     chunks.push(ids.slice(i, i + size));
@@ -79,113 +123,168 @@ function chunkIds(ids: string[], size: number = 10): string[][] {
   return chunks;
 }
 
-async function fetchScopedCollection<T extends { id?: string }>(
+async function fetchPaginatedClaimsQuery<T extends { id?: string; companyId?: string }>(
+  colRef: ReturnType<typeof collection>,
+  constraints: QueryConstraint[],
+  options?: {
+    fromServer?: boolean;
+    pageSize?: number;
+    maxPages?: number;
+    signal?: AbortSignal;
+  }
+): Promise<{ items: T[]; pagesFetched: number; totalDocsFetched: number }> {
+  const runGet = options?.fromServer ? getDocsFromServer : getDocs;
+  const pageSize =
+    typeof options?.pageSize === 'number' && options.pageSize > 0
+      ? Math.floor(options.pageSize)
+      : CLAIMS_HISTORICAL_PAGE_SIZE;
+  const maxPages =
+    typeof options?.maxPages === 'number' && options.maxPages > 0
+      ? Math.floor(options.maxPages)
+      : Number.POSITIVE_INFINITY;
+
+  const items: T[] = [];
+  let lastDoc: QueryDocumentSnapshot | null = null;
+  let pagesFetched = 0;
+  let totalDocsFetched = 0;
+
+  while (pagesFetched < maxPages) {
+    if (options?.signal?.aborted) {
+      throw new DOMException('Claims query cancelled', 'AbortError');
+    }
+    const q: Query = lastDoc
+      ? query(colRef, ...constraints, startAfter(lastDoc), limit(pageSize))
+      : query(colRef, ...constraints, limit(pageSize));
+    const snap: QuerySnapshot = await runGet(q);
+    pagesFetched += 1;
+    totalDocsFetched += snap.docs.length;
+    if (options?.signal?.aborted) {
+      throw new DOMException('Claims query cancelled', 'AbortError');
+    }
+    for (const d of snap.docs) {
+      items.push({ id: d.id, ...(d.data() as T) });
+    }
+    if (snap.empty || snap.docs.length < pageSize) {
+      break;
+    }
+    lastDoc = snap.docs[snap.docs.length - 1];
+  }
+
+  return { items, pagesFetched, totalDocsFetched };
+}
+
+function buildRoleScopedQuerySpecs(
+  colRef: ReturnType<typeof collection>,
+  scope: ClaimsAccessScope,
+  extraConstraints: QueryConstraint[],
+  includeManagerIdField: boolean,
+  keyPrefix: string
+): Array<{ key: string; constraints: QueryConstraint[] }> {
+  if (scope.role === 'admin') {
+    return [{ key: `${keyPrefix}_admin`, constraints: extraConstraints }];
+  }
+  if (scope.role === 'manager') {
+    const targetIds = getTargetManagerEmployeeIds(scope);
+    const idChunks = chunkIds(targetIds, CLAIMS_IN_CHUNK_SIZE);
+    const specs: Array<{ key: string; constraints: QueryConstraint[] }> = idChunks.map((chunk, idx) => ({
+      key: `${keyPrefix}_chunk_${idx}`,
+      constraints: [where('employeeId', 'in', chunk), ...extraConstraints],
+    }));
+    if (includeManagerIdField) {
+      specs.push({
+        key: `${keyPrefix}_mgr`,
+        constraints: [where('managerEmployeeId', '==', scope.employeeId), ...extraConstraints],
+      });
+    }
+    return specs;
+  }
+  return [
+    {
+      key: `${keyPrefix}_self`,
+      constraints: [where('employeeId', '==', scope.employeeId), ...extraConstraints],
+    },
+  ];
+}
+
+async function fetchScopedCollection<T extends { id?: string; companyId?: string }>(
   collectionName: string,
   scope: ClaimsAccessScope,
-  includeManagerIdField: boolean = false
+  includeManagerIdField: boolean = false,
+  constraintSets: Array<{ key: string; constraints: QueryConstraint[] }> = [{ key: 'all', constraints: [orderBy(documentId(), 'asc')] }],
+  options?: ClaimsQueryOptions
 ): Promise<T[]> {
-  const firestore = getFirestoreDb();
+  const firestore = options?.dbOverride || getFirestoreDb();
   if (!firestore || !scope.companyId || !scope.employeeId) return [];
   const colRef = collection(firestore, 'companies', scope.companyId, collectionName);
 
-  if (scope.role === 'admin') {
-    const snap = await getDocs(colRef);
-    return snap.docs.map((d) => ({ id: d.id, ...d.data() } as T));
-  }
+  const allSpecs = constraintSets.flatMap((set) =>
+    buildRoleScopedQuerySpecs(colRef, scope, set.constraints, includeManagerIdField, set.key)
+  );
 
-  if (scope.role === 'manager') {
-    const targetIds = getTargetManagerEmployeeIds(scope);
-    const idChunks = chunkIds(targetIds, 10);
-    const queries = idChunks.map((chunk) =>
-      getDocs(query(colRef, where('employeeId', 'in', chunk)))
-    );
-    if (includeManagerIdField) {
-      queries.push(getDocs(query(colRef, where('managerEmployeeId', '==', scope.employeeId))));
-    }
-    const snaps = await Promise.all(queries);
-    const merged = new Map<string, T>();
-    snaps.forEach((snap) =>
-      snap.docs.forEach((d) => merged.set(d.id, { id: d.id, ...d.data() } as T))
-    );
-    return Array.from(merged.values());
-  }
+  let totalPages = 0;
+  let totalDocs = 0;
+  const results = await Promise.all(
+    allSpecs.map(async (spec) => {
+      const res = await fetchPaginatedClaimsQuery<T>(colRef, spec.constraints, {
+        fromServer: Boolean(options?.throwOnError),
+        pageSize: options?.pageSize,
+        maxPages: options?.maxPages,
+        signal: options?.signal,
+      });
+      totalPages += res.pagesFetched;
+      totalDocs += res.totalDocsFetched;
+      return { key: spec.key, items: res.items };
+    })
+  );
 
-  const snap = await getDocs(query(colRef, where('employeeId', '==', scope.employeeId)));
-  return snap.docs.map((d) => ({ id: d.id, ...d.data() } as T));
+  options?.onStats?.({ pagesFetched: totalPages, totalDocsFetched: totalDocs });
+  const buckets: Record<string, T[]> = {};
+  results.forEach((r) => {
+    buckets[r.key] = r.items;
+  });
+  return mergeQueryBucketsById<T>(buckets, { companyId: scope.companyId });
 }
 
-function subscribeScopedCollection<T extends { id?: string }>(
+function subscribeScopedCollection<T extends { id?: string; companyId?: string }>(
   collectionName: string,
   scope: ClaimsAccessScope,
   callback: (items: T[]) => void,
-  includeManagerIdField: boolean = false
+  includeManagerIdField: boolean = false,
+  constraintSets: Array<{ key: string; constraints: QueryConstraint[] }> = [{ key: 'all', constraints: [] }],
+  options?: ClaimsQueryOptions
 ): () => void {
-  const firestore = getFirestoreDb();
+  const firestore = options?.dbOverride || getFirestoreDb();
   if (!firestore || !scope.companyId || !scope.employeeId) return () => {};
   const colRef = collection(firestore, 'companies', scope.companyId, collectionName);
 
-  if (scope.role === 'admin') {
-    return onSnapshot(
-      colRef,
-      (snap) => callback(snap.docs.map((d) => ({ id: d.id, ...d.data() } as T))),
-      (err) => console.warn(`Scoped ${collectionName} listener error:`, err)
-    );
-  }
-
-  if (scope.role === 'manager') {
-    const targetIds = getTargetManagerEmployeeIds(scope);
-    const idChunks = chunkIds(targetIds, 10);
-    const buckets = new Map<string, Map<string, T>>();
-
-    const emit = () => {
-      const combined = new Map<string, T>();
-      buckets.forEach((bucket) => bucket.forEach((val, id) => combined.set(id, val)));
-      callback(Array.from(combined.values()));
-    };
-
-    const unsubs: Array<() => void> = [];
-    idChunks.forEach((chunk, idx) => {
-      const key = `chunk_${idx}`;
-      buckets.set(key, new Map());
-      unsubs.push(
-        onSnapshot(
-          query(colRef, where('employeeId', 'in', chunk)),
-          (snap) => {
-            const m = new Map<string, T>();
-            snap.docs.forEach((d) => m.set(d.id, { id: d.id, ...d.data() } as T));
-            buckets.set(key, m);
-            emit();
-          },
-          (err) => console.warn(`Scoped manager ${collectionName} listener error:`, err)
-        )
-      );
-    });
-
-    if (includeManagerIdField) {
-      const mgrKey = 'mgr_field';
-      buckets.set(mgrKey, new Map());
-      unsubs.push(
-        onSnapshot(
-          query(colRef, where('managerEmployeeId', '==', scope.employeeId)),
-          (snap) => {
-            const m = new Map<string, T>();
-            snap.docs.forEach((d) => m.set(d.id, { id: d.id, ...d.data() } as T));
-            buckets.set(mgrKey, m);
-            emit();
-          },
-          (err) => console.warn(`Scoped manager-id ${collectionName} listener error:`, err)
-        )
-      );
-    }
-
-    return () => unsubs.forEach((u) => u());
-  }
-
-  return onSnapshot(
-    query(colRef, where('employeeId', '==', scope.employeeId)),
-    (snap) => callback(snap.docs.map((d) => ({ id: d.id, ...d.data() } as T))),
-    (err) => console.warn(`Scoped employee ${collectionName} listener error:`, err)
+  const allSpecs = constraintSets.flatMap((set) =>
+    buildRoleScopedQuerySpecs(colRef, scope, set.constraints, includeManagerIdField, set.key)
   );
+  const buckets: Record<string, T[]> = {};
+  let unsubscribed = false;
+
+  const unsubs = allSpecs.map((spec) => {
+    const q = spec.constraints.length ? query(colRef, ...spec.constraints) : colRef;
+    return onSnapshot(
+      q,
+      (snap) => {
+        if (unsubscribed) return;
+        buckets[spec.key] = snap.docs.map((d) => ({ id: d.id, ...(d.data() as T) }));
+        callback(mergeQueryBucketsById<T>(buckets, { companyId: scope.companyId }));
+      },
+      (err) => {
+        console.warn(`Scoped ${collectionName} (${spec.key}) listener error:`, err);
+        if (!unsubscribed && options?.onError) {
+          options.onError(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    );
+  });
+
+  return () => {
+    unsubscribed = true;
+    unsubs.forEach((u) => u());
+  };
 }
 
 function parseEntitlementDoc(companyId: string, data: Record<string, any> | undefined): CompanyEntitlement {
@@ -253,18 +352,82 @@ export const claimsDbService = {
   ): CompanyClaimsSettings {
     const defaults = buildDefaultClaimsSettings(companyId);
     if (!raw) return defaults;
+
+    const ownBikeRatePerKmPaise =
+      readOptionalClaimAmountPaise(raw, 'ownBikeRatePerKmPaise', 'ownBikeRatePerKm') ??
+      Math.round(defaults.ownBikeRatePerKm * 100);
+    const mealReceiptRequiredAbovePaise =
+      readOptionalClaimAmountPaise(raw, 'mealReceiptRequiredAbovePaise', 'mealReceiptRequiredAbove') ??
+      Math.round(defaults.mealReceiptRequiredAbove * 100);
+
+    const categories = (Array.isArray(raw.categories) ? raw.categories : defaults.categories).map(
+      (cat) => {
+        const localCapPaise = readOptionalClaimAmountPaise(cat, 'localCapPaise', 'localCap');
+        const outstationCapPaise = readOptionalClaimAmountPaise(cat, 'outstationCapPaise', 'outstationCap');
+        return {
+          ...cat,
+          localCap: localCapPaise !== undefined ? fromPaise(localCapPaise) : cat.localCap ?? null,
+          ...(localCapPaise !== undefined ? { localCapPaise } : {}),
+          outstationCap:
+            outstationCapPaise !== undefined ? fromPaise(outstationCapPaise) : cat.outstationCap ?? null,
+          ...(outstationCapPaise !== undefined ? { outstationCapPaise } : {}),
+        };
+      }
+    );
+
+    const designationCaps = (
+      Array.isArray(raw.designationCaps) ? raw.designationCaps : defaults.designationCaps
+    ).map((cap) => {
+      const mealLocalDailyCapPaise = readClaimAmountPaise(cap, 'mealLocalDailyCapPaise', 'mealLocalDailyCap');
+      const mealOutstationDailyCapPaise = readClaimAmountPaise(
+        cap,
+        'mealOutstationDailyCapPaise',
+        'mealOutstationDailyCap'
+      );
+      const lodgeLocalDailyCapPaise = readClaimAmountPaise(cap, 'lodgeLocalDailyCapPaise', 'lodgeLocalDailyCap');
+      const lodgeOutstationDailyCapPaise = readClaimAmountPaise(
+        cap,
+        'lodgeOutstationDailyCapPaise',
+        'lodgeOutstationDailyCap'
+      );
+      return {
+        ...cap,
+        mealLocalDailyCap: fromPaise(mealLocalDailyCapPaise),
+        ...(cap.mealLocalDailyCapPaise !== undefined ? { mealLocalDailyCapPaise } : {}),
+        mealOutstationDailyCap: fromPaise(mealOutstationDailyCapPaise),
+        ...(cap.mealOutstationDailyCapPaise !== undefined ? { mealOutstationDailyCapPaise } : {}),
+        lodgeLocalDailyCap: fromPaise(lodgeLocalDailyCapPaise),
+        ...(cap.lodgeLocalDailyCapPaise !== undefined ? { lodgeLocalDailyCapPaise } : {}),
+        lodgeOutstationDailyCap: fromPaise(lodgeOutstationDailyCapPaise),
+        ...(cap.lodgeOutstationDailyCapPaise !== undefined ? { lodgeOutstationDailyCapPaise } : {}),
+      };
+    });
+
+    const employeeSiteAllowance: CompanyClaimsSettings['employeeSiteAllowance'] = {};
+    const rawSiteAllow =
+      raw.employeeSiteAllowance && typeof raw.employeeSiteAllowance === 'object'
+        ? raw.employeeSiteAllowance
+        : defaults.employeeSiteAllowance;
+    Object.entries(rawSiteAllow || {}).forEach(([empId, cfg]) => {
+      const dailyRatePaise = readClaimAmountPaise(cfg, 'dailyRatePaise', 'dailyRate');
+      employeeSiteAllowance[empId] = {
+        ...cfg,
+        dailyRate: fromPaise(dailyRatePaise),
+        ...(cfg.dailyRatePaise !== undefined ? { dailyRatePaise } : {}),
+      };
+    });
+
     return {
       ...defaults,
       ...raw,
       companyId,
-      categories: Array.isArray(raw.categories) ? raw.categories : defaults.categories,
-      designationCaps: Array.isArray(raw.designationCaps)
-        ? raw.designationCaps
-        : defaults.designationCaps,
-      employeeSiteAllowance:
-        raw.employeeSiteAllowance && typeof raw.employeeSiteAllowance === 'object'
-          ? raw.employeeSiteAllowance
-          : defaults.employeeSiteAllowance,
+      ownBikeRatePerKm: fromPaise(ownBikeRatePerKmPaise),
+      ...(raw.ownBikeRatePerKmPaise !== undefined ? { ownBikeRatePerKmPaise } : {}),
+      mealReceiptRequiredAbove: fromPaise(mealReceiptRequiredAbovePaise),
+      ...(raw.mealReceiptRequiredAbovePaise !== undefined ? { mealReceiptRequiredAbovePaise } : {}),
+      categories,
+      designationCaps,
+      employeeSiteAllowance,
       lateSubmissionExceptions: Array.isArray(raw.lateSubmissionExceptions)
         ? raw.lateSubmissionExceptions
         : defaults.lateSubmissionExceptions,
@@ -307,71 +470,236 @@ export const claimsDbService = {
   },
 
   // -------------------------------------------------------------
-  // ROLE-SCOPED READS & SUBSCRIPTIONS (CLM-02 & CLM-06)
+  // ROLE-SCOPED READS & SUBSCRIPTIONS (CLM-02, CLM-06 & S2.4)
   // -------------------------------------------------------------
-  getClaims(scope: ClaimsAccessScope): Promise<MonthlyClaim[]> {
-    return fetchScopedCollection<MonthlyClaim>('claims', scope, true);
+  getClaims(scope: ClaimsAccessScope, options?: ClaimsQueryOptions): Promise<MonthlyClaim[]> {
+    const constraints: QueryConstraint[] = [];
+    if (options?.startMonthKey) constraints.push(where('claimMonthKey', '>=', options.startMonthKey));
+    if (options?.endMonthKey) constraints.push(where('claimMonthKey', '<=', options.endMonthKey));
+    if (options?.startMonthKey || options?.endMonthKey) {
+      constraints.push(orderBy('claimMonthKey', 'asc'));
+    }
+    constraints.push(orderBy(documentId(), 'asc'));
+    return fetchScopedCollection<MonthlyClaim>(
+      'claims',
+      scope,
+      true,
+      [{ key: 'claims_hist', constraints }],
+      options
+    );
   },
 
   subscribeToClaims(
     scope: ClaimsAccessScope,
-    callback: (claims: MonthlyClaim[]) => void
+    callback: (claims: MonthlyClaim[]) => void,
+    options?: ClaimsQueryOptions
   ): () => void {
-    return subscribeScopedCollection<MonthlyClaim>('claims', scope, callback, true);
-  },
-
-  async getClaimRevisions(scope: ClaimsAccessScope, claimId: string): Promise<ClaimRevision[]> {
-    const firestore = getFirestoreDb();
-    if (!firestore || !scope.companyId || !claimId) return [];
-    const snap = await getDocs(
-      collection(firestore, 'companies', scope.companyId, 'claims', claimId, 'revisions')
+    const recentMonthKey = options?.recentMonthKey || getRecentClaimsMonthKey(3);
+    return subscribeScopedCollection<MonthlyClaim>(
+      'claims',
+      scope,
+      callback,
+      true,
+      [
+        { key: 'claims_recent', constraints: [where('claimMonthKey', '>=', recentMonthKey)] },
+        { key: 'claims_pending', constraints: [where('status', '==', 'Pending')] },
+        { key: 'claims_mgr_approved', constraints: [where('status', '==', 'Manager Approved')] },
+        { key: 'claims_approved_unpaid', constraints: [where('status', '==', 'Approved')] },
+        { key: 'claims_returned', constraints: [where('status', '==', 'Returned')] },
+      ],
+      options
     );
-    return snap.docs
-      .map((d) => d.data() as ClaimRevision)
-      .sort((a, b) => (b.version || 0) - (a.version || 0));
   },
 
-  async getClaimAuditLogs(scope: ClaimsAccessScope, claimId: string): Promise<ClaimAuditLog[]> {
-    const firestore = getFirestoreDb();
+  async getClaimRevisions(
+    scope: ClaimsAccessScope,
+    claimId: string,
+    options?: ClaimsQueryOptions
+  ): Promise<ClaimRevision[]> {
+    const firestore = options?.dbOverride || getFirestoreDb();
     if (!firestore || !scope.companyId || !claimId) return [];
-    const snap = await getDocs(
-      collection(firestore, 'companies', scope.companyId, 'claims', claimId, 'audit_logs')
+    const colRef = collection(firestore, 'companies', scope.companyId, 'claims', claimId, 'revisions');
+    const res = await fetchPaginatedClaimsQuery<ClaimRevision>(
+      colRef,
+      [orderBy('version', 'desc'), orderBy(documentId(), 'asc')],
+      {
+        fromServer: Boolean(options?.throwOnError),
+        pageSize: options?.pageSize ?? CLAIMS_REVISIONS_PAGE_SIZE,
+        maxPages: options?.maxPages,
+        signal: options?.signal,
+      }
     );
-    return snap.docs
-      .map((d) => d.data() as ClaimAuditLog)
-      .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+    options?.onStats?.({ pagesFetched: res.pagesFetched, totalDocsFetched: res.totalDocsFetched });
+    return mergeQueryBucketsById<ClaimRevision>(
+      { rev: res.items },
+      {
+        companyId: scope.companyId,
+        sortFn: (a, b) => (b.version || 0) - (a.version || 0),
+      }
+    );
   },
 
-  getAdvances(scope: ClaimsAccessScope): Promise<SiteAdvance[]> {
-    return fetchScopedCollection<SiteAdvance>('advances', scope, true);
+  async getClaimAuditLogs(
+    scope: ClaimsAccessScope,
+    claimId: string,
+    options?: ClaimsQueryOptions
+  ): Promise<ClaimAuditLog[]> {
+    const firestore = options?.dbOverride || getFirestoreDb();
+    if (!firestore || !scope.companyId || !claimId) return [];
+    const colRef = collection(firestore, 'companies', scope.companyId, 'claims', claimId, 'audit_logs');
+    const res = await fetchPaginatedClaimsQuery<ClaimAuditLog>(
+      colRef,
+      [orderBy('timestamp', 'desc'), orderBy(documentId(), 'asc')],
+      {
+        fromServer: Boolean(options?.throwOnError),
+        pageSize: options?.pageSize ?? CLAIMS_OPERATIONAL_PAGE_SIZE,
+        maxPages: options?.maxPages,
+        signal: options?.signal,
+      }
+    );
+    options?.onStats?.({ pagesFetched: res.pagesFetched, totalDocsFetched: res.totalDocsFetched });
+    return mergeQueryBucketsById<ClaimAuditLog>(
+      { audit: res.items },
+      {
+        companyId: scope.companyId,
+        sortFn: (a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''),
+      }
+    );
+  },
+
+  getOperationalAdvances(
+    scope: ClaimsAccessScope,
+    options?: ClaimsQueryOptions
+  ): Promise<SiteAdvance[]> {
+    const rollingStart =
+      options?.rollingStartDate ||
+      new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    return fetchScopedCollection<SiteAdvance>(
+      'advances',
+      scope,
+      true,
+      [
+        { key: 'adv_active', constraints: [where('settlementStatus', '==', 'Active')] },
+        { key: 'adv_partial', constraints: [where('settlementStatus', '==', 'Partially Settled')] },
+        {
+          key: 'adv_recent',
+          constraints: [
+            where('issuedDate', '>=', rollingStart),
+            orderBy('issuedDate', 'desc'),
+            orderBy(documentId(), 'asc'),
+          ],
+        },
+      ],
+      options
+    );
+  },
+
+  getAdvances(scope: ClaimsAccessScope, options?: ClaimsQueryOptions): Promise<SiteAdvance[]> {
+    const constraints: QueryConstraint[] = [];
+    if (options?.startDate) constraints.push(where('issuedDate', '>=', options.startDate));
+    if (options?.endDate) constraints.push(where('issuedDate', '<=', options.endDate));
+    constraints.push(orderBy('issuedDate', 'desc'), orderBy(documentId(), 'asc'));
+    return fetchScopedCollection<SiteAdvance>(
+      'advances',
+      scope,
+      true,
+      [{ key: 'adv_hist', constraints }],
+      options
+    );
   },
 
   subscribeToAdvances(
     scope: ClaimsAccessScope,
-    callback: (advances: SiteAdvance[]) => void
+    callback: (advances: SiteAdvance[]) => void,
+    options?: ClaimsQueryOptions
   ): () => void {
-    return subscribeScopedCollection<SiteAdvance>('advances', scope, callback, true);
+    return subscribeScopedCollection<SiteAdvance>('advances', scope, callback, true, undefined, options);
   },
 
-  getPayments(scope: ClaimsAccessScope): Promise<ClaimPayment[]> {
-    return fetchScopedCollection<ClaimPayment>('claim_payments', scope, true);
+  getOperationalPayments(
+    scope: ClaimsAccessScope,
+    options?: ClaimsQueryOptions
+  ): Promise<ClaimPayment[]> {
+    return fetchScopedCollection<ClaimPayment>(
+      'claim_payments',
+      scope,
+      true,
+      [{ key: 'pay_recent', constraints: [orderBy('paidAt', 'desc'), orderBy(documentId(), 'asc')] }],
+      {
+        ...options,
+        pageSize: options?.pageSize ?? CLAIMS_OPERATIONAL_PAGE_SIZE,
+        maxPages: options?.maxPages ?? 1,
+      }
+    );
+  },
+
+  getPayments(scope: ClaimsAccessScope, options?: ClaimsQueryOptions): Promise<ClaimPayment[]> {
+    const constraints: QueryConstraint[] = [];
+    if (options?.startMonthKey) {
+      constraints.push(where('claimMonthKey', '>=', options.startMonthKey));
+      if (options?.endMonthKey) constraints.push(where('claimMonthKey', '<=', options.endMonthKey));
+      constraints.push(orderBy('claimMonthKey', 'desc'), orderBy(documentId(), 'asc'));
+    } else {
+      if (options?.startDate) constraints.push(where('paidAt', '>=', options.startDate));
+      if (options?.endDate) constraints.push(where('paidAt', '<=', options.endDate));
+      constraints.push(orderBy('paidAt', 'desc'), orderBy(documentId(), 'asc'));
+    }
+    return fetchScopedCollection<ClaimPayment>(
+      'claim_payments',
+      scope,
+      true,
+      [{ key: 'pay_hist', constraints }],
+      options
+    );
   },
 
   subscribeToPayments(
     scope: ClaimsAccessScope,
-    callback: (payments: ClaimPayment[]) => void
+    callback: (payments: ClaimPayment[]) => void,
+    options?: ClaimsQueryOptions
   ): () => void {
-    return subscribeScopedCollection<ClaimPayment>('claim_payments', scope, callback, true);
+    return subscribeScopedCollection<ClaimPayment>('claim_payments', scope, callback, true, undefined, options);
   },
 
-  getSiteAllowanceRuns(scope: ClaimsAccessScope): Promise<SiteAllowanceRun[]> {
-    return fetchScopedCollection<SiteAllowanceRun>('site_allowance_runs', scope, true);
+  getOperationalSiteAllowanceRuns(
+    scope: ClaimsAccessScope,
+    options?: ClaimsQueryOptions
+  ): Promise<SiteAllowanceRun[]> {
+    return fetchScopedCollection<SiteAllowanceRun>(
+      'site_allowance_runs',
+      scope,
+      true,
+      [{ key: 'sa_recent', constraints: [orderBy('claimMonthKey', 'desc'), orderBy(documentId(), 'asc')] }],
+      {
+        ...options,
+        pageSize: options?.pageSize ?? CLAIMS_OPERATIONAL_PAGE_SIZE,
+        maxPages: options?.maxPages ?? 1,
+      }
+    );
+  },
+
+  getSiteAllowanceRuns(
+    scope: ClaimsAccessScope,
+    options?: ClaimsQueryOptions
+  ): Promise<SiteAllowanceRun[]> {
+    const constraints: QueryConstraint[] = [];
+    if (options?.startMonthKey) constraints.push(where('claimMonthKey', '>=', options.startMonthKey));
+    if (options?.endMonthKey) constraints.push(where('claimMonthKey', '<=', options.endMonthKey));
+    constraints.push(orderBy('claimMonthKey', 'desc'), orderBy(documentId(), 'asc'));
+    return fetchScopedCollection<SiteAllowanceRun>(
+      'site_allowance_runs',
+      scope,
+      true,
+      [{ key: 'sa_hist', constraints }],
+      options
+    );
   },
 
   subscribeToSiteAllowanceRuns(
     scope: ClaimsAccessScope,
-    callback: (runs: SiteAllowanceRun[]) => void
+    callback: (runs: SiteAllowanceRun[]) => void,
+    options?: ClaimsQueryOptions
   ): () => void {
-    return subscribeScopedCollection<SiteAllowanceRun>('site_allowance_runs', scope, callback, true);
+    return subscribeScopedCollection<SiteAllowanceRun>('site_allowance_runs', scope, callback, true, undefined, options);
   },
 };

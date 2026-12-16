@@ -6,28 +6,30 @@ import {
 } from '../types';
 import {
   formatIsoDate,
+  getCompanyNowParts,
   getDaysInMonthUtc,
-  getIstDateString,
   getIstNow,
   getWeekdayFromIso,
-  isWeekendIso,
   normalizeToIsoDateString,
 } from './dateUtils';
 import {
   AttendanceCalendarPolicyConfig,
-  computeWorkedMinutes,
   DEFAULT_COMPANY_HOLIDAYS,
   formatMinutesToHoursText,
 } from './monthlyAttendanceReport';
+import { resolveDailyAttendanceStatus } from './attendanceStatusEngine';
 
 export type CalendarDisplayStatus =
   | 'Present'
   | 'Absent'
+  | 'Not Marked'
+  | 'Regularization Pending'
   | 'Half Day Leave'
   | 'Leave'
   | 'Weekend'
   | 'Holiday'
-  | 'Upcoming';
+  | 'Upcoming'
+  | 'Not Applicable';
 
 export interface CalendarDayCell {
   day: number;
@@ -55,6 +57,8 @@ export interface EmployeeMonthCalendarSummary {
   presentDays: number;
   workedOffDays: number;
   absentDays: number;
+  notMarkedDays: number;
+  regularizationPendingDays: number;
   halfDayLeaves: number;
   holidaysAndWeekends: number;
   totalWorkingMinutes: number;
@@ -76,35 +80,32 @@ export const computeEmployeeMonthCalendar = (
   const daysInMonth = getDaysInMonthUtc(year, month);
   const firstDayOfWeek = getWeekdayFromIso(formatIsoDate(year, month, 1));
   const empIdLower = (employee.employeeId || '').trim().toLowerCase();
-  const todayIso = getIstDateString(today);
-  const joiningIso = normalizeToIsoDateString(employee.joiningDate);
-  const relievingIso = normalizeToIsoDateString(employee.relievingDate);
-  const empTodayIso = normalizeToIsoDateString(employee.todayDate);
+  const nowParts = getCompanyNowParts(calendarPolicy?.timezone, today);
+  const todayIso = nowParts.dateStr;
   const configuredHolidays = calendarPolicy?.holidays ?? DEFAULT_COMPANY_HOLIDAYS;
   const configuredWeeklyOffs = calendarPolicy?.weeklyOffDays ?? [0, 6];
+
+  const policy = {
+    shiftStart: calendarPolicy?.shiftStart || '09:00',
+    shiftEnd: calendarPolicy?.shiftEnd || '17:30',
+    gracePeriodMinutes: calendarPolicy?.gracePeriodMinutes ?? 10,
+    absenceProcessingDelayMinutes: calendarPolicy?.absenceProcessingDelayMinutes ?? 30,
+    attendanceGoLiveDate: calendarPolicy?.attendanceGoLiveDate ?? null,
+    attendanceCycleStartDay: calendarPolicy?.attendanceCycleStartDay ?? 1,
+    timezone: calendarPolicy?.timezone || 'Asia/Kolkata',
+    weeklyOffDays: configuredWeeklyOffs,
+    holidays: configuredHolidays,
+    policyVersions: calendarPolicy?.policyVersions,
+  };
 
   const empHistory = attendanceHistory.filter(
     (h) => Boolean(h.employeeId) && h.employeeId!.trim().toLowerCase() === empIdLower
   );
-
-  // Only Approved leaves affect attendance status (Pending leaves never override holidays/weekends/working status)
-  const empApprovedLeaves = leaveRequests.filter(
-    (l) =>
-      Boolean(l.employeeId) &&
-      l.employeeId!.trim().toLowerCase() === empIdLower &&
-      l.status === 'Approved'
+  const empLeaves = leaveRequests.filter(
+    (l) => Boolean(l.employeeId) && l.employeeId!.trim().toLowerCase() === empIdLower
   );
-  const empPendingLeaves = leaveRequests.filter(
-    (l) =>
-      Boolean(l.employeeId) &&
-      l.employeeId!.trim().toLowerCase() === empIdLower &&
-      l.status === 'Pending'
-  );
-  const empApprovedRegs = regularizationRequests.filter(
-    (r) =>
-      Boolean(r.employeeId) &&
-      r.employeeId!.trim().toLowerCase() === empIdLower &&
-      r.status === 'Approved'
+  const empRegs = regularizationRequests.filter(
+    (r) => Boolean(r.employeeId) && r.employeeId!.trim().toLowerCase() === empIdLower
   );
 
   const cells: CalendarDayCell[] = [];
@@ -112,6 +113,8 @@ export const computeEmployeeMonthCalendar = (
   let presentDays = 0;
   let workedOffDays = 0;
   let absentDays = 0;
+  let notMarkedDays = 0;
+  let regularizationPendingDays = 0;
   let halfDayLeaves = 0;
   let holidaysAndWeekends = 0;
   let totalWorkingMinutes = 0;
@@ -120,192 +123,91 @@ export const computeEmployeeMonthCalendar = (
     const dateStr = formatIsoDate(year, month, day);
     const weekday = getWeekdayFromIso(dateStr);
     const dayName = DAY_NAMES[weekday] || 'Day';
-    const isWeekend = isWeekendIso(dateStr, configuredWeeklyOffs);
-    const holidayMatch = configuredHolidays.find((h) => h.date === dateStr);
     const isToday = dateStr === todayIso;
-    const isFuture = dateStr > todayIso;
-    const isPreJoining = Boolean(joiningIso && dateStr < joiningIso);
-    const isPostRelieving = Boolean(relievingIso && dateStr > relievingIso);
 
     const hist = empHistory.find((h) => normalizeToIsoDateString(h.date) === dateStr);
-    const approvedReg = empApprovedRegs.find(
-      (r) => normalizeToIsoDateString(r.date) === dateStr
-    );
-    const approvedLeave = empApprovedLeaves.find((l) => {
+    const leavesForDate = empLeaves.filter((l) => {
       const f = normalizeToIsoDateString(l.fromDate);
       const t = normalizeToIsoDateString(l.toDate) || f;
       return Boolean(f && dateStr >= f && dateStr <= t);
     });
-    const pendingLeave = empPendingLeaves.find((l) => {
-      const f = normalizeToIsoDateString(l.fromDate);
-      const t = normalizeToIsoDateString(l.toDate) || f;
-      return Boolean(f && dateStr >= f && dateStr <= t);
+    const regsForDate = empRegs.filter((r) => normalizeToIsoDateString(r.date) === dateStr);
+
+    const resolved = resolveDailyAttendanceStatus({
+      employee,
+      dateStr,
+      nowIst: { dateStr: nowParts.dateStr, minutesSinceMidnight: nowParts.hour * 60 + nowParts.minute },
+      policy,
+      attendanceRecord: hist || null,
+      leavesForDate,
+      regularizationsForDate: regsForDate,
     });
 
     let status: CalendarDisplayStatus = 'Upcoming';
     let subLabel: string | undefined;
-    let checkIn: string | null = hist?.checkIn || null;
-    let checkOut: string | null = hist?.checkOut || null;
     let workingHours: string | undefined =
-      hist?.workingHours && hist.workingHours !== '-' ? hist.workingHours : undefined;
-    let location: string | undefined = hist?.location;
-    let mapsUrl: string | undefined = hist?.mapsUrl;
-    let note: string | undefined = hist?.note;
-    let workedOnOffDay = false;
+      resolved.workingMinutes > 0 ? formatMinutesToHoursText(resolved.workingMinutes) : undefined;
+    let location: string | undefined = hist?.location || (isToday ? employee.todayLocation : undefined);
+    let mapsUrl: string | undefined = hist?.mapsUrl || (isToday ? employee.todayMapsUrl : undefined);
+    const workedOnOffDay = resolved.isWorkedOffDay;
 
-    const applyOffDayPunch = (offLabel: string) => {
-      if (hist && hist.status !== 'Absent' && hist.status !== 'Leave') {
-        const workedMin = computeWorkedMinutes(hist.checkIn, hist.checkOut, hist.workingMinutes);
-        if (hist.checkIn || hist.checkOut || workedMin > 0) {
-          workedOnOffDay = true;
-          const hrsText = workedMin > 0 ? formatMinutesToHoursText(workedMin) : undefined;
-          workingHours = hrsText;
-          subLabel = hrsText ? `Worked • ${hrsText}` : 'Worked (Open)';
-          note = `${offLabel} (Worked: ${hist.checkIn || '-'} - ${hist.checkOut || 'Open'})`;
-          if (!isFuture) {
-            workedOffDays += 1;
-            totalWorkingMinutes += workedMin;
-          }
-        }
-      }
-    };
-
-    // 1. Pre-joining & Post-relieving dates are never counted in working/holiday/weekend/absent KPIs
-    if (isPreJoining) {
-      status = 'Upcoming';
-      subLabel = 'Pre-Joining';
-      note = `Joined on ${joiningIso}`;
-    } else if (isPostRelieving) {
-      status = 'Upcoming';
-      subLabel = 'Post-Relieving';
-      note = `Relieved on ${relievingIso}`;
-    } else if (holidayMatch) {
-      // 2. Official Holidays always take precedence over leave spans (while surfacing worked punches)
-      status = 'Holiday';
-      subLabel = holidayMatch.name;
-      note = `Official Holiday: ${holidayMatch.name}`;
-      applyOffDayPunch(`Official Holiday: ${holidayMatch.name}`);
-      if (!isFuture) holidaysAndWeekends += 1;
-    } else if (isWeekend) {
-      // 3. Weekly Offs always take precedence over leave spans (while surfacing worked punches)
-      status = 'Weekend';
-      subLabel = 'Weekend';
-      note = 'Weekly Off';
-      applyOffDayPunch('Weekly Off');
-      if (!isFuture) holidaysAndWeekends += 1;
-    } else if (isFuture) {
-      // 4. Future scheduled working days (exclude from past absent/working totals)
-      if (approvedLeave && approvedLeave.category !== 'Permission') {
-        const isHalf =
-          approvedLeave.leaveType.toLowerCase().includes('half day') || approvedLeave.days === 0.5;
-        status = isHalf ? 'Half Day Leave' : 'Leave';
-        subLabel = approvedLeave.leaveType;
-        note = `Approved Leave: ${approvedLeave.reason}`;
+    if (resolved.status === 'Not Applicable') {
+      status = 'Not Applicable';
+      subLabel = resolved.notes.includes('Go-Live')
+        ? 'Pre-Go-Live'
+        : resolved.notes.includes('joining')
+          ? 'Pre-Joining'
+          : 'Post-Relieving';
+    } else if (resolved.isFuture) {
+      if (resolved.status === 'Leave') {
+        status = 'Leave';
+        subLabel = resolved.leaveType;
+      } else if (resolved.status === 'Holiday') {
+        status = 'Holiday';
+        subLabel = resolved.holidayName || 'Holiday';
+      } else if (resolved.status === 'Weekly Off') {
+        status = 'Weekend';
+        subLabel = 'Weekend';
       } else {
         status = 'Upcoming';
-        note = pendingLeave
-          ? `Upcoming (Pending Leave: ${pendingLeave.leaveType})`
-          : 'Upcoming scheduled working day';
+      }
+    } else if (resolved.isHoliday || resolved.isWeekend) {
+      status = resolved.isHoliday ? 'Holiday' : 'Weekend';
+      subLabel = resolved.isHoliday ? resolved.holidayName || 'Holiday' : 'Weekend';
+      holidaysAndWeekends += 1;
+      if (resolved.isWorkedOffDay) {
+        workedOffDays += 1;
+        totalWorkingMinutes += resolved.workingMinutes;
+        subLabel = workingHours ? `Worked • ${workingHours}` : 'Worked (Open)';
       }
     } else {
-      // 5. Elapsed working day (past or today)
       totalWorkingDays += 1;
-
-      const hasVerifiedToday =
-        isToday &&
-        empTodayIso === todayIso &&
-        Boolean(employee.todayStatus) &&
-        (employee.todayStatus as string) !== 'Not Checked In';
-
-      if (hist) {
-        const workedMin = computeWorkedMinutes(hist.checkIn, hist.checkOut, hist.workingMinutes);
-        if (workedMin > 0 && hist.status !== 'Absent' && hist.status !== 'Leave') {
-          totalWorkingMinutes += workedMin;
-          workingHours = formatMinutesToHoursText(workedMin);
-        }
-        if (
-          hist.status === 'Half Day Leave' ||
-          hist.status === 'Half Day' ||
-          hist.status === 'Late'
-        ) {
-          status = 'Half Day Leave';
-          halfDayLeaves += 1;
-          subLabel = hist.checkOut ? workingHours : 'In Progress';
-        } else if (hist.status === 'Absent' && !approvedReg) {
-          status = 'Absent';
-          absentDays += 1;
-        } else if (hist.status === 'Leave') {
-          status = 'Leave';
-          subLabel = 'Approved Leave';
-        } else {
-          status = 'Present';
-          presentDays += 1;
-          subLabel = workingHours;
-        }
-      } else if (approvedReg) {
-        const regWorkedMin = computeWorkedMinutes(
-          approvedReg.requestedCheckIn,
-          approvedReg.requestedCheckOut
-        );
-        if (regWorkedMin > 0) totalWorkingMinutes += regWorkedMin;
+      if (resolved.status === 'Present') {
         status = 'Present';
         presentDays += 1;
-        checkIn = approvedReg.requestedCheckIn;
-        checkOut = approvedReg.requestedCheckOut;
-        subLabel = 'Regularized';
-        note = `Approved Regularization: ${approvedReg.reason}`;
-      } else if (hasVerifiedToday) {
-        const tStatus = employee.todayStatus;
-        checkIn = employee.todayCheckIn || null;
-        checkOut = employee.todayCheckOut || null;
-        location = employee.todayLocation;
-        mapsUrl = employee.todayMapsUrl;
-        const todayWorkedMin = computeWorkedMinutes(checkIn, checkOut);
-        if (todayWorkedMin > 0 && tStatus !== 'Leave') {
-          totalWorkingMinutes += todayWorkedMin;
-          workingHours = formatMinutesToHoursText(todayWorkedMin);
-        }
-
-        if (tStatus === 'Half Day Leave' || tStatus === 'Half Day' || tStatus === 'Late') {
-          status = 'Half Day Leave';
-          halfDayLeaves += 1;
-          subLabel = checkOut ? checkOut : 'In Progress';
-          note = 'Checked in after 09:10 AM grace cutoff • Marked as Half Day Leave';
-        } else if (tStatus === 'Leave') {
-          status = 'Leave';
-          subLabel = 'On Leave';
-        } else {
-          status = 'Present';
-          presentDays += 1;
-          subLabel = checkOut ? checkOut : 'In Progress';
-        }
-      } else if (approvedLeave) {
-        if (approvedLeave.category === 'Permission') {
-          status = 'Absent';
-          absentDays += 1;
-          subLabel = 'Permission (No punch)';
-          note = `Approved permission (${approvedLeave.permissionTime || ''}) without attendance punch`;
-        } else if (
-          approvedLeave.leaveType.toLowerCase().includes('half day') ||
-          approvedLeave.days === 0.5
-        ) {
-          status = 'Half Day Leave';
-          halfDayLeaves += 1;
-          subLabel = approvedLeave.leaveType;
-          note = `Approved Half Day Leave: ${approvedLeave.reason}`;
-        } else {
-          status = 'Leave';
-          subLabel = approvedLeave.leaveType;
-          note = `Approved Leave: ${approvedLeave.reason}`;
-        }
+        totalWorkingMinutes += resolved.workingMinutes;
+        subLabel = resolved.isRegularized
+          ? 'Regularized'
+          : workingHours || (resolved.checkOut ? resolved.checkOut : 'In Progress');
+      } else if (resolved.status === 'Half Day') {
+        status = 'Half Day Leave';
+        halfDayLeaves += 1;
+        totalWorkingMinutes += resolved.workingMinutes;
+        subLabel = resolved.leaveType || (resolved.checkOut ? workingHours : 'In Progress');
+      } else if (resolved.status === 'Leave') {
+        status = 'Leave';
+        subLabel = resolved.leaveType || 'Approved Leave';
+      } else if (resolved.status === 'Regularization Pending') {
+        status = 'Regularization Pending';
+        regularizationPendingDays += 1;
+        subLabel = 'Reg. Pending';
+      } else if (resolved.status === 'Not Marked') {
+        status = 'Not Marked';
+        notMarkedDays += 1;
+        subLabel = 'Not Marked';
       } else {
         status = 'Absent';
         absentDays += 1;
-        note = pendingLeave
-          ? `Pending Leave (${pendingLeave.leaveType}) — Pending approval`
-          : isToday
-          ? 'Not Checked In Yet'
-          : 'No attendance record';
       }
     }
 
@@ -316,12 +218,12 @@ export const computeEmployeeMonthCalendar = (
       isToday,
       status,
       subLabel,
-      checkIn,
-      checkOut,
+      checkIn: resolved.checkIn,
+      checkOut: resolved.checkOut,
       workingHours,
       location,
       mapsUrl,
-      note,
+      note: resolved.notes,
       workedOnOffDay,
     });
   }
@@ -336,6 +238,8 @@ export const computeEmployeeMonthCalendar = (
     presentDays,
     workedOffDays,
     absentDays,
+    notMarkedDays,
+    regularizationPendingDays,
     halfDayLeaves,
     holidaysAndWeekends,
     totalWorkingMinutes,

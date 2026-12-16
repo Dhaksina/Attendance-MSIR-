@@ -15,7 +15,8 @@ import { useAttendance } from '../context/AttendanceContext';
 import { useAuth } from '../context/AuthContext';
 import { ALL_CALIBRATION_DEPARTMENT_NAMES } from '../data/calibrationRoles';
 import { PageId } from '../types';
-import { getIstDateString, getIstNow, getIstNowParts } from '../utils/dateUtils';
+import { formatIsoDate, getAttendanceCycleRange, getCompanyNow, getCompanyNowParts } from '../utils/dateUtils';
+import { resolvePolicyForDate } from '../utils/attendanceStatusEngine';
 import { getAssignedEmployeesForManager } from '../utils/managerScope';
 import {
   calculateAllEmployeesMonthlyAttendance,
@@ -26,31 +27,56 @@ import {
   MONTH_NAMES,
 } from '../utils/monthlyAttendanceReport';
 import { escapeXml } from '../utils/xlsxBuilder';
+import { useHistoricalReportData } from '../utils/useHistoricalReportData';
 
 interface ReportsPageProps {
   onNavigate?: (page: PageId) => void;
 }
 
 export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
-  const { user, role } = useAuth();
+  const { user, role, companyId } = useAuth();
   const {
     employees,
-    leaveRequests,
-    regularizationRequests,
-    attendanceHistory,
+    leaveRequests: operationalLeaves,
+    regularizationRequests: operationalRegularizations,
+    attendanceHistory: operationalAttendance,
     attendanceCalendarPolicy,
     addNotification,
   } = useAttendance();
 
-  const istInitial = useMemo(() => getIstNowParts(), []);
+  const istInitial = useMemo(
+    () => getCompanyNowParts(attendanceCalendarPolicy?.timezone),
+    [attendanceCalendarPolicy?.timezone]
+  );
   const [selectedYear, setSelectedYear] = useState<number>(() => istInitial.year);
   const [selectedMonth, setSelectedMonth] = useState<number>(() => istInitial.month);
+  const {
+    attendanceRecords: effectiveAttendanceHistory,
+    leaveRequests: effectiveLeaveRequests,
+    regularizationRequests: effectiveRegularizationRequests,
+    isLoadingHistorical,
+    historicalError,
+    blockHistoricalReport,
+    retryHistoricalLoad,
+  } = useHistoricalReportData({
+    companyId,
+    role,
+    employeeId: user?.employeeId,
+    selectedYear,
+    selectedMonth,
+    calendarPolicy: attendanceCalendarPolicy,
+    operationalAttendance,
+    operationalLeaves,
+    operationalRegularizations,
+  });
   const [reportType, setReportType] = useState<
     'Attendance Summary' | 'Late Arrivals' | 'Leave Summary' | 'Missing Punches'
   >('Attendance Summary');
   const [department, setDepartment] = useState('All');
   const [selectedEmployee, setSelectedEmployee] = useState('All');
   const [statusFilter, setStatusFilter] = useState('All');
+  const [uiPage, setUiPage] = useState(1);
+  const UI_PAGE_SIZE = 50;
 
   // Role-scoped employee directory: Managers see strictly assigned staff; Admins see all company staff
   const scopedEmployees = useMemo(() => {
@@ -80,43 +106,52 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
       employees: scopedEmployees,
       year: selectedYear,
       month: selectedMonth - 1,
-      leaves: leaveRequests,
-      regularizations: regularizationRequests,
-      historicalRecords: attendanceHistory,
+      leaves: effectiveLeaveRequests,
+      regularizations: effectiveRegularizationRequests,
+      historicalRecords: effectiveAttendanceHistory,
       department,
       employeeId: selectedEmployee,
-      systemDate: getIstNow(),
+      systemDate: getCompanyNow(attendanceCalendarPolicy?.timezone),
       calendarPolicy: attendanceCalendarPolicy,
     });
   }, [
     scopedEmployees,
     selectedYear,
     selectedMonth,
-    leaveRequests,
-    regularizationRequests,
-    attendanceHistory,
+    effectiveLeaveRequests,
+    effectiveRegularizationRequests,
+    effectiveAttendanceHistory,
     department,
     selectedEmployee,
     attendanceCalendarPolicy,
   ]);
 
   const filteredSummaries = useMemo(() => {
-    return baseSummaries.filter((s) => {
-      if (reportType === 'Late Arrivals' && s.lateArrivals + s.halfDays === 0) return false;
-      if (
-        reportType === 'Leave Summary' &&
-        s.approvedPaidLeaveDays + s.approvedUnpaidLeaveDays + s.pendingLeaveDays === 0
-      ) {
-        return false;
-      }
-      if (reportType === 'Missing Punches' && s.missingAttendanceRecords === 0) return false;
+    return baseSummaries
+      .filter((s) => {
+        if (reportType === 'Late Arrivals' && s.lateArrivals + s.halfDays === 0) return false;
+        if (
+          reportType === 'Leave Summary' &&
+          s.approvedPaidLeaveDays + s.approvedUnpaidLeaveDays + s.pendingLeaveDays === 0
+        ) {
+          return false;
+        }
+        if (reportType === 'Missing Punches' && s.missingAttendanceRecords === 0) return false;
 
-      if (statusFilter === 'Has Absences' && s.daysAbsent === 0) return false;
-      if (statusFilter === 'Has Half Day / Late' && s.halfDays + s.lateArrivals === 0) return false;
-      if (statusFilter === 'Zero Absences' && s.daysAbsent > 0) return false;
-      return true;
-    });
+        if (statusFilter === 'Has Absences' && s.daysAbsent === 0) return false;
+        if (statusFilter === 'Has Half Day / Late' && s.halfDays + s.lateArrivals === 0) return false;
+        if (statusFilter === 'Zero Absences' && s.daysAbsent > 0) return false;
+        return true;
+      })
+      .sort((a, b) => String(a.employeeId || '').localeCompare(String(b.employeeId || '')));
   }, [baseSummaries, reportType, statusFilter]);
+
+  const totalUiPages = Math.max(1, Math.ceil(filteredSummaries.length / UI_PAGE_SIZE));
+  const safeUiPage = Math.min(uiPage, totalUiPages);
+  const paginatedSummaries = useMemo(
+    () => filteredSummaries.slice((safeUiPage - 1) * UI_PAGE_SIZE, safeUiPage * UI_PAGE_SIZE),
+    [filteredSummaries, safeUiPage]
+  );
 
   const kpiStats = useMemo(() => {
     const count = filteredSummaries.length;
@@ -148,7 +183,23 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
 
   const selectedMonthName = MONTH_NAMES[selectedMonth - 1] || String(selectedMonth);
 
+  const activeCycleRange = useMemo(
+    () => {
+      const periodPolicy = resolvePolicyForDate(
+        attendanceCalendarPolicy,
+        formatIsoDate(selectedYear, selectedMonth - 1, 15)
+      );
+      return getAttendanceCycleRange(
+        selectedYear,
+        selectedMonth - 1,
+        periodPolicy.attendanceCycleStartDay ?? attendanceCalendarPolicy?.attendanceCycleStartDay ?? 1
+      );
+    },
+    [selectedYear, selectedMonth, attendanceCalendarPolicy]
+  );
+
   const handleExportExcel = () => {
+    if (blockHistoricalReport) return;
     if (filteredSummaries.length === 0) {
       addNotification('Export Skipped', 'No employee records match the selected report filters.', 'system');
       return;
@@ -173,6 +224,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
   };
 
   const handleExportCSV = () => {
+    if (blockHistoricalReport) return;
     if (filteredSummaries.length === 0) {
       addNotification('Export Skipped', 'No employee records match the selected report filters.', 'system');
       return;
@@ -192,6 +244,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
   };
 
   const handleExportPDF = () => {
+    if (blockHistoricalReport) return;
     if (filteredSummaries.length === 0) {
       addNotification('Export Skipped', 'No employee records match the selected report filters.', 'system');
       return;
@@ -232,7 +285,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
 </head>
 <body>
   <h1>MSIR HRMS — ${escapeXml(reportType)} (${escapeXml(selectedMonthName)} ${selectedYear})</h1>
-  <p>Generated ${escapeXml(getIstDateString())} IST | Scope: ${filteredSummaries.length} Employee(s) | Avg Attendance: ${kpiStats.avgRate}%</p>
+  <p>Generated ${escapeXml(getCompanyNowParts(attendanceCalendarPolicy?.timezone).dateStr)} (${escapeXml(attendanceCalendarPolicy?.timezone || 'Asia/Kolkata')}) | Period: ${escapeXml(activeCycleRange.startDate)} to ${escapeXml(activeCycleRange.endDate)} | Scope: ${filteredSummaries.length} Employee(s) | Avg Attendance: ${kpiStats.avgRate}%</p>
   <table>
     <thead>
       <tr>
@@ -257,6 +310,23 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
 
   return (
     <div className="space-y-6 sm:space-y-8 animate-fade-in pb-12">
+      {isLoadingHistorical && (
+        <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 text-xs font-semibold text-blue-800">
+          Loading historical attendance, leave, and regularization records for {selectedMonthName} {selectedYear}...
+        </div>
+      )}
+      {historicalError && (
+        <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-3">
+          <span className="text-xs font-semibold text-red-800">{historicalError}</span>
+          <button
+            type="button"
+            onClick={retryHistoricalLoad}
+            className="px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700"
+          >
+            Retry
+          </button>
+        </div>
+      )}
       {/* Header Banner */}
       <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -285,21 +355,24 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
           )}
           <button
             onClick={handleExportPDF}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] transition-colors flex items-center gap-1.5 shadow-soft-xs"
+            disabled={blockHistoricalReport}
+            className="px-4 py-2.5 rounded-xl font-bold text-xs text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] transition-colors flex items-center gap-1.5 shadow-soft-xs disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Printer className="w-4 h-4 text-[#3D78C5]" />
             <span>Export PDF</span>
           </button>
           <button
             onClick={handleExportCSV}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] transition-colors flex items-center gap-1.5 shadow-soft-xs"
+            disabled={blockHistoricalReport}
+            className="px-4 py-2.5 rounded-xl font-bold text-xs text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] transition-colors flex items-center gap-1.5 shadow-soft-xs disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Download className="w-4 h-4 text-[#3D78C5]" />
             <span>Export CSV</span>
           </button>
           <button
             onClick={handleExportExcel}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#194b7d] shadow-soft-xs transition-colors flex items-center gap-2"
+            disabled={blockHistoricalReport}
+            className="px-4 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#194b7d] shadow-soft-xs transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <FileSpreadsheet className="w-4 h-4 text-[#F5C542]" />
             <span>Export Excel (.xlsx)</span>
@@ -431,6 +504,8 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
       </div>
 
       {/* Real Computed Metrics Cards */}
+      {!blockHistoricalReport && (
+      <>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
         <div className="bg-white rounded-2xl p-5 border border-[#E4EAF1] shadow-soft-xs">
           <span className="text-xs font-semibold text-[#667085] uppercase tracking-wider">
@@ -512,7 +587,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E4EAF1]/70 text-sm">
-              {filteredSummaries.length === 0 ? (
+              {paginatedSummaries.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="py-12 px-6 text-center text-[#667085] text-xs">
                     <AlertCircle className="w-6 h-6 mx-auto mb-2 text-[#94A3B8]" />
@@ -525,7 +600,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
                   </td>
                 </tr>
               ) : (
-                filteredSummaries.map((s) => (
+                paginatedSummaries.map((s) => (
                   <tr key={s.employeeId} className="hover:bg-[#F8FAFC] transition-colors">
                     <td className="py-3.5 px-6 font-mono font-bold text-[#3D78C5] text-xs">
                       {s.employeeId}
@@ -566,7 +641,34 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
             </tbody>
           </table>
         </div>
+        {totalUiPages > 1 && (
+          <div className="px-6 py-3.5 border-t border-[#E4EAF1] flex items-center justify-between text-xs text-[#667085]">
+            <span>
+              Page {safeUiPage} of {totalUiPages} ({filteredSummaries.length} total employees — exports include all rows)
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safeUiPage <= 1}
+                onClick={() => setUiPage((p) => Math.max(1, p - 1))}
+                className="px-3 py-1.5 rounded-lg border border-[#E4EAF1] font-semibold disabled:opacity-40"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={safeUiPage >= totalUiPages}
+                onClick={() => setUiPage((p) => Math.min(totalUiPages, p + 1))}
+                className="px-3 py-1.5 rounded-lg border border-[#E4EAF1] font-semibold disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
+      </>
+      )}
     </div>
   );
 };

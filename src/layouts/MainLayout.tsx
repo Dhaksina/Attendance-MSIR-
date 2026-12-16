@@ -3,8 +3,9 @@ import { Sidebar } from '../components/navigation/Sidebar';
 import { TopHeader } from '../components/navigation/TopHeader';
 import { MobileNav } from '../components/navigation/MobileNav';
 import { PageId } from '../types';
-import { X } from 'lucide-react';
+import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useAttendance } from '../context/AttendanceContext';
 import { useClaims } from '../context/ClaimsContext';
 
 interface MainLayoutProps {
@@ -20,6 +21,7 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
 }) => {
   const { role, logout, user } = useAuth();
   const { claimsEnabled } = useClaims();
+  const { policyLoadError, retryAttendancePolicyLoad } = useAttendance();
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
 
   return (
@@ -125,6 +127,22 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
         />
 
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-7xl w-full mx-auto">
+          {policyLoadError && (
+            <div className="mb-4 p-3.5 rounded-2xl bg-red-50 border border-red-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-red-800">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
+                <span>{policyLoadError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void retryAttendancePolicyLoad()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Retry Policy Load
+              </button>
+            </div>
+          )}
           {children}
         </main>
       </div>

@@ -6,13 +6,20 @@ import {
 } from '../types';
 import {
   formatIsoDate,
-  getDaysInMonthUtc,
+  getAttendanceCycleRange,
+  getCompanyNowParts,
   getIstDateString,
   getIstNow,
   getWeekdayFromIso,
   isWeekendIso,
   normalizeToIsoDateString,
 } from './dateUtils';
+import {
+  AttendancePolicyVersion,
+  formatLateCutoffLabel,
+  resolveDailyAttendanceStatus,
+  resolvePolicyForDate,
+} from './attendanceStatusEngine';
 import {
   escapeXml,
   generateWorkbookXlsxBlob,
@@ -66,6 +73,14 @@ export const DEFAULT_COMPANY_HOLIDAYS: CompanyHoliday[] = [
 export interface AttendanceCalendarPolicyConfig {
   holidays?: CompanyHoliday[];
   weeklyOffDays?: number[];
+  shiftStart?: string;
+  shiftEnd?: string;
+  gracePeriodMinutes?: number;
+  absenceProcessingDelayMinutes?: number;
+  attendanceGoLiveDate?: string | null;
+  attendanceCycleStartDay?: number;
+  timezone?: string;
+  policyVersions?: AttendancePolicyVersion[];
 }
 
 export const MONTH_NAMES = [
@@ -91,6 +106,8 @@ export interface EmployeeDailyDetail {
   status:
   | 'Present'
   | 'Absent'
+  | 'Not Marked'
+  | 'Regularization Pending'
   | 'Leave'
   | 'Half Day'
   | 'Half Day Leave'
@@ -99,7 +116,8 @@ export interface EmployeeDailyDetail {
   | 'Late'
   | 'Future'
   | 'Pre-Joining'
-  | 'Post-Relieving';
+  | 'Post-Relieving'
+  | 'Not Applicable';
   checkIn: string | null;
   checkOut: string | null;
   workingMinutes: number;
@@ -124,6 +142,8 @@ export interface EmployeeMonthlySummary {
   joiningDate: string;
   month: number; // 0-11
   year: number;
+  periodStartDate?: string;
+  periodEndDate?: string;
   totalDaysInMonth: number;
   totalCalendarDays: number;
   totalWorkingDays: number;
@@ -131,6 +151,8 @@ export interface EmployeeMonthlySummary {
   workedOffDays: number;
   halfDays: number;
   daysAbsent: number;
+  notMarkedDays: number;
+  regularizationPendingDays: number;
   approvedPaidLeaveDays: number;
   approvedUnpaidLeaveDays: number;
   pendingLeaveDays: number;
@@ -209,13 +231,38 @@ export const calculateEmployeeMonthlyAttendance = (
   systemDate: Date = getIstNow(),
   calendarPolicy?: AttendanceCalendarPolicyConfig
 ): EmployeeMonthlySummary => {
-  const totalCalendarDays = getDaysInMonthUtc(year, month);
+  const basePolicyWithDefaults: AttendanceCalendarPolicyConfig = {
+    ...calendarPolicy,
+    holidays: calendarPolicy?.holidays ?? DEFAULT_COMPANY_HOLIDAYS,
+    weeklyOffDays: calendarPolicy?.weeklyOffDays ?? [0, 6],
+  };
+  const periodAnchorDate = formatIsoDate(year, month, 15);
+  const periodPolicy = resolvePolicyForDate(basePolicyWithDefaults, periodAnchorDate);
+  const cycleRange = getAttendanceCycleRange(
+    year,
+    month,
+    periodPolicy.attendanceCycleStartDay ?? calendarPolicy?.attendanceCycleStartDay ?? 1
+  );
+  const totalCalendarDays = cycleRange.daysInCycle;
   const dailyRecords: EmployeeDailyDetail[] = [];
 
-  const configuredHolidays = calendarPolicy?.holidays ?? DEFAULT_COMPANY_HOLIDAYS;
-  const configuredWeeklyOffs = calendarPolicy?.weeklyOffDays ?? [0, 6];
+  const configuredHolidays = periodPolicy.holidays ?? DEFAULT_COMPANY_HOLIDAYS;
+  const configuredWeeklyOffs = periodPolicy.weeklyOffDays ?? [0, 6];
+  const nowParts = getCompanyNowParts(periodPolicy.timezone || calendarPolicy?.timezone, systemDate);
+  const shiftPolicy = {
+    shiftStart: periodPolicy.shiftStart || '09:00',
+    shiftEnd: periodPolicy.shiftEnd || '17:30',
+    gracePeriodMinutes: periodPolicy.gracePeriodMinutes ?? 10,
+    absenceProcessingDelayMinutes: periodPolicy.absenceProcessingDelayMinutes ?? 30,
+    attendanceGoLiveDate: normalizeToIsoDateString(periodPolicy.attendanceGoLiveDate) || null,
+    attendanceCycleStartDay: periodPolicy.attendanceCycleStartDay ?? calendarPolicy?.attendanceCycleStartDay ?? 1,
+    timezone: periodPolicy.timezone || calendarPolicy?.timezone || 'Asia/Kolkata',
+    weeklyOffDays: configuredWeeklyOffs,
+    holidays: configuredHolidays,
+    policyVersions: calendarPolicy?.policyVersions,
+  };
 
-  const todayIso = getIstDateString(systemDate);
+  const todayIso = nowParts.dateStr;
   const employeeJoiningIso = normalizeToIsoDateString(employee.joiningDate);
   const employeeRelievingIso = normalizeToIsoDateString(employee.relievingDate);
   const empIdLower = (employee.employeeId || '').trim().toLowerCase();
@@ -226,6 +273,8 @@ export const calculateEmployeeMonthlyAttendance = (
   let workedOffDays = 0;
   let halfDays = 0;
   let daysAbsent = 0;
+  let notMarkedDays = 0;
+  let regularizationPendingDays = 0;
   let approvedPaidLeaveDays = 0;
   let approvedUnpaidLeaveDays = 0;
   let pendingLeaveDays = 0;
@@ -301,13 +350,39 @@ export const calculateEmployeeMonthlyAttendance = (
     };
   };
 
-  for (let day = 1; day <= totalCalendarDays; day++) {
-    const dateFormatted = formatIsoDate(year, month, day);
+  for (const dateFormatted of cycleRange.dates) {
+    const dayPolicy = resolvePolicyForDate(shiftPolicy, dateFormatted);
+    const dayHolidays = dayPolicy.holidays ?? configuredHolidays;
+    const dayWeeklyOffs = dayPolicy.weeklyOffDays ?? configuredWeeklyOffs;
+    const dayGoLiveIso = normalizeToIsoDateString(dayPolicy.attendanceGoLiveDate);
     const weekday = getWeekdayFromIso(dateFormatted);
     const dayName = WEEKDAY_SHORT[weekday] || 'Day';
-    const isWeekend = isWeekendIso(dateFormatted, configuredWeeklyOffs);
-    const holidayMatch = configuredHolidays.find((h) => h.date === dateFormatted);
+    const isWeekend = isWeekendIso(dateFormatted, dayWeeklyOffs);
+    const holidayMatch = dayHolidays.find((h) => h.date === dateFormatted);
     const offDayHist = empHistoryByDate.get(dateFormatted);
+
+    // 0. Company Attendance Go-Live Date Check (dates prior to Go-Live are Not Applicable, never Absent)
+    if (dayGoLiveIso && dateFormatted < dayGoLiveIso) {
+      dailyRecords.push({
+        date: dateFormatted,
+        dayName,
+        status: 'Not Applicable',
+        checkIn: null,
+        checkOut: null,
+        workingMinutes: 0,
+        workingHours: '-',
+        isLate: false,
+        isHalfDay: false,
+        isWeekend,
+        isHoliday: Boolean(holidayMatch),
+        holidayName: holidayMatch?.name,
+        hasPermission: false,
+        isRegularized: false,
+        isPaidDay: false,
+        notes: `Before company Attendance Go-Live Date (${dayGoLiveIso})`,
+      });
+      continue;
+    }
 
     // 1. Pre-Joining & Post-Relieving Checks (string comparison avoids timezone shifts)
     if (employeeJoiningIso && dateFormatted < employeeJoiningIso) {
@@ -561,7 +636,33 @@ export const calculateEmployeeMonthlyAttendance = (
         histRec?.workingMinutes
       );
 
+      const pendingRegForDay = empRegs.find(
+        (r) =>
+          r.status === 'Pending' &&
+          normalizeToIsoDateString(r.date) === dateFormatted
+      );
       if (rawStatus === 'Absent' && !approvedReg) {
+        if (pendingRegForDay) {
+          regularizationPendingDays += 1;
+          dailyRecords.push({
+            date: dateFormatted,
+            dayName,
+            status: 'Regularization Pending',
+            checkIn: effectiveCheckIn,
+            checkOut: effectiveCheckOut,
+            workingMinutes: 0,
+            workingHours: '-',
+            isLate: false,
+            isHalfDay: false,
+            isWeekend: false,
+            isHoliday: false,
+            hasPermission: Boolean(approvedPermission),
+            isRegularized: false,
+            isPaidDay: false,
+            notes: `Regularization Pending (${pendingRegForDay.reason})`,
+          });
+          continue;
+        }
         daysAbsent += 1;
         lossOfPayDays += 1;
         dailyRecords.push({
@@ -630,7 +731,7 @@ export const calculateEmployeeMonthlyAttendance = (
             ? `${displayStatus} (Missing check-out punch)`
             : approvedHalfLeave
               ? 'Half Day Leave (Approved)'
-              : 'Half Day / Late check-in after grace cutoff',
+              : `Half Day / Late check-in after ${formatLateCutoffLabel(shiftPolicy)} grace cutoff`,
         });
         continue;
       }
@@ -705,7 +806,64 @@ export const calculateEmployeeMonthlyAttendance = (
       continue;
     }
 
-    // 8. Unpunched Working Day -> Absent (LOP)
+    const matchingRegs = empRegs.filter(
+      (r) => normalizeToIsoDateString(r.date) === dateFormatted
+    );
+    const resolved = resolveDailyAttendanceStatus({
+      employee,
+      dateStr: dateFormatted,
+      nowIst: { dateStr: nowParts.dateStr, minutesSinceMidnight: nowParts.hour * 60 + nowParts.minute },
+      policy: shiftPolicy,
+      attendanceRecord: histRec || null,
+      leavesForDate: dayLeaves,
+      regularizationsForDate: matchingRegs,
+    });
+
+    if (resolved.status === 'Regularization Pending') {
+      regularizationPendingDays += 1;
+      dailyRecords.push({
+        date: dateFormatted,
+        dayName,
+        status: 'Regularization Pending',
+        checkIn: resolved.checkIn,
+        checkOut: resolved.checkOut,
+        workingMinutes: 0,
+        workingHours: '-',
+        isLate: false,
+        isHalfDay: false,
+        isWeekend: false,
+        isHoliday: false,
+        hasPermission: resolved.hasPermission,
+        isRegularized: false,
+        isPaidDay: false,
+        notes: resolved.notes,
+      });
+      continue;
+    }
+
+    if (resolved.status === 'Not Marked') {
+      notMarkedDays += 1;
+      dailyRecords.push({
+        date: dateFormatted,
+        dayName,
+        status: 'Not Marked',
+        checkIn: null,
+        checkOut: null,
+        workingMinutes: 0,
+        workingHours: '-',
+        isLate: false,
+        isHalfDay: false,
+        isWeekend: false,
+        isHoliday: false,
+        hasPermission: resolved.hasPermission,
+        isRegularized: false,
+        isPaidDay: false,
+        notes: resolved.notes,
+      });
+      continue;
+    }
+
+    // 8. Unpunched Working Day -> Absent (LOP) (post-cutoff)
     daysAbsent += 1;
     lossOfPayDays += 1;
     dailyRecords.push({
@@ -723,9 +881,7 @@ export const calculateEmployeeMonthlyAttendance = (
       hasPermission: false,
       isRegularized: false,
       isPaidDay: false,
-      notes: pendingLeave
-        ? `Absent (Pending leave request: ${pendingLeave.leaveType})`
-        : 'Absent - No attendance punch recorded',
+      notes: resolved.notes,
     });
   }
 
@@ -753,6 +909,8 @@ export const calculateEmployeeMonthlyAttendance = (
     joiningDate: employee.joiningDate || '-',
     month,
     year,
+    periodStartDate: cycleRange.startDate,
+    periodEndDate: cycleRange.endDate,
     totalDaysInMonth: totalCalendarDays,
     totalCalendarDays,
     totalWorkingDays,
@@ -760,6 +918,8 @@ export const calculateEmployeeMonthlyAttendance = (
     workedOffDays,
     halfDays,
     daysAbsent,
+    notMarkedDays,
+    regularizationPendingDays,
     approvedPaidLeaveDays,
     approvedUnpaidLeaveDays,
     pendingLeaveDays,

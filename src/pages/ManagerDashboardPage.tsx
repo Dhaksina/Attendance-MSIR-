@@ -73,6 +73,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
     leaveRequests,
     regularizationRequests,
     attendanceCalendarPolicy,
+    getEmployeeTodayStatus,
     compOffCredits,
     approveLeave,
     rejectLeave,
@@ -129,9 +130,8 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   }, [employees, currentManagerId]);
 
   const [currentDate] = useState(() => getIstNow());
-  const todayIst = getIstDateString();
   const getTodayStatusForEmp = (e: EmployeeDirectoryItem) =>
-    normalizeToIsoDateString(e.todayDate) === todayIst ? e.todayStatus || 'Not Checked In' : 'Not Checked In';
+    getEmployeeTodayStatus(e).status;
 
   // Quick current-month attendance counts per assigned employee
   const empMonthCountsMap = useMemo(() => {
@@ -198,12 +198,12 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   const totalAssignedCount = assignedEmployees.length;
   const presentTodayCount = assignedEmployees.filter((e) => {
     const st = getTodayStatusForEmp(e);
-    return st === 'Present' || st === 'Half Day Leave' || st === 'Half Day' || st === 'Late';
+    return st === 'Present' || st === 'Half Day';
   }).length;
   const absentTodayCount = assignedEmployees.filter((e) => getTodayStatusForEmp(e) === 'Absent').length;
   const lateArrivalsCount = assignedEmployees.filter((e) => {
     const st = getTodayStatusForEmp(e);
-    return st === 'Late' || st === 'Half Day Leave' || st === 'Half Day';
+    return st === 'Half Day';
   }).length;
 
   const pendingLeaves = assignedLeaveRequests.filter(
@@ -870,11 +870,13 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                               className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                                 effSt === 'Present'
                                   ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                  : effSt === 'Late' || effSt === 'Half Day Leave' || effSt === 'Half Day'
+                                  : effSt === 'Half Day'
                                   ? 'bg-orange-50 text-orange-700 border border-orange-200'
                                   : effSt === 'Leave'
                                   ? 'bg-yellow-50 text-yellow-800 border border-yellow-200'
-                                  : 'bg-red-50 text-red-600 border border-red-200'
+                                  : effSt === 'Absent'
+                                  ? 'bg-red-50 text-red-600 border border-red-200'
+                                  : 'bg-slate-100 text-slate-700 border border-slate-200'
                               }`}
                             >
                               {effSt}
@@ -884,12 +886,12 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                       </td>
 
                       <td className="py-3 px-3 font-mono font-bold text-[#172033]">
-                        {normalizeToIsoDateString(emp.todayDate) === todayIst && emp.todayCheckIn ? emp.todayCheckIn : '--:--'}
+                        {getEmployeeTodayStatus(emp).checkIn || '--:--'}
                       </td>
 
                       <td className="py-3 px-3 text-[#667085]">
                         <span className="truncate max-w-[150px] block">
-                          {normalizeToIsoDateString(emp.todayDate) === todayIst && emp.todayLocation ? emp.todayLocation : '-'}
+                          {getEmployeeTodayStatus(emp).checkIn && emp.todayLocation ? emp.todayLocation : '-'}
                         </span>
                       </td>
 
@@ -1404,10 +1406,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                       {filteredAssignedEmployees.map((emp) => {
                         const effStatus = getTodayStatusForEmp(emp);
                         const isPresent = effStatus === 'Present';
-                        const isHalfOrLate =
-                          effStatus === 'Half Day Leave' ||
-                          effStatus === 'Half Day' ||
-                          effStatus === 'Late';
+                        const isHalfOrLate = effStatus === 'Half Day';
                         const isLeave = effStatus === 'Leave';
                         const counts = empMonthCountsMap[emp.employeeId] || {
                           presentDays: 0,

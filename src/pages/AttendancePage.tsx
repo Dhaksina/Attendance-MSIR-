@@ -31,6 +31,8 @@ export const AttendancePage: React.FC = () => {
     todayStatus,
     attendanceHistory,
     regularizationRequests,
+    employees,
+    getEmployeeTodayStatus,
     checkInLocation,
     checkOutLocation,
   } = useAttendance();
@@ -45,7 +47,12 @@ export const AttendancePage: React.FC = () => {
   const myRegularizations = regularizationRequests.filter(
     (r) => !empIdLower || (r.employeeId && r.employeeId.trim().toLowerCase() === empIdLower)
   );
-  const effectiveTodayStatus = todayRecord?.status || (isCheckedIn ? todayStatus : 'Pending');
+  const myEmpRecord = employees.find(
+    (e) => !empIdLower || (e.employeeId && e.employeeId.trim().toLowerCase() === empIdLower)
+  );
+  const effectiveTodayStatus =
+    todayRecord?.status ||
+    (isCheckedIn ? todayStatus : myEmpRecord ? getEmployeeTodayStatus(myEmpRecord).status : 'Not Marked');
 
   const [currentTime, setCurrentTime] = useState<string>('');
   const [currentDateFormatted, setCurrentDateFormatted] = useState<string>('');

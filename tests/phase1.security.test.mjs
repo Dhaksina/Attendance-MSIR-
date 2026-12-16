@@ -26,6 +26,17 @@ const PROJECT_ID = 'attendancemsir';
 const jiti = jitiFactory(import.meta.url, { interopDefault: true });
 
 const unwrapDefault = (m) => (m && typeof m === 'object' && 'default' in m ? m.default : m);
+
+function getFutureWeekdayIst(offsetDays = 1) {
+  const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+  const d = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate() + offsetDays));
+  while (d.getUTCDay() === 0) {
+    d.setUTCDate(d.getUTCDate() + 1);
+  }
+  return d.toISOString().slice(0, 10);
+}
+const FUTURE_LEAVE_DATE_1 = getFutureWeekdayIst(1);
+const FUTURE_LEAVE_DATE_2 = getFutureWeekdayIst(2);
 const loginHandler = unwrapDefault(jiti('../api/auth/login.ts'));
 const adminEmpHandler = unwrapDefault(jiti('../api/admin/employees.ts'));
 const adminSettingsHandler = unwrapDefault(jiti('../api/admin/settings.ts'));
@@ -364,8 +375,8 @@ test('Phase 1 Security Rules, ID Auth, Tenant Isolation & Backend AuthZ Suite', 
         companyId: 'MSIR',
         employeeId: 'EMP41001',
         leaveType: 'Casual Leave',
-        fromDate: '2026-12-15',
-        toDate: '2026-12-15',
+        fromDate: FUTURE_LEAVE_DATE_1,
+        toDate: FUTURE_LEAVE_DATE_1,
         days: 1,
         reason: 'Personal',
         status: 'Pending',
@@ -378,8 +389,8 @@ test('Phase 1 Security Rules, ID Auth, Tenant Isolation & Backend AuthZ Suite', 
         action: 'submit_leave',
         category: 'Leave',
         leaveType: 'Casual Leave',
-        fromDate: '2026-12-15',
-        toDate: '2026-12-15',
+        fromDate: FUTURE_LEAVE_DATE_1,
+        toDate: FUTURE_LEAVE_DATE_1,
         reason: 'Personal',
       },
     });
@@ -411,8 +422,8 @@ test('Phase 1 Security Rules, ID Auth, Tenant Isolation & Backend AuthZ Suite', 
       employeeId: 'EMP41009',
       status: 'Pending',
       leaveType: 'Casual Leave',
-      fromDate: '2026-12-16',
-      toDate: '2026-12-16',
+      fromDate: FUTURE_LEAVE_DATE_2,
+      toDate: FUTURE_LEAVE_DATE_2,
       days: 1,
     });
     await adminDb.doc('companies/MSIR/leave_requests/LR-E5-UNASSIGNED').set({
@@ -421,8 +432,8 @@ test('Phase 1 Security Rules, ID Auth, Tenant Isolation & Backend AuthZ Suite', 
       employeeId: 'EMP41005',
       status: 'Pending',
       leaveType: 'Casual Leave',
-      fromDate: '2026-12-16',
-      toDate: '2026-12-16',
+      fromDate: FUTURE_LEAVE_DATE_2,
+      toDate: FUTURE_LEAVE_DATE_2,
       days: 1,
     });
 

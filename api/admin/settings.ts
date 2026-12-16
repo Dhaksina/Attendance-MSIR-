@@ -3,6 +3,8 @@ import {
   appendAuditLogInTx,
   getAdminDb,
   getClientIp,
+  getCompanyNowParts,
+  isValidIanaTimeZone,
   requireVerifiedCaller,
   sendJson,
 } from '../_lib/firebaseAdmin.js';
@@ -10,6 +12,14 @@ import {
 const HHMM_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const VALID_HOLIDAY_TYPES = new Set(['National', 'Regional', 'Company']);
+const INLINE_POLICY_VERSIONS_LIMIT = 100;
+
+function isValidIsoCalendarDate(val: string): boolean {
+  if (!ISO_DATE_REGEX.test(val)) return false;
+  const [y, m, d] = val.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
 
 function parseHhMmToMinutes(val: string): number | null {
   const m = val.match(HHMM_REGEX);
@@ -59,6 +69,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const gracePeriodMinutes = Math.round(rawGrace);
   const graceCutoffMinutes = startMins + gracePeriodMinutes;
 
+  const rawDelay =
+    payload.absenceProcessingDelayMinutes === undefined
+      ? 30
+      : Number(payload.absenceProcessingDelayMinutes);
+  if (!Number.isFinite(rawDelay) || rawDelay < 0 || rawDelay > 240) {
+    return sendJson(res, 400, { error: 'absenceProcessingDelayMinutes must be between 0 and 240.' });
+  }
+  const absenceProcessingDelayMinutes = Math.round(rawDelay);
+  const absenceCutoffMinutes = Math.min(24 * 60 - 1, endMins + absenceProcessingDelayMinutes);
+
   const rawRadius = Number(payload.geofenceRadiusMeters);
   if (!Number.isFinite(rawRadius) || rawRadius < 50 || rawRadius > 50000) {
     return sendJson(res, 400, { error: 'geofenceRadiusMeters must be between 50 and 50,000 meters.' });
@@ -69,6 +89,49 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return sendJson(res, 400, { error: 'autoCheckout must be a boolean.' });
   }
   const autoCheckout = payload.autoCheckout;
+
+  let attendanceGoLiveDate: string | null | undefined;
+  if (payload.attendanceGoLiveDate !== undefined) {
+    if (payload.attendanceGoLiveDate === null || String(payload.attendanceGoLiveDate).trim() === '') {
+      attendanceGoLiveDate = null;
+    } else {
+      const goLive = String(payload.attendanceGoLiveDate).trim();
+      if (!isValidIsoCalendarDate(goLive)) {
+        return sendJson(res, 400, { error: 'attendanceGoLiveDate must be a valid YYYY-MM-DD date.' });
+      }
+      attendanceGoLiveDate = goLive;
+    }
+  }
+
+  let attendanceCycleStartDay: number | undefined;
+  if (payload.attendanceCycleStartDay !== undefined) {
+    const rawCycleDay = Number(payload.attendanceCycleStartDay);
+    if (!Number.isInteger(rawCycleDay) || rawCycleDay < 1 || rawCycleDay > 31) {
+      return sendJson(res, 400, { error: 'attendanceCycleStartDay must be an integer between 1 and 31.' });
+    }
+    attendanceCycleStartDay = rawCycleDay;
+  }
+
+  let timezone: string | undefined;
+  if (payload.timezone !== undefined) {
+    const tz = String(payload.timezone || '').trim();
+    if (!isValidIanaTimeZone(tz)) {
+      return sendJson(res, 400, { error: `Invalid IANA timezone "${tz}".` });
+    }
+    timezone = tz;
+  }
+
+  let effectiveFromInput: string | undefined;
+  if (payload.effectiveFrom !== undefined && String(payload.effectiveFrom).trim() !== '') {
+    const eff = String(payload.effectiveFrom).trim();
+    if (!isValidIsoCalendarDate(eff)) {
+      return sendJson(res, 400, { error: 'effectiveFrom must be a valid YYYY-MM-DD date.' });
+    }
+    effectiveFromInput = eff;
+  }
+
+  const confirmRetroactive = payload.confirmRetroactive === true;
+  const changeReason = String(payload.changeReason ?? '').trim().slice(0, 300);
 
   let weeklyOffDays: number[] | undefined;
   if (payload.weeklyOffDays !== undefined) {
@@ -135,79 +198,273 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   const nowIso = new Date().toISOString();
-  const nextSettings: Record<string, any> = {
-    companyId: caller.companyId,
-    shiftStart,
-    shiftEnd,
-    gracePeriodMinutes,
-    graceCutoffMinutes,
-    geofenceRadiusMeters,
-    autoCheckout,
-    ...(weeklyOffDays !== undefined ? { weeklyOffDays } : {}),
-    ...(holidays !== undefined ? { holidays } : {}),
-    ...(officeCoordinatesUpdate || {}),
-    updatedBy: caller.employeeId,
-    updatedAt: nowIso,
-  };
-
   const db = getAdminDb();
   const settingsRef = db.doc(`companies/${caller.companyId}/settings/attendance`);
 
   try {
+    let savedSettings: Record<string, any> = {};
     await db.runTransaction(async (tx) => {
       const prevSnap = await tx.get(settingsRef);
       const prevData = prevSnap.exists ? prevSnap.data() || {} : {};
+      const activeTimezone = timezone ?? (typeof prevData.timezone === 'string' && prevData.timezone.trim() ? prevData.timezone.trim() : 'Asia/Kolkata');
+      const companyTodayStr = getCompanyNowParts(activeTimezone).dateStr;
+      const effectiveFrom = effectiveFromInput || companyTodayStr;
+      const isRetroactive = effectiveFrom < companyTodayStr;
+
+      if (isRetroactive && (!confirmRetroactive || !changeReason)) {
+        const err: any = new Error(
+          `Retroactive policy change (effectiveFrom ${effectiveFrom} < ${companyTodayStr}) requires confirmRetroactive: true and a non-empty changeReason.`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const resolvedWeeklyOffDays =
+        weeklyOffDays !== undefined
+          ? weeklyOffDays
+          : Array.isArray(prevData.weeklyOffDays)
+            ? prevData.weeklyOffDays
+            : [0, 6];
+      const resolvedHolidays =
+        holidays !== undefined
+          ? holidays
+          : Array.isArray(prevData.holidays)
+            ? prevData.holidays
+            : [];
+      const resolvedGoLiveDate =
+        attendanceGoLiveDate !== undefined
+          ? attendanceGoLiveDate
+          : (prevData.attendanceGoLiveDate ?? null);
+      const resolvedCycleStartDay =
+        attendanceCycleStartDay !== undefined
+          ? attendanceCycleStartDay
+          : (typeof prevData.attendanceCycleStartDay === 'number' ? prevData.attendanceCycleStartDay : 1);
+
+      const existingVersions: Array<Record<string, any>> = Array.isArray(prevData.policyVersions)
+        ? [...prevData.policyVersions]
+        : [];
+
+      // Backward compatibility: capture legacy settings as baseline version before adding first effective-dated version
+      if (prevSnap.exists && existingVersions.length === 0) {
+        const baselineEffectiveFrom =
+          typeof prevData.attendanceGoLiveDate === 'string' && isValidIsoCalendarDate(prevData.attendanceGoLiveDate)
+            ? prevData.attendanceGoLiveDate
+            : '1970-01-01';
+        if (baselineEffectiveFrom < effectiveFrom) {
+          existingVersions.push({
+            versionId: `v0_${baselineEffectiveFrom}`,
+            effectiveFrom: baselineEffectiveFrom,
+            shiftStart: typeof prevData.shiftStart === 'string' ? prevData.shiftStart : '09:00',
+            shiftEnd: typeof prevData.shiftEnd === 'string' ? prevData.shiftEnd : '17:30',
+            gracePeriodMinutes: typeof prevData.gracePeriodMinutes === 'number' ? prevData.gracePeriodMinutes : 10,
+            absenceProcessingDelayMinutes:
+              typeof prevData.absenceProcessingDelayMinutes === 'number' ? prevData.absenceProcessingDelayMinutes : 30,
+            attendanceGoLiveDate: prevData.attendanceGoLiveDate ?? null,
+            attendanceCycleStartDay:
+              typeof prevData.attendanceCycleStartDay === 'number' ? prevData.attendanceCycleStartDay : 1,
+            timezone: typeof prevData.timezone === 'string' ? prevData.timezone : 'Asia/Kolkata',
+            weeklyOffDays: Array.isArray(prevData.weeklyOffDays) ? prevData.weeklyOffDays : [0, 6],
+            holidays: Array.isArray(prevData.holidays) ? prevData.holidays : [],
+            isRetroactive: false,
+            createdAt: typeof prevData.updatedAt === 'string' ? prevData.updatedAt : nowIso,
+            createdBy: typeof prevData.updatedBy === 'string' ? prevData.updatedBy : 'system',
+          });
+        }
+      }
+
+      const versionId = `v${existingVersions.length + 1}_${effectiveFrom}_${Date.now()}`;
+      const newVersion: Record<string, any> = {
+        versionId,
+        effectiveFrom,
+        shiftStart,
+        shiftEnd,
+        gracePeriodMinutes,
+        graceCutoffMinutes,
+        absenceProcessingDelayMinutes,
+        absenceCutoffMinutes,
+        attendanceGoLiveDate: resolvedGoLiveDate,
+        attendanceCycleStartDay: resolvedCycleStartDay,
+        timezone: activeTimezone,
+        weeklyOffDays: resolvedWeeklyOffDays,
+        holidays: resolvedHolidays,
+        isRetroactive,
+        retroactiveConfirmed: isRetroactive ? confirmRetroactive : false,
+        ...(changeReason ? { changeReason } : {}),
+        createdAt: nowIso,
+        createdBy: caller.employeeId,
+      };
+
+      const filteredVersions = existingVersions.filter((v) => v.effectiveFrom !== effectiveFrom);
+      filteredVersions.push(newVersion);
+      filteredVersions.sort((a, b) =>
+        String(a.effectiveFrom || '').localeCompare(String(b.effectiveFrom || '')) ||
+        String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+      );
+
+      let boundedVersions = filteredVersions;
+      const archiveWrites: Array<{
+        ref: FirebaseFirestore.DocumentReference;
+        yearKey: string;
+        versions: Array<Record<string, any>>;
+      }> = [];
+      let newlyArchivedCount = 0;
+
+      if (filteredVersions.length > INLINE_POLICY_VERSIONS_LIMIT) {
+        const overflowCount = filteredVersions.length - INLINE_POLICY_VERSIONS_LIMIT;
+        const versionsToArchive = filteredVersions.slice(0, overflowCount);
+        boundedVersions = filteredVersions.slice(overflowCount);
+
+        const byYear = new Map<string, Array<Record<string, any>>>();
+        for (const v of versionsToArchive) {
+          const yearKey = /^\d{4}/.test(String(v.effectiveFrom || ''))
+            ? String(v.effectiveFrom).slice(0, 4)
+            : '1970';
+          const list = byYear.get(yearKey) || [];
+          list.push(v);
+          byYear.set(yearKey, list);
+        }
+
+        const yearEntries = Array.from(byYear.entries());
+        const archiveRefs = yearEntries.map(([yearKey]) =>
+          db.doc(`companies/${caller.companyId}/settings/attendance_policy_archive_${yearKey}`)
+        );
+        const archiveSnaps = await Promise.all(archiveRefs.map((r) => tx.get(r)));
+
+        for (let i = 0; i < yearEntries.length; i++) {
+          const [yearKey, incoming] = yearEntries[i];
+          const existingArch: Array<Record<string, any>> = archiveSnaps[i].exists && Array.isArray(archiveSnaps[i].data()?.versions)
+            ? [...archiveSnaps[i].data()!.versions]
+            : [];
+          const incomingEffectiveSet = new Set(incoming.map((v) => v.effectiveFrom));
+          const merged = existingArch.filter((v) => !incomingEffectiveSet.has(v.effectiveFrom));
+          newlyArchivedCount += incoming.length - (existingArch.length - merged.length);
+          merged.push(...incoming);
+          merged.sort((a, b) =>
+            String(a.effectiveFrom || '').localeCompare(String(b.effectiveFrom || '')) ||
+            String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+          );
+          archiveWrites.push({
+            ref: archiveRefs[i],
+            yearKey,
+            versions: merged,
+          });
+        }
+      }
+
+      const prevHasArchived = Boolean(prevData.hasArchivedPolicyVersions);
+      const prevArchivedCount =
+        typeof prevData.archivedPolicyVersionsCount === 'number' && Number.isFinite(prevData.archivedPolicyVersionsCount)
+          ? prevData.archivedPolicyVersionsCount
+          : 0;
+      const hasArchivedPolicyVersions = prevHasArchived || archiveWrites.length > 0;
+      const archivedPolicyVersionsCount = prevArchivedCount + newlyArchivedCount;
+      const earliestInlineEffectiveFrom = boundedVersions[0]?.effectiveFrom ?? null;
+
+      // Determine active policy for today (do not silently overwrite today's active fields if effectiveFrom is in the future)
+      const activeForToday =
+        boundedVersions
+          .filter((v) => String(v.effectiveFrom || '') <= companyTodayStr)
+          .pop() || newVersion;
+
+      const nextSettings: Record<string, any> = {
+        companyId: caller.companyId,
+        shiftStart: activeForToday.shiftStart,
+        shiftEnd: activeForToday.shiftEnd,
+        gracePeriodMinutes: activeForToday.gracePeriodMinutes,
+        graceCutoffMinutes: activeForToday.graceCutoffMinutes ?? graceCutoffMinutes,
+        absenceProcessingDelayMinutes: activeForToday.absenceProcessingDelayMinutes,
+        absenceCutoffMinutes: activeForToday.absenceCutoffMinutes ?? absenceCutoffMinutes,
+        geofenceRadiusMeters,
+        autoCheckout,
+        attendanceGoLiveDate: activeForToday.attendanceGoLiveDate ?? null,
+        attendanceCycleStartDay: activeForToday.attendanceCycleStartDay ?? 1,
+        timezone: activeForToday.timezone ?? activeTimezone,
+        weeklyOffDays: activeForToday.weeklyOffDays ?? resolvedWeeklyOffDays,
+        holidays: activeForToday.holidays ?? resolvedHolidays,
+        policyVersions: boundedVersions,
+        hasArchivedPolicyVersions,
+        archivedPolicyVersionsCount,
+        earliestInlineEffectiveFrom,
+        ...(officeCoordinatesUpdate || {}),
+        updatedBy: caller.employeeId,
+        updatedAt: nowIso,
+      };
+
+      savedSettings = nextSettings;
+      for (const aw of archiveWrites) {
+        tx.set(
+          aw.ref,
+          {
+            companyId: caller.companyId,
+            archiveYear: aw.yearKey,
+            versions: aw.versions,
+            updatedAt: nowIso,
+            updatedBy: caller.employeeId,
+          },
+          { merge: true }
+        );
+      }
       tx.set(settingsRef, nextSettings, { merge: true });
       appendAuditLogInTx(tx, db, {
         companyId: caller.companyId,
         actorEmployeeId: caller.employeeId,
         actorRole: caller.role,
-        action: 'ATTENDANCE_SETTINGS_UPDATED',
+        action: isRetroactive ? 'RETROACTIVE_ATTENDANCE_POLICY_UPDATED' : 'ATTENDANCE_SETTINGS_UPDATED',
         targetType: 'settings',
         targetId: 'attendance',
         ipAddress: getClientIp(req),
         before: prevSnap.exists
           ? {
-              shiftStart: prevData.shiftStart ?? null,
-              shiftEnd: prevData.shiftEnd ?? null,
-              gracePeriodMinutes: prevData.gracePeriodMinutes ?? null,
-              graceCutoffMinutes: prevData.graceCutoffMinutes ?? null,
-              geofenceRadiusMeters: prevData.geofenceRadiusMeters ?? null,
-              autoCheckout: prevData.autoCheckout ?? null,
-              weeklyOffDays: prevData.weeklyOffDays ?? null,
-              holidaysCount: Array.isArray(prevData.holidays) ? prevData.holidays.length : null,
-            }
+            shiftStart: prevData.shiftStart ?? null,
+            shiftEnd: prevData.shiftEnd ?? null,
+            gracePeriodMinutes: prevData.gracePeriodMinutes ?? null,
+            graceCutoffMinutes: prevData.graceCutoffMinutes ?? null,
+            geofenceRadiusMeters: prevData.geofenceRadiusMeters ?? null,
+            autoCheckout: prevData.autoCheckout ?? null,
+            attendanceGoLiveDate: prevData.attendanceGoLiveDate ?? null,
+            attendanceCycleStartDay: prevData.attendanceCycleStartDay ?? null,
+            timezone: prevData.timezone ?? null,
+            weeklyOffDays: prevData.weeklyOffDays ?? null,
+            holidaysCount: Array.isArray(prevData.holidays) ? prevData.holidays.length : null,
+            policyVersionsCount: Array.isArray(prevData.policyVersions) ? prevData.policyVersions.length : 0,
+          }
           : null,
         after: {
-          shiftStart,
-          shiftEnd,
-          gracePeriodMinutes,
-          graceCutoffMinutes,
+          versionId,
+          effectiveFrom,
+          isRetroactive,
+          retroactiveConfirmed: isRetroactive ? confirmRetroactive : false,
+          ...(changeReason ? { changeReason } : {}),
+          shiftStart: newVersion.shiftStart,
+          shiftEnd: newVersion.shiftEnd,
+          gracePeriodMinutes: newVersion.gracePeriodMinutes,
+          absenceProcessingDelayMinutes: newVersion.absenceProcessingDelayMinutes,
           geofenceRadiusMeters,
           autoCheckout,
-          ...(weeklyOffDays !== undefined ? { weeklyOffDays } : {}),
-          ...(holidays !== undefined ? { holidaysCount: holidays.length } : {}),
+          attendanceGoLiveDate: newVersion.attendanceGoLiveDate,
+          attendanceCycleStartDay: newVersion.attendanceCycleStartDay,
+          timezone: newVersion.timezone,
+          weeklyOffDays: newVersion.weeklyOffDays,
+          holidaysCount: newVersion.holidays.length,
+          policyVersionsCount: boundedVersions.length,
         },
         details: {
+          versionId,
+          effectiveFrom,
+          isRetroactive,
+          changeReason: changeReason || null,
           previousShiftStart: prevData.shiftStart ?? null,
           previousShiftEnd: prevData.shiftEnd ?? null,
-          previousGraceCutoffMinutes: prevData.graceCutoffMinutes ?? null,
-          previousGeofenceRadiusMeters: prevData.geofenceRadiusMeters ?? null,
-          shiftStart,
-          shiftEnd,
-          gracePeriodMinutes,
-          graceCutoffMinutes,
-          geofenceRadiusMeters,
-          autoCheckout,
-          weeklyOffDaysCount: weeklyOffDays?.length ?? null,
-          holidaysCount: holidays?.length ?? null,
+          shiftStart: newVersion.shiftStart,
+          shiftEnd: newVersion.shiftEnd,
+          policyVersionsCount: boundedVersions.length,
         },
       });
     });
 
     return sendJson(res, 200, {
       success: true,
-      settings: nextSettings,
+      settings: savedSettings,
     });
   } catch (err: any) {
     return sendJson(res, err?.statusCode || 500, {

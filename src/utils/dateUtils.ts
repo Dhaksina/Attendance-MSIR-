@@ -22,9 +22,36 @@ const istFormatter = new Intl.DateTimeFormat('en-CA', {
   hour12: false,
 });
 
-export function getIstNowParts(date: Date = new Date()): IstNowParts {
+export function isValidIanaTimeZone(timeZone: string | undefined | null): boolean {
+  if (!timeZone || typeof timeZone !== 'string' || !timeZone.trim()) return false;
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: timeZone.trim() }).format(new Date());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getCompanyNowParts(
+  timeZone: string = IST_TIMEZONE,
+  date: Date = new Date()
+): IstNowParts {
+  const safeTz = isValidIanaTimeZone(timeZone) ? timeZone.trim() : IST_TIMEZONE;
+  const formatter =
+    safeTz === IST_TIMEZONE
+      ? istFormatter
+      : new Intl.DateTimeFormat('en-CA', {
+          timeZone: safeTz,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: false,
+        });
   const partsMap: Record<string, string> = {};
-  for (const part of istFormatter.formatToParts(date)) {
+  for (const part of formatter.formatToParts(date)) {
     if (part.type !== 'literal') {
       partsMap[part.type] = part.value;
     }
@@ -47,6 +74,19 @@ export function getIstNowParts(date: Date = new Date()): IstNowParts {
     second,
     dateStr: `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
   };
+}
+
+export function getCompanyDateString(timeZone: string = IST_TIMEZONE, date: Date = new Date()): string {
+  return getCompanyNowParts(timeZone, date).dateStr;
+}
+
+export function getCompanyNow(timeZone: string = IST_TIMEZONE, date: Date = new Date()): Date {
+  const p = getCompanyNowParts(timeZone, date);
+  return new Date(p.year, p.month0, p.day, p.hour, p.minute, p.second, 0);
+}
+
+export function getIstNowParts(date: Date = new Date()): IstNowParts {
+  return getCompanyNowParts(IST_TIMEZONE, date);
 }
 
 export function getIstDateString(date: Date = new Date()): string {
@@ -213,4 +253,51 @@ export function addDaysIso(dateStr: string, deltaDays: number): string {
   const utc = Date.UTC(parts.year, parts.month0, parts.day) + deltaDays * 86_400_000;
   const d = new Date(utc);
   return formatIsoDate(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
+/**
+ * Computes contiguous, non-overlapping attendance period boundaries for `(year, month0)`
+ * given a company-configured `cycleStartDay` (1..31, default 1).
+ * Short months (e.g. Feb with cycleStartDay=30/31) clamp safely without gaps or overlaps.
+ */
+export function getAttendanceCycleRange(
+  year: number,
+  month0: number,
+  cycleStartDay: number = 1
+): { startDate: string; endDate: string; dates: string[]; daysInCycle: number } {
+  const safeDay = Number.isInteger(cycleStartDay) ? Math.min(31, Math.max(1, cycleStartDay)) : 1;
+  let startDate: string;
+  let endDate: string;
+
+  if (safeDay === 1) {
+    const dim = new Date(Date.UTC(year, month0 + 1, 0)).getUTCDate();
+    startDate = formatIsoDate(year, month0, 1);
+    endDate = formatIsoDate(year, month0, dim);
+  } else {
+    const prevYear = month0 === 0 ? year - 1 : year;
+    const prevMonth0 = month0 === 0 ? 11 : month0 - 1;
+    const prevDim = new Date(Date.UTC(prevYear, prevMonth0 + 1, 0)).getUTCDate();
+    const curDim = new Date(Date.UTC(year, month0 + 1, 0)).getUTCDate();
+
+    const startDayClamped = Math.min(safeDay, prevDim);
+    const nextCycleStartClamped = Math.min(safeDay, curDim);
+
+    startDate = formatIsoDate(prevYear, prevMonth0, startDayClamped);
+    const nextCycleStartDate = formatIsoDate(year, month0, nextCycleStartClamped);
+    endDate = addDaysIso(nextCycleStartDate, -1);
+  }
+
+  const dates: string[] = [];
+  let cursor = startDate;
+  while (cursor <= endDate && dates.length < 35) {
+    dates.push(cursor);
+    cursor = addDaysIso(cursor, 1);
+  }
+
+  return {
+    startDate,
+    endDate,
+    dates,
+    daysInCycle: dates.length,
+  };
 }

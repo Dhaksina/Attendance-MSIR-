@@ -12,16 +12,20 @@ import {
   fromPaise,
   MAX_SINGLE_EXPENSE_PAISE,
   mergeClaimsSettingsFromDoc,
+  MONEY_PRECISION_VERSION,
+  MoneyMismatchDiagnostic,
   parseIsoDateParts,
   parseMonthKey,
+  readClaimFieldPaise,
+  readOptionalClaimFieldPaise,
   recomputeClaimTotalsPaise,
   stripUndefinedDeep,
-  toPaise,
+  validateDualMoneyInput,
 } from './_shared.js';
 
 export type SiteAllowanceAction = 'generate' | 'adjust' | 'reject';
 
-const MSIR_DEFAULT_SITE_ALLOWANCE_RATE = 50;
+const MSIR_DEFAULT_SITE_ALLOWANCE_RATE_PAISE = 5000;
 const ONSITE_LOCATION_TYPES = new Set(['Client On-Site', 'Field Work']);
 const DEFAULT_WEEKLY_OFFS = [0, 6];
 const DEFAULT_DECLARED_HOLIDAY_DATES = [
@@ -166,13 +170,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           throw err;
         }
 
+        const mismatchDiagnostics: MoneyMismatchDiagnostic[] = [];
         const existingClaim = claimSnap.exists ? (claimSnap.data() as Record<string, any>) : null;
+        const existingPaidPaise = existingClaim
+          ? readClaimFieldPaise(existingClaim, 'totalPaidPaise', 'totalPaid', mismatchDiagnostics, `claim:${claimId}`)
+          : 0;
         if (
           existingClaim &&
           (existingClaim.status === 'Paid' ||
             existingClaim.status === 'Partially Paid' ||
             existingClaim.status === 'Rejected' ||
-            Number(existingClaim.totalPaid || 0) > 0)
+            existingPaidPaise > 0)
         ) {
           const err: any = new Error(
             `Cannot generate site allowance for claim in "${existingClaim.status}" status.`
@@ -191,11 +199,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           throw err;
         }
 
-        const configuredRate = Number(empAllowanceCfg.dailyRate);
-        const dailyRate =
-          Number.isFinite(configuredRate) && configuredRate > 0
-            ? fromPaise(toPaise(configuredRate))
-            : MSIR_DEFAULT_SITE_ALLOWANCE_RATE;
+        const configuredRateOpt = readOptionalClaimFieldPaise(
+          empAllowanceCfg,
+          'dailyRatePaise',
+          'dailyRate',
+          mismatchDiagnostics,
+          `claimsSettings:${caller.companyId}:siteAllowance:${employeeId}`
+        );
+        const dailyRatePaise =
+          configuredRateOpt !== undefined && configuredRateOpt > 0
+            ? configuredRateOpt
+            : MSIR_DEFAULT_SITE_ALLOWANCE_RATE_PAISE;
+        const dailyRate = fromPaise(dailyRatePaise);
 
         const attSettings = attSettingsSnap.exists ? attSettingsSnap.data() || {} : {};
         const holidayDates = extractHolidayDates(attSettings.holidays);
@@ -264,9 +279,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             if (r.status !== 'Present') return false;
             const locType = String(
               r.locationData?.locationType ||
-                r.checkOutLocationData?.locationType ||
-                r.locationType ||
-                ''
+              r.checkOutLocationData?.locationType ||
+              r.locationType ||
+              ''
             ).trim();
             if (!ONSITE_LOCATION_TYPES.has(locType)) return false;
 
@@ -288,7 +303,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         const eligibleDates = Array.from(eligibleDatesSet).sort();
         const eligiblePresentDays = eligibleDates.length;
-        const generatedPaise = toPaise(dailyRate) * eligiblePresentDays;
+        const generatedPaise = dailyRatePaise * eligiblePresentDays;
         const generatedAmount = fromPaise(generatedPaise);
 
         const lineItem = {
@@ -298,8 +313,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           eligibleDates,
           excludedHalfDaysCount,
           dailyRate,
+          dailyRatePaise,
           generatedAmount,
+          generatedPaise,
           approvedAmount: generatedAmount,
+          approvedPaise: generatedPaise,
           status: 'Generated',
           generatedAt: nowIso,
         };
@@ -314,7 +332,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           eligiblePresentDays,
           eligibleDates,
           dailyRate,
+          dailyRatePaise,
           generatedAmount,
+          generatedPaise,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
           generatedAt: nowIso,
           generatedBy: `${actorName} (${caller.employeeId})`,
         });
@@ -322,29 +343,37 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         tx.create(runRef, runRecord);
 
         const visits = existingClaim && Array.isArray(existingClaim.visits) ? existingClaim.visits : [];
-        const totals = recomputeClaimTotalsPaise(visits, lineItem);
+        const totals = recomputeClaimTotalsPaise(visits, lineItem, mismatchDiagnostics);
         const prevVersion = Number(existingClaim?.currentVersion || 0);
         const shouldCreateRevision = Boolean(existingClaim && prevVersion > 0);
         const nextVersion = shouldCreateRevision ? prevVersion + 1 : prevVersion;
 
         const isReviewOrApproved = Boolean(
           existingClaim &&
-            ['Manager Approved', 'Pending Admin Review', 'Awaiting Payment', 'Approved', 'Partially Approved'].includes(
-              String(existingClaim.status)
-            )
+          ['Manager Approved', 'Pending Admin Review', 'Awaiting Payment', 'Approved', 'Partially Approved'].includes(
+            String(existingClaim.status)
+          )
         );
-        const newTotalApproved = isReviewOrApproved
-          ? fromPaise(totals.totalApprovedPaise)
-          : fromPaise(toPaise(Number(existingClaim?.totalApproved || 0)));
-        const newAdvanceApproved = isReviewOrApproved
-          ? fromPaise(totals.advanceApprovedPaise)
-          : fromPaise(toPaise(Number(existingClaim?.advanceApproved || 0)));
-        const newGrossApproved = isReviewOrApproved
-          ? fromPaise(totals.grossApprovedPaise)
-          : fromPaise(toPaise(Number(existingClaim?.grossApproved ?? existingClaim?.totalApproved ?? 0)));
-        const newOutstanding = isReviewOrApproved
-          ? fromPaise(Math.max(0, totals.totalApprovedPaise - toPaise(Number(existingClaim?.totalPaid || 0))))
-          : fromPaise(toPaise(Number(existingClaim?.outstandingPayable || 0)));
+        const existingAppPaise = existingClaim
+          ? readClaimFieldPaise(existingClaim, 'totalApprovedPaise', 'totalApproved', mismatchDiagnostics, `claim:${claimId}`)
+          : 0;
+        const existingAdvAppPaise = existingClaim
+          ? readClaimFieldPaise(existingClaim, 'advanceApprovedPaise', 'advanceApproved', mismatchDiagnostics, `claim:${claimId}`)
+          : 0;
+        const existingGrossAppOpt = existingClaim
+          ? readOptionalClaimFieldPaise(existingClaim, 'grossApprovedPaise', 'grossApproved', mismatchDiagnostics, `claim:${claimId}`)
+          : undefined;
+        const existingGrossAppPaise = existingGrossAppOpt !== undefined ? existingGrossAppOpt : existingAppPaise;
+        const existingOutPaise = existingClaim
+          ? readClaimFieldPaise(existingClaim, 'outstandingPayablePaise', 'outstandingPayable', mismatchDiagnostics, `claim:${claimId}`)
+          : 0;
+
+        const newTotalApprovedPaise = isReviewOrApproved ? totals.totalApprovedPaise : existingAppPaise;
+        const newAdvanceApprovedPaise = isReviewOrApproved ? totals.advanceApprovedPaise : existingAdvAppPaise;
+        const newGrossApprovedPaise = isReviewOrApproved ? totals.grossApprovedPaise : existingGrossAppPaise;
+        const newOutstandingPaise = isReviewOrApproved
+          ? Math.max(0, totals.totalApprovedPaise - existingPaidPaise)
+          : existingOutPaise;
 
         const updatedClaim = stripUndefinedDeep({
           id: claimId,
@@ -363,13 +392,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           visits,
           siteAllowance: lineItem,
           totalClaimed: fromPaise(totals.totalClaimedPaise),
+          totalClaimedPaise: totals.totalClaimedPaise,
           personalClaimed: fromPaise(totals.personalClaimedPaise),
+          personalClaimedPaise: totals.personalClaimedPaise,
           advanceClaimed: fromPaise(totals.advanceClaimedPaise),
-          totalApproved: newTotalApproved,
-          advanceApproved: newAdvanceApproved,
-          grossApproved: newGrossApproved,
-          totalPaid: fromPaise(toPaise(Number(existingClaim?.totalPaid || 0))),
-          outstandingPayable: newOutstanding,
+          advanceClaimedPaise: totals.advanceClaimedPaise,
+          totalApproved: fromPaise(newTotalApprovedPaise),
+          totalApprovedPaise: newTotalApprovedPaise,
+          advanceApproved: fromPaise(newAdvanceApprovedPaise),
+          advanceApprovedPaise: newAdvanceApprovedPaise,
+          grossApproved: fromPaise(newGrossApprovedPaise),
+          grossApprovedPaise: newGrossApprovedPaise,
+          totalPaid: fromPaise(existingPaidPaise),
+          ...(existingClaim?.totalPaidPaise !== undefined || !existingClaim ? { totalPaidPaise: existingPaidPaise } : {}),
+          outstandingPayable: fromPaise(newOutstandingPaise),
+          outstandingPayablePaise: newOutstandingPaise,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
           hasExcessClaims: Boolean(existingClaim?.hasExcessClaims),
           isLateSubmission: Boolean(existingClaim?.isLateSubmission),
           lateExceptionId: existingClaim?.lateExceptionId,
@@ -433,16 +471,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             employeeId,
             claimMonthKey,
             dailyRate,
+            dailyRatePaise,
             eligiblePresentDays,
             generatedAmount,
+            generatedPaise,
+            moneyPrecisionVersion: MONEY_PRECISION_VERSION,
           },
           details: {
             employeeId,
             claimMonthKey,
             dailyRate,
+            dailyRatePaise,
             eligiblePresentDays,
             eligibleDates,
             generatedAmount,
+            generatedPaise,
+            moneyPrecisionVersion: MONEY_PRECISION_VERSION,
+            ...(mismatchDiagnostics.length > 0 ? { moneyMismatchDiagnostics: mismatchDiagnostics } : {}),
           },
         });
 
@@ -471,11 +516,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   let newApprovedPaise = 0;
   if (action === 'adjust') {
-    const rawAmt = Number(body.approvedAmount);
-    if (!Number.isFinite(rawAmt) || rawAmt < 0 || toPaise(rawAmt) > MAX_SINGLE_EXPENSE_PAISE) {
-      return sendJson(res, 400, { error: 'Invalid Site Allowance approvedAmount.' });
+    const amtCheck = validateDualMoneyInput(body.approvedPaise, body.approvedAmount, {
+      allowNegative: false,
+      allowZero: true,
+      maxPaise: MAX_SINGLE_EXPENSE_PAISE,
+      maxDecimalPlaces: 2,
+      fieldName: 'approvedAmount',
+      paiseFieldName: 'approvedPaise',
+    });
+    if (!amtCheck.ok || !amtCheck.provided || amtCheck.paise === undefined) {
+      return sendJson(res, 400, {
+        error: !amtCheck.ok ? amtCheck.error : 'Invalid Site Allowance approvedAmount.',
+      });
     }
-    newApprovedPaise = toPaise(rawAmt);
+    newApprovedPaise = amtCheck.paise;
   }
 
   const companyRef = db.doc(`companies/${caller.companyId}`);
@@ -507,7 +561,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         throw err;
       }
 
-      const totalPaidPaise = toPaise(Number(claim.totalPaid || 0));
+      const mismatchDiagnostics: MoneyMismatchDiagnostic[] = [];
+      const totalPaidPaise = readClaimFieldPaise(
+        claim,
+        'totalPaidPaise',
+        'totalPaid',
+        mismatchDiagnostics,
+        `claim:${claimId}`
+      );
       if (totalPaidPaise > 0 || claim.status === 'Paid' || claim.status === 'Partially Paid' || claim.status === 'Rejected') {
         const err: any = new Error(
           `Cannot modify Site Allowance after claim is "${claim.status}" or payment has started.`
@@ -517,33 +578,51 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
 
       const prevSiteAllowance = claim.siteAllowance as Record<string, any>;
-      const prevApproved = Number(prevSiteAllowance.approvedAmount ?? prevSiteAllowance.generatedAmount ?? 0);
+      const prevApprovedOpt = readOptionalClaimFieldPaise(
+        prevSiteAllowance,
+        'approvedPaise',
+        'approvedAmount',
+        mismatchDiagnostics,
+        `claim:${claimId}:siteAllowance`
+      );
+      const prevApprovedPaise =
+        prevApprovedOpt !== undefined
+          ? prevApprovedOpt
+          : readClaimFieldPaise(
+            prevSiteAllowance,
+            'generatedPaise',
+            'generatedAmount',
+            mismatchDiagnostics,
+            `claim:${claimId}:siteAllowance`
+          );
+      const prevApproved = fromPaise(prevApprovedPaise);
       const newApproved = fromPaise(newApprovedPaise);
       const nextSaStatus = action === 'reject' || newApprovedPaise === 0 ? 'Rejected' : 'Edited';
 
       const updatedSiteAllowance = {
         ...prevSiteAllowance,
         approvedAmount: newApproved,
+        approvedPaise: newApprovedPaise,
         status: nextSaStatus,
         adminRemarks: reason,
       };
 
-      const totals = recomputeClaimTotalsPaise(claim.visits || [], updatedSiteAllowance);
+      const totals = recomputeClaimTotalsPaise(claim.visits || [], updatedSiteAllowance, mismatchDiagnostics);
       const isReviewOrApproved = ['Manager Approved', 'Pending Admin Review', 'Awaiting Payment', 'Approved', 'Partially Approved'].includes(
         String(claim.status)
       );
-      const nextTotalApproved = isReviewOrApproved
-        ? fromPaise(totals.totalApprovedPaise)
-        : fromPaise(toPaise(Number(claim.totalApproved || 0)));
-      const nextAdvanceApproved = isReviewOrApproved
-        ? fromPaise(totals.advanceApprovedPaise)
-        : fromPaise(toPaise(Number(claim.advanceApproved || 0)));
-      const nextGrossApproved = isReviewOrApproved
-        ? fromPaise(totals.grossApprovedPaise)
-        : fromPaise(toPaise(Number(claim.grossApproved ?? claim.totalApproved ?? 0)));
-      const nextOutstanding = isReviewOrApproved
-        ? fromPaise(Math.max(0, totals.totalApprovedPaise - totalPaidPaise))
-        : fromPaise(toPaise(Number(claim.outstandingPayable || 0)));
+      const prevTotalApprovedPaise = readClaimFieldPaise(claim, 'totalApprovedPaise', 'totalApproved', mismatchDiagnostics, `claim:${claimId}`);
+      const prevAdvApprovedPaise = readClaimFieldPaise(claim, 'advanceApprovedPaise', 'advanceApproved', mismatchDiagnostics, `claim:${claimId}`);
+      const prevGrossOpt = readOptionalClaimFieldPaise(claim, 'grossApprovedPaise', 'grossApproved', mismatchDiagnostics, `claim:${claimId}`);
+      const prevGrossApprovedPaise = prevGrossOpt !== undefined ? prevGrossOpt : prevTotalApprovedPaise;
+      const prevOutstandingPaise = readClaimFieldPaise(claim, 'outstandingPayablePaise', 'outstandingPayable', mismatchDiagnostics, `claim:${claimId}`);
+
+      const nextTotalApprovedPaise = isReviewOrApproved ? totals.totalApprovedPaise : prevTotalApprovedPaise;
+      const nextAdvanceApprovedPaise = isReviewOrApproved ? totals.advanceApprovedPaise : prevAdvApprovedPaise;
+      const nextGrossApprovedPaise = isReviewOrApproved ? totals.grossApprovedPaise : prevGrossApprovedPaise;
+      const nextOutstandingPaise = isReviewOrApproved
+        ? Math.max(0, totals.totalApprovedPaise - totalPaidPaise)
+        : prevOutstandingPaise;
 
       const prevVersion = Number(claim.currentVersion || 0);
       const shouldCreateRevision = prevVersion > 0;
@@ -553,13 +632,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         ...claim,
         siteAllowance: updatedSiteAllowance,
         totalClaimed: fromPaise(totals.totalClaimedPaise),
+        totalClaimedPaise: totals.totalClaimedPaise,
         personalClaimed: fromPaise(totals.personalClaimedPaise),
+        personalClaimedPaise: totals.personalClaimedPaise,
         advanceClaimed: fromPaise(totals.advanceClaimedPaise),
-        totalApproved: nextTotalApproved,
-        advanceApproved: nextAdvanceApproved,
-        grossApproved: nextGrossApproved,
+        advanceClaimedPaise: totals.advanceClaimedPaise,
+        totalApproved: fromPaise(nextTotalApprovedPaise),
+        totalApprovedPaise: nextTotalApprovedPaise,
+        advanceApproved: fromPaise(nextAdvanceApprovedPaise),
+        advanceApprovedPaise: nextAdvanceApprovedPaise,
+        grossApproved: fromPaise(nextGrossApprovedPaise),
+        grossApprovedPaise: nextGrossApprovedPaise,
         totalPaid: fromPaise(totalPaidPaise),
-        outstandingPayable: nextOutstanding,
+        ...(claim.totalPaidPaise !== undefined ? { totalPaidPaise } : {}),
+        outstandingPayable: fromPaise(nextOutstandingPaise),
+        outstandingPayablePaise: nextOutstandingPaise,
+        moneyPrecisionVersion: MONEY_PRECISION_VERSION,
         currentVersion: nextVersion,
         updatedAt: nowIso,
       });
@@ -612,14 +700,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         targetType: 'claim',
         targetId: claimId,
         ipAddress: getClientIp(req),
-        before: { status: prevSiteAllowance.status, approvedAmount: prevApproved },
-        after: { status: nextSaStatus, approvedAmount: newApproved },
+        before: { status: prevSiteAllowance.status, approvedAmount: prevApproved, approvedPaise: prevApprovedPaise },
+        after: { status: nextSaStatus, approvedAmount: newApproved, approvedPaise: newApprovedPaise, moneyPrecisionVersion: MONEY_PRECISION_VERSION },
         details: {
           employeeId: claim.employeeId,
           previousAmount: prevApproved,
+          previousPaise: prevApprovedPaise,
           newAmount: newApproved,
+          newPaise: newApprovedPaise,
           sourceDates: prevSiteAllowance.eligibleDates || [],
           reason,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
+          ...(mismatchDiagnostics.length > 0 ? { moneyMismatchDiagnostics: mismatchDiagnostics } : {}),
         },
       });
 

@@ -23,6 +23,10 @@ import { useAuth } from '../context/AuthContext';
 import { useAttendance } from '../context/AttendanceContext';
 import { useClaims } from '../context/ClaimsContext';
 import { dbService } from '../services/dbService';
+import {
+  fetchAbsenceProcessingRunsApi,
+  triggerAbsenceProcessingApi,
+} from '../services/authApi';
 import { CompanyHolidayConfig } from '../types';
 import { DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
 import { DEFAULT_WEEKLY_OFF_DAYS } from '../utils/dateUtils';
@@ -69,6 +73,32 @@ export const SettingsPage: React.FC = () => {
 
   // Form states (company attendance policy loaded from companies/{companyId}/settings/attendance)
   const [gracePeriod, setGracePeriod] = useState('10');
+  const [absenceProcessingDelay, setAbsenceProcessingDelay] = useState('30');
+  const [attendanceGoLiveDate, setAttendanceGoLiveDate] = useState('');
+  const [attendanceCycleStartDay, setAttendanceCycleStartDay] = useState('1');
+  const [companyTimezone, setCompanyTimezone] = useState('Asia/Kolkata');
+  const [effectiveFrom, setEffectiveFrom] = useState(() =>
+    new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+  );
+  const [confirmRetroactive, setConfirmRetroactive] = useState(false);
+  const [changeReason, setChangeReason] = useState('');
+  const [policyVersions, setPolicyVersions] = useState<
+    Array<{
+      versionId: string;
+      effectiveFrom: string;
+      shiftStart: string;
+      shiftEnd: string;
+      attendanceCycleStartDay?: number;
+      timezone?: string;
+      attendanceGoLiveDate?: string | null;
+      isRetroactive?: boolean;
+      changeReason?: string;
+    }>
+  >([]);
+  const [absenceRuns, setAbsenceRuns] = useState<Array<Record<string, any>>>([]);
+  const [absenceRunBusy, setAbsenceRunBusy] = useState(false);
+  const [absenceRunDate, setAbsenceRunDate] = useState('');
+  const [absenceRunError, setAbsenceRunError] = useState<string | null>(null);
   const [geofenceRadius, setGeofenceRadius] = useState('2000');
   const [autoCheckout, setAutoCheckout] = useState(true);
   const [weeklyOffDays, setWeeklyOffDays] = useState<number[]>(DEFAULT_WEEKLY_OFF_DAYS);
@@ -93,11 +123,24 @@ export const SettingsPage: React.FC = () => {
     setSettingsLoading(true);
     dbService
       .getAttendanceSettings(effectiveCompanyId)
-      .then((loaded) => {
+      .then(async (loaded) => {
         if (cancelled || !loaded) return;
         setShiftStart(loaded.shiftStart);
         setShiftEnd(loaded.shiftEnd);
         setGracePeriod(String(loaded.gracePeriodMinutes));
+        setAbsenceProcessingDelay(String(loaded.absenceProcessingDelayMinutes ?? 30));
+        setAttendanceGoLiveDate(loaded.attendanceGoLiveDate || '');
+        setAttendanceCycleStartDay(String(loaded.attendanceCycleStartDay ?? 1));
+        setCompanyTimezone(loaded.timezone || 'Asia/Kolkata');
+        let allVersions = Array.isArray(loaded.policyVersions) ? loaded.policyVersions : [];
+        if (loaded.hasArchivedPolicyVersions) {
+          const archived = await dbService.getArchivedAttendancePolicyVersions(effectiveCompanyId);
+          if (!cancelled && archived.length > 0) {
+            const inlineDates = new Set(allVersions.map((v) => v.effectiveFrom));
+            allVersions = [...archived.filter((v) => !inlineDates.has(v.effectiveFrom)), ...allVersions];
+          }
+        }
+        if (!cancelled) setPolicyVersions(allVersions);
         setGeofenceRadius(String(loaded.geofenceRadiusMeters));
         setAutoCheckout(loaded.autoCheckout);
         setWeeklyOffDays(loaded.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS);
@@ -116,6 +159,43 @@ export const SettingsPage: React.FC = () => {
     };
   }, [effectiveCompanyId]);
 
+  useEffect(() => {
+    if (role !== 'admin' || !effectiveCompanyId) return;
+    let cancelled = false;
+    fetchAbsenceProcessingRunsApi()
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.runs)) {
+          setAbsenceRuns(res.runs);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveCompanyId, role]);
+
+  const handleRunAbsenceProcessing = async () => {
+    setAbsenceRunError(null);
+    setAbsenceRunBusy(true);
+    try {
+      const res = await triggerAbsenceProcessingApi(absenceRunDate.trim() || undefined);
+      const runsRes = await fetchAbsenceProcessingRunsApi().catch(() => ({ runs: [] }));
+      if (Array.isArray(runsRes.runs) && runsRes.runs.length > 0) {
+        setAbsenceRuns(runsRes.runs);
+      } else if (res.result) {
+        setAbsenceRuns((prev) => [res.result, ...prev].slice(0, 20));
+      }
+      setSettingsFeedback({
+        type: 'success',
+        message: `Absence processing (${res.result.targetDate}): ${res.result.status} — Marked Absent: ${res.result.markedAbsentCount}, Excluded: ${res.result.excludedCount}, Failed: ${res.result.failedCount}.`,
+      });
+    } catch (err: any) {
+      setAbsenceRunError(err?.message || 'Unable to run absence processing.');
+    } finally {
+      setAbsenceRunBusy(false);
+    }
+  };
+
   const handleSave = async () => {
     setSettingsFeedback(null);
     if (activeTab === 'attendance' || role === 'admin') {
@@ -127,13 +207,49 @@ export const SettingsPage: React.FC = () => {
         return;
       }
       const graceNum = Number(gracePeriod);
+      const delayNum = Number(absenceProcessingDelay);
+      const cycleDayNum = Number(attendanceCycleStartDay);
       const radiusNum = Number(geofenceRadius);
       if (!Number.isFinite(graceNum) || graceNum < 0 || graceNum > 180) {
         setSettingsFeedback({ type: 'error', message: 'Grace period must be between 0 and 180 minutes.' });
         return;
       }
+      if (!Number.isFinite(delayNum) || delayNum < 0 || delayNum > 240) {
+        setSettingsFeedback({
+          type: 'error',
+          message: 'Absence processing delay must be between 0 and 240 minutes.',
+        });
+        return;
+      }
+      if (!Number.isInteger(cycleDayNum) || cycleDayNum < 1 || cycleDayNum > 31) {
+        setSettingsFeedback({
+          type: 'error',
+          message: 'Attendance cycle start day must be an integer between 1 and 31.',
+        });
+        return;
+      }
+      if (attendanceGoLiveDate && !/^\d{4}-\d{2}-\d{2}$/.test(attendanceGoLiveDate)) {
+        setSettingsFeedback({
+          type: 'error',
+          message: 'Attendance Go-Live Date must be a valid YYYY-MM-DD date.',
+        });
+        return;
+      }
       if (!Number.isFinite(radiusNum) || radiusNum < 50 || radiusNum > 50000) {
         setSettingsFeedback({ type: 'error', message: 'Geofence radius must be between 50 and 50,000 meters.' });
+        return;
+      }
+      const companyTodayStr = new Date().toLocaleDateString('en-CA', {
+        timeZone: companyTimezone || 'Asia/Kolkata',
+      });
+      const effDate = effectiveFrom.trim() || companyTodayStr;
+      const isRetro = effDate < companyTodayStr;
+      if (isRetro && (!confirmRetroactive || !changeReason.trim())) {
+        setSettingsFeedback({
+          type: 'error',
+          message:
+            'Retroactive policy changes require checking the confirmation box and entering a change reason.',
+        });
         return;
       }
       setSettingsSaving(true);
@@ -142,12 +258,33 @@ export const SettingsPage: React.FC = () => {
           shiftStart,
           shiftEnd,
           gracePeriodMinutes: Math.round(graceNum),
+          absenceProcessingDelayMinutes: Math.round(delayNum),
+          attendanceGoLiveDate: attendanceGoLiveDate.trim() || null,
+          attendanceCycleStartDay: cycleDayNum,
+          timezone: companyTimezone,
+          effectiveFrom: effDate,
+          confirmRetroactive: isRetro ? confirmRetroactive : false,
+          ...(changeReason.trim() ? { changeReason: changeReason.trim() } : {}),
           geofenceRadiusMeters: Math.round(radiusNum),
           autoCheckout,
           weeklyOffDays: [...weeklyOffDays].sort((a, b) => a - b),
           holidays: [...holidays].sort((a, b) => a.date.localeCompare(b.date)),
           updatedBy: user?.employeeId || 'admin',
         });
+        const refreshed = await dbService.getAttendanceSettings(effectiveCompanyId);
+        if (refreshed?.policyVersions) {
+          let allVersions = refreshed.policyVersions;
+          if (refreshed.hasArchivedPolicyVersions) {
+            const archived = await dbService.getArchivedAttendancePolicyVersions(effectiveCompanyId);
+            if (archived.length > 0) {
+              const inlineDates = new Set(allVersions.map((v) => v.effectiveFrom));
+              allVersions = [...archived.filter((v) => !inlineDates.has(v.effectiveFrom)), ...allVersions];
+            }
+          }
+          setPolicyVersions(allVersions);
+        }
+        setConfirmRetroactive(false);
+        setChangeReason('');
         await refreshAttendanceSettings();
         setSettingsFeedback({
           type: 'success',
@@ -351,6 +488,24 @@ export const SettingsPage: React.FC = () => {
 
                 <div>
                   <label className="text-xs font-bold text-[#172033] block mb-1">
+                    Absence Cutoff Delay After Shift End (Minutes)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="240"
+                    value={absenceProcessingDelay}
+                    disabled={role !== 'admin'}
+                    onChange={(e) => setAbsenceProcessingDelay(e.target.value)}
+                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
+                  />
+                  <p className="text-[11px] text-[#667085] mt-1">
+                    Before shift end + {absenceProcessingDelay || 30} mins, unpunched employees show as Not Marked instead of Absent.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-[#172033] block mb-1">
                     Campus Geofence Radius (Meters)
                   </label>
                   <input
@@ -364,7 +519,209 @@ export const SettingsPage: React.FC = () => {
                     Mobile & browser check-in enforces this HQ geofence radius.
                   </p>
                 </div>
+
+                <div>
+                  <label className="text-xs font-bold text-[#172033] block mb-1">
+                    Attendance Go-Live Date
+                  </label>
+                  <input
+                    type="date"
+                    value={attendanceGoLiveDate}
+                    disabled={role !== 'admin'}
+                    onChange={(e) => setAttendanceGoLiveDate(e.target.value)}
+                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
+                  />
+                  <p className="text-[11px] text-[#667085] mt-1">
+                    Dates before this effective date show as Not Applicable instead of Absent.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-[#172033] block mb-1">
+                    Attendance Cycle Start Day (1–31)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="31"
+                    value={attendanceCycleStartDay}
+                    disabled={role !== 'admin'}
+                    onChange={(e) => setAttendanceCycleStartDay(e.target.value)}
+                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
+                  />
+                  <p className="text-[11px] text-[#667085] mt-1">
+                    1 = calendar month. Days 2–31 clamp safely on shorter months; payroll cycles remain independent.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-[#172033] block mb-1">
+                    Company Attendance Timezone
+                  </label>
+                  <select
+                    value={companyTimezone}
+                    disabled={role !== 'admin'}
+                    onChange={(e) => setCompanyTimezone(e.target.value)}
+                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
+                  >
+                    <option value="Asia/Kolkata">Asia/Kolkata (IST, UTC+05:30)</option>
+                    <option value="UTC">UTC (UTC+00:00)</option>
+                    <option value="Asia/Dubai">Asia/Dubai (GST, UTC+04:00)</option>
+                    <option value="Asia/Singapore">Asia/Singapore (SGT, UTC+08:00)</option>
+                    <option value="Europe/London">Europe/London (GMT/BST)</option>
+                    <option value="America/New_York">America/New_York (EST/EDT)</option>
+                    <option value="America/Los_Angeles">America/Los_Angeles (PST/PDT)</option>
+                    <option value="Australia/Sydney">Australia/Sydney (AEST/AEDT)</option>
+                  </select>
+                  <p className="text-[11px] text-[#667085] mt-1">
+                    Used for daily shift cutoffs, check-in dates, and dashboard status evaluation.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-[#172033] block mb-1">
+                    Policy Effective From Date
+                  </label>
+                  <input
+                    type="date"
+                    value={effectiveFrom}
+                    disabled={role !== 'admin'}
+                    onChange={(e) => setEffectiveFrom(e.target.value)}
+                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
+                  />
+                  <p className="text-[11px] text-[#667085] mt-1">
+                    Historical dates retain their prior policy version; future dates apply from this date onward.
+                  </p>
+                </div>
               </div>
+
+              {role === 'admin' && (
+                <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] space-y-3">
+                  <div>
+                    <label className="text-xs font-bold text-[#172033] block mb-1">
+                      Policy Change Reason (required for retroactive changes)
+                    </label>
+                    <input
+                      type="text"
+                      value={changeReason}
+                      onChange={(e) => setChangeReason(e.target.value)}
+                      placeholder="e.g. Updated shift policy effective from new month"
+                      className="w-full px-3 py-2 bg-white border border-[#E4EAF1] rounded-xl text-xs sm:text-sm focus:outline-none focus:border-[#3D78C5]"
+                    />
+                  </div>
+                  {effectiveFrom &&
+                    effectiveFrom <
+                      new Date().toLocaleDateString('en-CA', {
+                        timeZone: companyTimezone || 'Asia/Kolkata',
+                      }) && (
+                      <label className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={confirmRetroactive}
+                          onChange={(e) => setConfirmRetroactive(e.target.checked)}
+                          className="mt-0.5 w-4 h-4 rounded text-amber-600"
+                        />
+                        <span>
+                          <strong>Retroactive Policy Confirmation:</strong> I confirm updating attendance rules effective{' '}
+                          <span className="font-mono">{effectiveFrom}</span>. Finalized payroll, claims, and Comp Off payouts will not be silently altered.
+                        </span>
+                      </label>
+                    )}
+                </div>
+              )}
+
+              {policyVersions.length > 0 && (
+                <div className="pt-4 border-t border-[#E4EAF1] space-y-2">
+                  <span className="text-xs font-bold text-[#172033] block">
+                    Effective-Dated Policy History ({policyVersions.length} version{policyVersions.length === 1 ? '' : 's'})
+                  </span>
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                    {[...policyVersions].reverse().map((v) => (
+                      <div
+                        key={v.versionId}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E4EAF1] text-[11px] text-[#475467]"
+                      >
+                        <div className="font-semibold text-[#172033]">
+                          Effective {v.effectiveFrom}
+                          {v.isRetroactive && (
+                            <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold text-[10px]">
+                              Retroactive
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono">
+                          {v.shiftStart}–{v.shiftEnd} | Cycle: Day {v.attendanceCycleStartDay ?? 1} | {v.timezone || 'Asia/Kolkata'}
+                          {v.attendanceGoLiveDate ? ` | Go-Live: ${v.attendanceGoLiveDate}` : ''}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {role === 'admin' && (
+                <div className="pt-4 border-t border-[#E4EAF1] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <span className="text-xs font-bold text-[#172033] block">
+                        Automatic Absence Processing Status
+                      </span>
+                      <span className="text-[11px] text-[#667085]">
+                        Runs after configured shift cutoff; never overwrites Present, Leave, Holiday, or Regularization records.
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="date"
+                        value={absenceRunDate}
+                        onChange={(e) => setAbsenceRunDate(e.target.value)}
+                        className="px-2.5 py-1.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={absenceRunBusy}
+                        onClick={handleRunAbsenceProcessing}
+                        className="px-3 py-1.5 rounded-xl bg-[#123B66] text-white text-xs font-bold hover:bg-[#0f3154] disabled:opacity-60"
+                      >
+                        {absenceRunBusy ? 'Processing...' : 'Run Absence Check'}
+                      </button>
+                    </div>
+                  </div>
+                  {absenceRunError && (
+                    <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                      {absenceRunError}
+                    </div>
+                  )}
+                  {absenceRuns.length > 0 && (
+                    <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                      {absenceRuns.slice(0, 8).map((r) => (
+                        <div
+                          key={r.runId}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E4EAF1] text-[11px]"
+                        >
+                          <div className="font-semibold text-[#172033]">
+                            {r.targetDate} ({r.timezone}) —{' '}
+                            <span
+                              className={
+                                r.status === 'partial_failure'
+                                  ? 'text-red-600'
+                                  : r.status === 'skipped_before_cutoff'
+                                    ? 'text-amber-700'
+                                    : 'text-emerald-700'
+                              }
+                            >
+                              {r.status}
+                            </span>
+                          </div>
+                          <div className="text-[#475467] font-mono">
+                            Marked: {r.markedAbsentCount ?? 0} | Excluded: {r.excludedCount ?? 0} | Existing: {r.alreadyRecordedCount ?? 0} | Failed: {r.failedCount ?? 0}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="pt-4 border-t border-[#E4EAF1] space-y-3">
                 <label className="flex items-center justify-between p-3.5 bg-[#F8FAFC] rounded-2xl border border-[#E4EAF1] cursor-pointer">

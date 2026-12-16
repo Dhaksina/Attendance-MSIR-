@@ -1,8 +1,13 @@
 import type { Firestore, Transaction, DocumentReference, DocumentSnapshot, QuerySnapshot } from 'firebase-admin/firestore';
 import {
+  MONEY_PRECISION_VERSION,
+  MoneyMismatchDiagnostic,
   computeBikeExpensePaise,
   fromPaise,
+  readMoneyPaise,
+  readOptionalMoneyPaise,
   toPaise,
+  validateDualMoneyInput,
 } from '../../src/utils/moneyEngine.js';
 import { getStorage } from 'firebase-admin/storage';
 import {
@@ -51,6 +56,7 @@ const ALLOWED_RECEIPT_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.
 const PETROL_KEYWORDS_REGEX = /\b(petrol|fuel|gasoline|diesel)\b/i;
 
 export {
+  MONEY_PRECISION_VERSION,
   computeBikeExpensePaise,
   fromPaise,
   inspectDualMoneyField,
@@ -61,6 +67,71 @@ export {
   tryParseRupeesToPaise,
   validateDualMoneyInput,
 } from '../../src/utils/moneyEngine.js';
+export type { MoneyMismatchDiagnostic } from '../../src/utils/moneyEngine.js';
+
+export function readClaimFieldPaise(
+  record: Record<string, any> | null | undefined,
+  paiseKey: string,
+  legacyRupeeKey: string,
+  diagnostics?: MoneyMismatchDiagnostic[],
+  contextLabel?: string
+): number {
+  try {
+    return readMoneyPaise(record, paiseKey, legacyRupeeKey, {
+      contextLabel,
+      onMismatch: diagnostics ? (d) => diagnostics.push(d) : undefined,
+    });
+  } catch (err: any) {
+    const bad: any = new Error(err?.message || `Corrupt monetary field "${paiseKey}".`);
+    bad.statusCode = 400;
+    throw bad;
+  }
+}
+
+export function readOptionalClaimFieldPaise(
+  record: Record<string, any> | null | undefined,
+  paiseKey: string,
+  legacyRupeeKey: string,
+  diagnostics?: MoneyMismatchDiagnostic[],
+  contextLabel?: string
+): number | undefined {
+  try {
+    return readOptionalMoneyPaise(record, paiseKey, legacyRupeeKey, {
+      contextLabel,
+      onMismatch: diagnostics ? (d) => diagnostics.push(d) : undefined,
+    });
+  } catch (err: any) {
+    const bad: any = new Error(err?.message || `Corrupt monetary field "${paiseKey}".`);
+    bad.statusCode = 400;
+    throw bad;
+  }
+}
+
+export function extractIdempotencyKey(
+  req: { headers?: Record<string, any> },
+  body: Record<string, any>
+): { ok: true; key: string | null } | { ok: false; error: string } {
+  const raw =
+    body?.idempotencyKey !== undefined
+      ? body.idempotencyKey
+      : req?.headers?.['x-idempotency-key'];
+  if (raw === undefined || raw === null) {
+    return { ok: true, key: null };
+  }
+  const trimmed = String(raw).trim();
+  if (!trimmed || trimmed.length > 120 || !/^[A-Za-z0-9._:-]+$/.test(trimmed)) {
+    return {
+      ok: false,
+      error: 'Invalid idempotencyKey: expected 1-120 alphanumeric/._:- characters.',
+    };
+  }
+  return { ok: true, key: trimmed };
+}
+
+export function idempotencyDocId(scope: string, key: string): string {
+  const safeScope = scope.replace(/[^A-Za-z0-9._:-]/g, '_');
+  return `${safeScope}__${key}`;
+}
 
 export function stripUndefinedDeep<T>(val: T): T {
   if (Array.isArray(val)) {
@@ -80,7 +151,8 @@ export function stripUndefinedDeep<T>(val: T): T {
 
 export function recomputeClaimTotalsPaise(
   visits: Array<{ expenses?: Array<Record<string, any>> }>,
-  siteAllowance?: Record<string, any> | null
+  siteAllowance?: Record<string, any> | null,
+  diagnostics?: MoneyMismatchDiagnostic[]
 ): {
   visitsClaimedPaise: number;
   expensesApprovedPaise: number;
@@ -103,11 +175,16 @@ export function recomputeClaimTotalsPaise(
 
   for (const v of visits || []) {
     for (const exp of v.expenses || []) {
-      const cPaise = toPaise(Number(exp.claimedAmount || 0));
-      const aPaise =
-        exp.approvedAmount !== undefined && exp.approvedAmount !== null
-          ? toPaise(Number(exp.approvedAmount))
-          : cPaise;
+      const expCtx = exp?.id ? `expense:${exp.id}` : 'expense';
+      const cPaise = readClaimFieldPaise(exp, 'claimedPaise', 'claimedAmount', diagnostics, expCtx);
+      const optAppPaise = readOptionalClaimFieldPaise(
+        exp,
+        'approvedPaise',
+        'approvedAmount',
+        diagnostics,
+        expCtx
+      );
+      const aPaise = optAppPaise !== undefined ? optAppPaise : cPaise;
       visitsClaimedPaise += cPaise;
       expensesApprovedPaise += aPaise;
       const isAdvanceSettled =
@@ -123,11 +200,23 @@ export function recomputeClaimTotalsPaise(
   }
 
   const allowanceGeneratedPaise = siteAllowance
-    ? toPaise(Number(siteAllowance.generatedAmount || 0))
+    ? readClaimFieldPaise(siteAllowance, 'generatedPaise', 'generatedAmount', diagnostics, 'siteAllowance')
     : 0;
+  const optAllowanceAppPaise =
+    siteAllowance && siteAllowance.status !== 'Rejected'
+      ? readOptionalClaimFieldPaise(
+        siteAllowance,
+        'approvedPaise',
+        'approvedAmount',
+        diagnostics,
+        'siteAllowance'
+      )
+      : undefined;
   const allowanceApprovedPaise =
     siteAllowance && siteAllowance.status !== 'Rejected'
-      ? toPaise(Number(siteAllowance.approvedAmount ?? siteAllowance.generatedAmount ?? 0))
+      ? optAllowanceAppPaise !== undefined
+        ? optAllowanceAppPaise
+        : allowanceGeneratedPaise
       : 0;
 
   const personalApprovedPaise = personalApprovedVisitsPaise + allowanceApprovedPaise;
@@ -207,16 +296,22 @@ export interface ServerCategoryConfig {
   requiresReceipt: boolean;
   hasCap: boolean;
   localCap: number | null;
+  localCapPaise?: number | null;
   outstationCap: number | null;
+  outstationCapPaise?: number | null;
   capByDesignation: boolean;
 }
 
 export interface ServerDesignationCapConfig {
   designation: string;
   mealLocalDailyCap: number;
+  mealLocalDailyCapPaise?: number;
   mealOutstationDailyCap: number;
+  mealOutstationDailyCapPaise?: number;
   lodgeLocalDailyCap: number;
+  lodgeLocalDailyCapPaise?: number;
   lodgeOutstationDailyCap: number;
+  lodgeOutstationDailyCapPaise?: number;
 }
 
 export interface ServerLateException {
@@ -231,44 +326,51 @@ export interface ServerLateException {
 export interface ServerClaimsSettings {
   companyId: string;
   ownBikeRatePerKm: number;
+  ownBikeRatePerKmPaise: number;
   mealReceiptRequiredAbove: number;
+  mealReceiptRequiredAbovePaise: number;
   submissionDeadlineDay: number;
   allowLateSubmissionsWithException: boolean;
   advanceSettlementMaxDays: number;
   categories: ServerCategoryConfig[];
   designationCaps: ServerDesignationCapConfig[];
   lateSubmissionExceptions: ServerLateException[];
+  moneyPrecisionVersion?: number;
 }
 
 const DEFAULT_SERVER_CATEGORIES: ServerCategoryConfig[] = [
-  { key: 'public_transport', label: 'Public Transport (Bus / Train / Metro)', enabled: true, requiresReceipt: true, hasCap: true, localCap: 300, outstationCap: 1500, capByDesignation: false },
-  { key: 'cab_taxi', label: 'Cab / Taxi / Auto', enabled: true, requiresReceipt: true, hasCap: true, localCap: 600, outstationCap: 2500, capByDesignation: false },
-  { key: 'own_bike', label: 'Own Bike Travel', enabled: true, requiresReceipt: false, hasCap: false, localCap: null, outstationCap: null, capByDesignation: false },
-  { key: 'lodge_hotel', label: 'Lodge / Hotel Stay', enabled: true, requiresReceipt: true, hasCap: true, localCap: 1500, outstationCap: 2500, capByDesignation: true },
-  { key: 'site_allowance', label: 'Site Allowance', enabled: true, requiresReceipt: false, hasCap: false, localCap: null, outstationCap: null, capByDesignation: false },
-  { key: 'meals', label: 'Meals & Refreshments', enabled: true, requiresReceipt: false, hasCap: true, localCap: 350, outstationCap: 600, capByDesignation: true },
-  { key: 'parking', label: 'Parking Charges', enabled: true, requiresReceipt: true, hasCap: false, localCap: null, outstationCap: null, capByDesignation: false },
-  { key: 'tolls', label: 'Highway / FASTag Tolls', enabled: true, requiresReceipt: true, hasCap: false, localCap: null, outstationCap: null, capByDesignation: false },
-  { key: 'other_approved', label: 'Other Approved Site Expenses', enabled: true, requiresReceipt: true, hasCap: true, localCap: 500, outstationCap: 1500, capByDesignation: false },
+  { key: 'public_transport', label: 'Public Transport (Bus / Train / Metro)', enabled: true, requiresReceipt: true, hasCap: true, localCap: 300, localCapPaise: 30000, outstationCap: 1500, outstationCapPaise: 150000, capByDesignation: false },
+  { key: 'cab_taxi', label: 'Cab / Taxi / Auto', enabled: true, requiresReceipt: true, hasCap: true, localCap: 600, localCapPaise: 60000, outstationCap: 2500, outstationCapPaise: 250000, capByDesignation: false },
+  { key: 'own_bike', label: 'Own Bike Travel', enabled: true, requiresReceipt: false, hasCap: false, localCap: null, localCapPaise: null, outstationCap: null, outstationCapPaise: null, capByDesignation: false },
+  { key: 'lodge_hotel', label: 'Lodge / Hotel Stay', enabled: true, requiresReceipt: true, hasCap: true, localCap: 1500, localCapPaise: 150000, outstationCap: 2500, outstationCapPaise: 250000, capByDesignation: true },
+  { key: 'site_allowance', label: 'Site Allowance', enabled: true, requiresReceipt: false, hasCap: false, localCap: null, localCapPaise: null, outstationCap: null, outstationCapPaise: null, capByDesignation: false },
+  { key: 'meals', label: 'Meals & Refreshments', enabled: true, requiresReceipt: false, hasCap: true, localCap: 350, localCapPaise: 35000, outstationCap: 600, outstationCapPaise: 60000, capByDesignation: true },
+  { key: 'parking', label: 'Parking Charges', enabled: true, requiresReceipt: true, hasCap: false, localCap: null, localCapPaise: null, outstationCap: null, outstationCapPaise: null, capByDesignation: false },
+  { key: 'tolls', label: 'Highway / FASTag Tolls', enabled: true, requiresReceipt: true, hasCap: false, localCap: null, localCapPaise: null, outstationCap: null, outstationCapPaise: null, capByDesignation: false },
+  { key: 'other_approved', label: 'Other Approved Site Expenses', enabled: true, requiresReceipt: true, hasCap: true, localCap: 500, localCapPaise: 50000, outstationCap: 1500, outstationCapPaise: 150000, capByDesignation: false },
 ];
 
 export function buildDefaultServerClaimsSettings(companyId: string): ServerClaimsSettings {
   return {
     companyId,
     ownBikeRatePerKm: 4,
+    ownBikeRatePerKmPaise: 400,
     mealReceiptRequiredAbove: 350,
+    mealReceiptRequiredAbovePaise: 35000,
     submissionDeadlineDay: 3,
     allowLateSubmissionsWithException: true,
     advanceSettlementMaxDays: 30,
     categories: DEFAULT_SERVER_CATEGORIES.map((c) => ({ ...c })),
     designationCaps: [],
     lateSubmissionExceptions: [],
+    moneyPrecisionVersion: MONEY_PRECISION_VERSION,
   };
 }
 
 export function mergeClaimsSettingsFromDoc(
   companyId: string,
-  docData?: Record<string, any> | null
+  docData?: Record<string, any> | null,
+  diagnostics?: MoneyMismatchDiagnostic[]
 ): ServerClaimsSettings {
   const base = buildDefaultServerClaimsSettings(companyId);
   if (!docData) return base;
@@ -276,19 +378,87 @@ export function mergeClaimsSettingsFromDoc(
   const rawCategories = Array.isArray(docData.categories) ? docData.categories : [];
   const categories = base.categories.map((defCat) => {
     const found = rawCategories.find((c: any) => c && c.key === defCat.key);
-    return found ? { ...defCat, ...found } : defCat;
+    if (!found) return defCat;
+    const localCapPaise = readOptionalClaimFieldPaise(
+      found,
+      'localCapPaise',
+      'localCap',
+      diagnostics,
+      `claimsSettings:${companyId}:cat:${defCat.key}:localCap`
+    );
+    const outstationCapPaise = readOptionalClaimFieldPaise(
+      found,
+      'outstationCapPaise',
+      'outstationCap',
+      diagnostics,
+      `claimsSettings:${companyId}:cat:${defCat.key}:outstationCap`
+    );
+    const mergedLocalPaise = localCapPaise !== undefined ? localCapPaise : defCat.localCapPaise ?? null;
+    const mergedOutPaise =
+      outstationCapPaise !== undefined ? outstationCapPaise : defCat.outstationCapPaise ?? null;
+    return {
+      ...defCat,
+      ...found,
+      localCapPaise: mergedLocalPaise,
+      localCap: mergedLocalPaise !== null && mergedLocalPaise !== undefined ? fromPaise(mergedLocalPaise) : null,
+      outstationCapPaise: mergedOutPaise,
+      outstationCap:
+        mergedOutPaise !== null && mergedOutPaise !== undefined ? fromPaise(mergedOutPaise) : null,
+    };
   });
+
+  const ownBikePaiseOpt = readOptionalClaimFieldPaise(
+    docData,
+    'ownBikeRatePerKmPaise',
+    'ownBikeRatePerKm',
+    diagnostics,
+    `claimsSettings:${companyId}:ownBikeRatePerKm`
+  );
+  const ownBikeRatePerKmPaise =
+    ownBikePaiseOpt !== undefined && ownBikePaiseOpt >= 0
+      ? ownBikePaiseOpt
+      : base.ownBikeRatePerKmPaise;
+
+  const mealThresholdPaiseOpt = readOptionalClaimFieldPaise(
+    docData,
+    'mealReceiptRequiredAbovePaise',
+    'mealReceiptRequiredAbove',
+    diagnostics,
+    `claimsSettings:${companyId}:mealReceiptRequiredAbove`
+  );
+  const mealReceiptRequiredAbovePaise =
+    mealThresholdPaiseOpt !== undefined && mealThresholdPaiseOpt >= 0
+      ? mealThresholdPaiseOpt
+      : base.mealReceiptRequiredAbovePaise;
+
+  const rawDesigCaps = Array.isArray(docData.designationCaps) ? docData.designationCaps : [];
+  const designationCaps: ServerDesignationCapConfig[] = rawDesigCaps
+    .filter((dc: any) => dc && typeof dc.designation === 'string')
+    .map((dc: any) => {
+      const ctx = `claimsSettings:${companyId}:desig:${String(dc.designation)}`;
+      const mealLocalDailyCapPaise = readClaimFieldPaise(dc, 'mealLocalDailyCapPaise', 'mealLocalDailyCap', diagnostics, ctx);
+      const mealOutstationDailyCapPaise = readClaimFieldPaise(dc, 'mealOutstationDailyCapPaise', 'mealOutstationDailyCap', diagnostics, ctx);
+      const lodgeLocalDailyCapPaise = readClaimFieldPaise(dc, 'lodgeLocalDailyCapPaise', 'lodgeLocalDailyCap', diagnostics, ctx);
+      const lodgeOutstationDailyCapPaise = readClaimFieldPaise(dc, 'lodgeOutstationDailyCapPaise', 'lodgeOutstationDailyCap', diagnostics, ctx);
+      return {
+        ...dc,
+        mealLocalDailyCap: fromPaise(mealLocalDailyCapPaise),
+        mealLocalDailyCapPaise,
+        mealOutstationDailyCap: fromPaise(mealOutstationDailyCapPaise),
+        mealOutstationDailyCapPaise,
+        lodgeLocalDailyCap: fromPaise(lodgeLocalDailyCapPaise),
+        lodgeLocalDailyCapPaise,
+        lodgeOutstationDailyCap: fromPaise(lodgeOutstationDailyCapPaise),
+        lodgeOutstationDailyCapPaise,
+      };
+    });
 
   return {
     companyId,
-    ownBikeRatePerKm:
-      typeof docData.ownBikeRatePerKm === 'number' && Number.isFinite(docData.ownBikeRatePerKm) && docData.ownBikeRatePerKm >= 0
-        ? fromPaise(toPaise(docData.ownBikeRatePerKm))
-        : base.ownBikeRatePerKm,
-    mealReceiptRequiredAbove:
-      typeof docData.mealReceiptRequiredAbove === 'number' && Number.isFinite(docData.mealReceiptRequiredAbove) && docData.mealReceiptRequiredAbove >= 0
-        ? fromPaise(toPaise(docData.mealReceiptRequiredAbove))
-        : base.mealReceiptRequiredAbove,
+    ownBikeRatePerKm: fromPaise(ownBikeRatePerKmPaise),
+    ownBikeRatePerKmPaise,
+    mealReceiptRequiredAbove: fromPaise(mealReceiptRequiredAbovePaise),
+    mealReceiptRequiredAbovePaise,
     submissionDeadlineDay: Math.min(
       28,
       Math.max(1, parseInt(String(docData.submissionDeadlineDay ?? base.submissionDeadlineDay), 10) || base.submissionDeadlineDay)
@@ -300,10 +470,11 @@ export function mergeClaimsSettingsFromDoc(
       Math.max(1, parseInt(String(docData.advanceSettlementMaxDays ?? base.advanceSettlementMaxDays), 10) || base.advanceSettlementMaxDays)
     ),
     categories,
-    designationCaps: Array.isArray(docData.designationCaps) ? docData.designationCaps : [],
+    designationCaps,
     lateSubmissionExceptions: Array.isArray(docData.lateSubmissionExceptions)
       ? docData.lateSubmissionExceptions
       : [],
+    moneyPrecisionVersion: Number(docData.moneyPrecisionVersion || MONEY_PRECISION_VERSION),
   };
 }
 
@@ -412,21 +583,28 @@ export function getCategoryCapPaiseServer(
       ) || getTieredFallbackCap(designation);
 
     if (categoryKey === 'meals') {
-      const cap =
-        travelScope === 'Local' ? desigMatch.mealLocalDailyCap : desigMatch.mealOutstationDailyCap;
-      return { hasCap: true, capLimitPaise: toPaise(cap) };
+      const capPaise =
+        travelScope === 'Local'
+          ? (desigMatch as ServerDesignationCapConfig).mealLocalDailyCapPaise ?? toPaise(desigMatch.mealLocalDailyCap)
+          : (desigMatch as ServerDesignationCapConfig).mealOutstationDailyCapPaise ?? toPaise(desigMatch.mealOutstationDailyCap);
+      return { hasCap: true, capLimitPaise: capPaise };
     }
 
-    const perNight =
-      travelScope === 'Local' ? desigMatch.lodgeLocalDailyCap : desigMatch.lodgeOutstationDailyCap;
-    return { hasCap: true, capLimitPaise: toPaise(perNight) * Math.max(1, stayNights) };
+    const perNightPaise =
+      travelScope === 'Local'
+        ? (desigMatch as ServerDesignationCapConfig).lodgeLocalDailyCapPaise ?? toPaise(desigMatch.lodgeLocalDailyCap)
+        : (desigMatch as ServerDesignationCapConfig).lodgeOutstationDailyCapPaise ?? toPaise(desigMatch.lodgeOutstationDailyCap);
+    return { hasCap: true, capLimitPaise: perNightPaise * Math.max(1, stayNights) };
   }
 
-  const baseCap = travelScope === 'Local' ? catConfig.localCap : catConfig.outstationCap;
-  if (baseCap === null || baseCap === undefined) {
+  const baseCapPaise =
+    travelScope === 'Local'
+      ? catConfig.localCapPaise ?? (catConfig.localCap !== null && catConfig.localCap !== undefined ? toPaise(catConfig.localCap) : null)
+      : catConfig.outstationCapPaise ?? (catConfig.outstationCap !== null && catConfig.outstationCap !== undefined ? toPaise(catConfig.outstationCap) : null);
+  if (baseCapPaise === null || baseCapPaise === undefined) {
     return { hasCap: false, capLimitPaise: null };
   }
-  return { hasCap: true, capLimitPaise: toPaise(baseCap) };
+  return { hasCap: true, capLimitPaise: baseCapPaise };
 }
 
 function getAllowedStorageBuckets(): string[] {
@@ -654,8 +832,11 @@ export async function validateAndBuildVisitsServer(params: {
 }): Promise<{
   visits: any[];
   totalClaimed: number;
+  totalClaimedPaise: number;
   personalClaimed: number;
+  personalClaimedPaise: number;
   advanceClaimed: number;
+  advanceClaimedPaise: number;
   hasExcessClaims: boolean;
   referencedAdvanceIds: string[];
 }> {
@@ -701,7 +882,7 @@ export async function validateAndBuildVisitsServer(params: {
   const sanitizedVisitsPrePass: Array<{
     visit: Record<string, any>;
     travelScope: TravelScope;
-    expenses: Array<{ raw: Record<string, any>; receipts: SanitizedReceipt[]; computedPaise: number; ratePerKm?: number; category: ExpenseCategoryKey; travelScope: TravelScope; stayNights: number }>;
+    expenses: Array<{ raw: Record<string, any>; receipts: SanitizedReceipt[]; computedPaise: number; ratePerKm?: number; ratePerKmPaise?: number; category: ExpenseCategoryKey; travelScope: TravelScope; stayNights: number }>;
   }> = [];
 
   for (let vIdx = 0; vIdx < rawVisits.length; vIdx++) {
@@ -877,6 +1058,7 @@ export async function validateAndBuildVisitsServer(params: {
 
       let computedPaise = 0;
       let ratePerKm: number | undefined;
+      let ratePerKmPaise: number | undefined;
       if (category === 'own_bike') {
         const km = Number(rawExp.kilometres ?? 0);
         if (!Number.isFinite(km) || km < 0 || km > 10000 || (isSubmission && km <= 0)) {
@@ -886,20 +1068,32 @@ export async function validateAndBuildVisitsServer(params: {
           err.statusCode = 400;
           throw err;
         }
-        ratePerKm = settings.ownBikeRatePerKm;
+        ratePerKmPaise = settings.ownBikeRatePerKmPaise;
+        ratePerKm = fromPaise(ratePerKmPaise);
         computedPaise = computeBikeExpensePaise(ratePerKm, km);
       } else {
-        const rawAmt = Number(rawExp.claimedAmount ?? 0);
-        if (!Number.isFinite(rawAmt) || rawAmt < 0 || (isSubmission && rawAmt <= 0)) {
-          const err: any = new Error(`${prefixLabel}: Expense amount must be a positive number.`);
+        const amtCheck = validateDualMoneyInput(rawExp.claimedPaise, rawExp.claimedAmount, {
+          allowNegative: false,
+          allowZero: !isSubmission,
+          maxPaise: MAX_SINGLE_EXPENSE_PAISE,
+          maxDecimalPlaces: 2,
+          fieldName: 'claimedAmount',
+          paiseFieldName: 'claimedPaise',
+        });
+        if (!amtCheck.ok) {
+          const err: any = new Error(`${prefixLabel}: ${amtCheck.error}`);
           err.statusCode = 400;
           throw err;
         }
-        computedPaise = toPaise(rawAmt);
-        if (computedPaise > MAX_SINGLE_EXPENSE_PAISE) {
-          const err: any = new Error(`${prefixLabel}: Expense amount exceeds single-entry safety maximum.`);
-          err.statusCode = 400;
-          throw err;
+        if (!amtCheck.provided) {
+          if (isSubmission) {
+            const err: any = new Error(`${prefixLabel}: Expense amount must be a positive number.`);
+            err.statusCode = 400;
+            throw err;
+          }
+          computedPaise = 0;
+        } else {
+          computedPaise = amtCheck.paise!;
         }
         if (PETROL_KEYWORDS_REGEX.test(description)) {
           const err: any = new Error(
@@ -1032,6 +1226,7 @@ export async function validateAndBuildVisitsServer(params: {
         receipts,
         computedPaise,
         ratePerKm,
+        ratePerKmPaise,
         category,
         travelScope: expScope,
         stayNights,
@@ -1056,11 +1251,11 @@ export async function validateAndBuildVisitsServer(params: {
 
   // Enforce combined daily meal receipt rule (> ₹350/day combined across personal + advance)
   if (isSubmission) {
-    const mealThresholdPaise = toPaise(settings.mealReceiptRequiredAbove);
+    const mealThresholdPaise = settings.mealReceiptRequiredAbovePaise;
     for (const [date, totalPaise] of Object.entries(dailyMealTotalPaise)) {
       if (totalPaise > mealThresholdPaise && !dailyMealHasReceipt[date]) {
         const err: any = new Error(
-          `Meal receipt required for ${date}: combined daily meal total ₹${fromPaise(totalPaise).toFixed(2)} exceeds ₹${settings.mealReceiptRequiredAbove.toFixed(2)}/day across personal & advance funds.`
+          `Meal receipt required for ${date}: combined daily meal total ₹${fromPaise(totalPaise).toFixed(2)} exceeds ₹${fromPaise(mealThresholdPaise).toFixed(2)}/day across personal & advance funds.`
         );
         err.statusCode = 400;
         throw err;
@@ -1077,14 +1272,16 @@ export async function validateAndBuildVisitsServer(params: {
 
   const finalVisits = sanitizedVisitsPrePass.map((vItem, vIdx) => {
     const finalExpenses = vItem.expenses.map((item, eIdx) => {
-      const { raw, receipts, computedPaise, ratePerKm, category, travelScope, stayNights } = item;
+      const { raw, receipts, computedPaise, ratePerKm, ratePerKmPaise, category, travelScope, stayNights } = item;
       const prefixLabel = `Visit #${vIdx + 1} • Expense #${eIdx + 1}`;
       let isAboveCap = false;
       let excessPaise = 0;
       let capLimitApplied: number | undefined;
+      let capLimitAppliedPaise: number | undefined;
 
       if (category === 'meals' && raw.date && dailyMealMaxCapPaise[raw.date] !== undefined) {
         const dayCapPaise = dailyMealMaxCapPaise[raw.date];
+        capLimitAppliedPaise = dayCapPaise;
         capLimitApplied = fromPaise(dayCapPaise);
         const prevPaise = dailyMealCumulativePaise[raw.date] || 0;
         const nextPaise = prevPaise + computedPaise;
@@ -1103,6 +1300,7 @@ export async function validateAndBuildVisitsServer(params: {
           stayNights
         );
         if (capInfo.hasCap && capInfo.capLimitPaise !== null) {
+          capLimitAppliedPaise = capInfo.capLimitPaise;
           capLimitApplied = fromPaise(capInfo.capLimitPaise);
           if (computedPaise > capInfo.capLimitPaise) {
             isAboveCap = true;
@@ -1136,18 +1334,22 @@ export async function validateAndBuildVisitsServer(params: {
         travelScope,
         description: raw.description,
         claimedAmount: fromPaise(computedPaise),
+        claimedPaise: computedPaise,
         paymentSource: raw.paymentSource,
         receipts,
         isAboveCap,
         excessAmount: fromPaise(excessPaise),
+        excessPaise,
         status: 'Active',
       };
       if (ratePerKm !== undefined) cleanedExpense.ratePerKm = ratePerKm;
+      if (ratePerKmPaise !== undefined) cleanedExpense.ratePerKmPaise = ratePerKmPaise;
       if (raw.kilometres !== undefined) cleanedExpense.kilometres = raw.kilometres;
       if (raw.stayCheckInDate) cleanedExpense.stayCheckInDate = raw.stayCheckInDate;
       if (raw.stayCheckOutDate) cleanedExpense.stayCheckOutDate = raw.stayCheckOutDate;
       if (raw.advanceId) cleanedExpense.advanceId = raw.advanceId;
       if (capLimitApplied !== undefined) cleanedExpense.capLimitApplied = capLimitApplied;
+      if (capLimitAppliedPaise !== undefined) cleanedExpense.capLimitAppliedPaise = capLimitAppliedPaise;
       if (raw.excessJustification) cleanedExpense.excessJustification = raw.excessJustification;
 
       return cleanedExpense;
@@ -1165,8 +1367,11 @@ export async function validateAndBuildVisitsServer(params: {
   return {
     visits: finalVisits,
     totalClaimed: fromPaise(totalClaimedPaise),
+    totalClaimedPaise,
     personalClaimed: fromPaise(personalClaimedPaise),
+    personalClaimedPaise,
     advanceClaimed: fromPaise(advanceClaimedPaise),
+    advanceClaimedPaise,
     hasExcessClaims,
     referencedAdvanceIds: Array.from(referencedAdvanceIds),
   };
@@ -1280,6 +1485,7 @@ export async function reconcileClaimAdvancesInTx(params: {
   actorRole: 'employee' | 'manager' | 'admin';
   ipAddress: string;
   nowIso: string;
+  diagnostics?: MoneyMismatchDiagnostic[];
 }): Promise<{
   visits: any[];
   updatedAdvances: Record<string, any>[];
@@ -1299,6 +1505,7 @@ export async function reconcileClaimAdvancesInTx(params: {
     actorRole,
     ipAddress,
     nowIso,
+    diagnostics,
   } = params;
 
   const advancesMap = new Map<string, { ref: DocumentReference; data: Record<string, any> }>();
@@ -1360,13 +1567,18 @@ export async function reconcileClaimAdvancesInTx(params: {
 
       if (!shouldSettle) return exp;
 
-      const amtPaise = toPaise(
-        Number(
-          exp.approvedAmount !== undefined && exp.approvedAmount !== null
-            ? exp.approvedAmount
-            : exp.claimedAmount || 0
-        )
+      const expCtx = exp?.id ? `expense:${exp.id}` : 'expense';
+      const optAppPaise = readOptionalClaimFieldPaise(
+        exp,
+        'approvedPaise',
+        'approvedAmount',
+        diagnostics,
+        expCtx
       );
+      const amtPaise =
+        optAppPaise !== undefined
+          ? optAppPaise
+          : readClaimFieldPaise(exp, 'claimedPaise', 'claimedAmount', diagnostics, expCtx);
       if (amtPaise <= 0) {
         if (settledVia) {
           const cleaned = { ...exp };
@@ -1390,6 +1602,7 @@ export async function reconcileClaimAdvancesInTx(params: {
         siteLocation: visit.siteLocation,
         category: exp.category,
         amount: fromPaise(amtPaise),
+        amountPaise: amtPaise,
         description: exp.description || `${visit.customerName || 'Site'} (${exp.category})`,
       });
       return settledVia === targetAdvId ? exp : { ...exp, settledViaAdvanceId: targetAdvId };
@@ -1418,24 +1631,34 @@ export async function reconcileClaimAdvancesInTx(params: {
     const nextForClaimMap = desiredByAdv.get(advId);
     const nextForClaim = nextForClaimMap ? Array.from(nextForClaimMap.values()) : [];
 
+    const advCtx = `advance:${advId}`;
     const serializeKeyList = (list: any[]) =>
       JSON.stringify(
         list
-          .map((x) => `${x.id}:${toPaise(Number(x.amount || 0))}:${x.category}:${x.date}`)
+          .map(
+            (x) =>
+              `${x.id}:${readClaimFieldPaise(x, 'amountPaise', 'amount', diagnostics, `${advCtx}:adj:${x?.id || ''}`)}:${x.category}:${x.date}`
+          )
           .sort()
       );
     const prevAdjustedTotalPaise = prevAdjustments.reduce(
-      (sum, a) => sum + toPaise(Number(a?.amount || 0)),
+      (sum, a) => sum + readClaimFieldPaise(a, 'amountPaise', 'amount', diagnostics, `${advCtx}:prevAdj`),
       0
     );
     const nextAdjustments = [...otherAdjustments, ...nextForClaim];
     const nextAdjustedTotalPaise = nextAdjustments.reduce(
-      (sum, a) => sum + toPaise(Number(a?.amount || 0)),
+      (sum, a) => sum + readClaimFieldPaise(a, 'amountPaise', 'amount', diagnostics, `${advCtx}:nextAdj`),
       0
     );
 
     const claimSliceChanged = serializeKeyList(prevForClaim) !== serializeKeyList(nextForClaim);
-    const storedAdjustedPaise = toPaise(Number(adv.expensesAdjustedAmount || 0));
+    const storedAdjustedPaise = readClaimFieldPaise(
+      adv,
+      'expensesAdjustedPaise',
+      'expensesAdjustedAmount',
+      diagnostics,
+      advCtx
+    );
 
     if (!claimSliceChanged && storedAdjustedPaise === nextAdjustedTotalPaise) {
       continue;
@@ -1449,9 +1672,9 @@ export async function reconcileClaimAdvancesInTx(params: {
       throw err;
     }
 
-    const issuedPaise = toPaise(Number(adv.issuedAmount || 0));
-    const cashReturnedPaise = toPaise(Number(adv.cashReturnedAmount || 0));
-    const excessReimbursedPaise = toPaise(Number(adv.excessReimbursedAmount || 0));
+    const issuedPaise = readClaimFieldPaise(adv, 'issuedPaise', 'issuedAmount', diagnostics, advCtx);
+    const cashReturnedPaise = readClaimFieldPaise(adv, 'cashReturnedPaise', 'cashReturnedAmount', diagnostics, advCtx);
+    const excessReimbursedPaise = readClaimFieldPaise(adv, 'excessReimbursedPaise', 'excessReimbursedAmount', diagnostics, advCtx);
 
     const beforeBal = computeAdvanceBalancesPaise({
       issuedPaise,
@@ -1477,21 +1700,25 @@ export async function reconcileClaimAdvancesInTx(params: {
     }
 
     const nextClaimSlicePaise = nextForClaim.reduce(
-      (s, a) => s + toPaise(Number(a.amount || 0)),
+      (s, a) => s + readClaimFieldPaise(a, 'amountPaise', 'amount', diagnostics, `${advCtx}:nextSlice`),
       0
     );
     const prevClaimSlicePaise = prevForClaim.reduce(
-      (s, a) => s + toPaise(Number(a.amount || 0)),
+      (s, a) => s + readClaimFieldPaise(a, 'amountPaise', 'amount', diagnostics, `${advCtx}:prevSlice`),
       0
     );
 
     const updatedAdvance = stripUndefinedDeep({
       ...adv,
       expensesAdjustedAmount: fromPaise(nextAdjustedTotalPaise),
+      expensesAdjustedPaise: nextAdjustedTotalPaise,
       shortfallDueAmount: fromPaise(afterBal.shortfallDuePaise),
+      shortfallDuePaise: afterBal.shortfallDuePaise,
       outstandingBalance: fromPaise(afterBal.outstandingPaise),
+      outstandingPaise: afterBal.outstandingPaise,
       settlementStatus: afterBal.settlementStatus,
       adjustments: nextAdjustments,
+      moneyPrecisionVersion: MONEY_PRECISION_VERSION,
       updatedAt: nowIso,
     });
 
@@ -1551,21 +1778,30 @@ export async function reconcileClaimAdvancesInTx(params: {
       ipAddress,
       before: {
         expensesAdjustedAmount: fromPaise(prevAdjustedTotalPaise),
+        expensesAdjustedPaise: prevAdjustedTotalPaise,
         outstandingBalance: fromPaise(beforeBal.outstandingPaise),
+        outstandingPaise: beforeBal.outstandingPaise,
         shortfallDueAmount: fromPaise(beforeBal.shortfallDuePaise),
+        shortfallDuePaise: beforeBal.shortfallDuePaise,
         settlementStatus: adv.settlementStatus,
       },
       after: {
         expensesAdjustedAmount: fromPaise(nextAdjustedTotalPaise),
+        expensesAdjustedPaise: nextAdjustedTotalPaise,
         outstandingBalance: fromPaise(afterBal.outstandingPaise),
+        outstandingPaise: afterBal.outstandingPaise,
         shortfallDueAmount: fromPaise(afterBal.shortfallDuePaise),
+        shortfallDuePaise: afterBal.shortfallDuePaise,
         settlementStatus: afterBal.settlementStatus,
+        moneyPrecisionVersion: MONEY_PRECISION_VERSION,
       },
       details: {
         claimId,
         nextClaimStatus: nextStatus,
         previousClaimSlice: fromPaise(prevClaimSlicePaise),
+        previousClaimSlicePaise: prevClaimSlicePaise,
         nextClaimSlice: fromPaise(nextClaimSlicePaise),
+        nextClaimSlicePaise: nextClaimSlicePaise,
       },
     });
   }

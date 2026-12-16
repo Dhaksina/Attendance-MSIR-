@@ -1,14 +1,27 @@
 import {
   collection,
   doc,
+  documentId,
+  Firestore,
   getDoc,
   getDocs,
+  getDocsFromServer,
+  limit,
   onSnapshot,
+  orderBy,
+  Query,
   query,
+  QueryConstraint,
+  QueryDocumentSnapshot,
+  QuerySnapshot,
+  startAfter,
   where,
 } from 'firebase/firestore';
 import { getFirestoreDb, isFirebaseConfigured } from '../lib/firebase';
 import { updateAttendanceSettingsApi } from './authApi';
+import { DEFAULT_WEEKLY_OFF_DAYS } from '../utils/dateUtils';
+import { mergeQueryBucketsById } from '../utils/queryHelpers';
+import { AttendanceCalendarPolicyConfig, DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
 import {
   CompanyHolidayConfig,
   CompOffCredit,
@@ -34,6 +47,158 @@ export interface ScopedQueryScope {
   companyId: string;
   role: UserRole;
   employeeId: string;
+}
+
+export interface OperationalSubscriptionOptions {
+  rollingStartDate?: string;
+  dbOverride?: Firestore;
+  onError?: (err: Error) => void;
+}
+
+export const HISTORICAL_PAGE_SIZE = 500;
+
+export interface HistoricalPaginationStats {
+  pagesFetched: number;
+  totalDocsFetched: number;
+}
+
+export interface HistoricalRangeOptions {
+  startDate?: string;
+  endDate?: string;
+  dbOverride?: Firestore;
+  throwOnError?: boolean;
+  pageSize?: number;
+  signal?: AbortSignal;
+  onStats?: (stats: HistoricalPaginationStats) => void;
+}
+
+async function fetchPaginatedQuery<T extends { id?: string; companyId?: string }>(
+  colRef: ReturnType<typeof collection>,
+  constraints: QueryConstraint[],
+  options?: {
+    fromServer?: boolean;
+    pageSize?: number;
+    signal?: AbortSignal;
+  }
+): Promise<{ items: T[]; pagesFetched: number; totalDocsFetched: number }> {
+  const runGet = options?.fromServer ? getDocsFromServer : getDocs;
+  const pageSize =
+    typeof options?.pageSize === 'number' && options.pageSize > 0
+      ? Math.floor(options.pageSize)
+      : HISTORICAL_PAGE_SIZE;
+
+  const items: T[] = [];
+  let lastDoc: QueryDocumentSnapshot | null = null;
+  let pagesFetched = 0;
+  let totalDocsFetched = 0;
+
+  while (true) {
+    if (options?.signal?.aborted) {
+      throw new DOMException('Historical query cancelled', 'AbortError');
+    }
+    const q: Query = lastDoc
+      ? query(colRef, ...constraints, startAfter(lastDoc), limit(pageSize))
+      : query(colRef, ...constraints, limit(pageSize));
+
+    const snap: QuerySnapshot = await runGet(q);
+    pagesFetched += 1;
+    totalDocsFetched += snap.docs.length;
+
+    if (options?.signal?.aborted) {
+      throw new DOMException('Historical query cancelled', 'AbortError');
+    }
+
+    for (const d of snap.docs) {
+      items.push({ id: d.id, ...(d.data() as T) });
+    }
+
+    if (snap.empty || snap.docs.length < pageSize) {
+      break;
+    }
+    lastDoc = snap.docs[snap.docs.length - 1];
+  }
+
+  return { items, pagesFetched, totalDocsFetched };
+}
+
+async function fetchScopedCollection<T extends { id?: string; companyId?: string }>(
+  colRef: ReturnType<typeof collection>,
+  scope: ScopedQueryScope,
+  extraConstraints: QueryConstraint[],
+  options?: {
+    fromServer?: boolean;
+    pageSize?: number;
+    signal?: AbortSignal;
+    onStats?: (stats: HistoricalPaginationStats) => void;
+  }
+): Promise<T[]> {
+  if (scope.role === 'admin') {
+    const res = await fetchPaginatedQuery<T>(colRef, extraConstraints, options);
+    options?.onStats?.({ pagesFetched: res.pagesFetched, totalDocsFetched: res.totalDocsFetched });
+    return mergeQueryBucketsById<T>({ admin: res.items }, { companyId: scope.companyId });
+  }
+  if (scope.role === 'manager') {
+    const [teamRes, selfRes] = await Promise.all([
+      fetchPaginatedQuery<T>(
+        colRef,
+        [where('managerEmployeeId', '==', scope.employeeId), ...extraConstraints],
+        options
+      ),
+      fetchPaginatedQuery<T>(
+        colRef,
+        [where('employeeId', '==', scope.employeeId), ...extraConstraints],
+        options
+      ),
+    ]);
+    options?.onStats?.({
+      pagesFetched: teamRes.pagesFetched + selfRes.pagesFetched,
+      totalDocsFetched: teamRes.totalDocsFetched + selfRes.totalDocsFetched,
+    });
+    return mergeQueryBucketsById<T>(
+      { self: selfRes.items, team: teamRes.items },
+      { companyId: scope.companyId }
+    );
+  }
+  const res = await fetchPaginatedQuery<T>(
+    colRef,
+    [where('employeeId', '==', scope.employeeId), ...extraConstraints],
+    options
+  );
+  options?.onStats?.({ pagesFetched: res.pagesFetched, totalDocsFetched: res.totalDocsFetched });
+  return mergeQueryBucketsById<T>({ self: res.items }, { companyId: scope.companyId });
+}
+
+function subscribeMultiQuery<T extends { id?: string; companyId?: string }>(
+  queries: Array<{ key: string; q: Query }>,
+  companyId: string,
+  callback: (items: T[]) => void,
+  onError?: (err: Error) => void,
+  sortFn?: (a: T, b: T) => number
+): () => void {
+  const buckets: Record<string, T[]> = {};
+  let unsubscribed = false;
+
+  const unsubs = queries.map(({ key, q }) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        if (unsubscribed) return;
+        buckets[key] = snap.docs.map((d) => ({ id: d.id, ...(d.data() as T) }));
+        callback(mergeQueryBucketsById(buckets, { companyId, sortFn }));
+      },
+      (err) => {
+        console.warn(`Listener error (${key}):`, err);
+        if (!unsubscribed && onError) {
+          onError(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    )
+  );
+
+  return () => {
+    unsubscribed = true;
+    unsubs.forEach((u) => u());
+  };
 }
 
 const sanitizeForFirestore = <T extends Record<string, any>>(obj: T): Record<string, any> => {
@@ -139,17 +304,22 @@ export const dbService = {
 
   subscribeToEmployees(
     scope: ScopedQueryScope,
-    callback: (employees: EmployeeDirectoryItem[]) => void
+    callback: (employees: EmployeeDirectoryItem[]) => void,
+    options?: { dbOverride?: Firestore; onError?: (err: Error) => void }
   ): () => void {
-    const db = getFirestoreDb();
+    const db = options?.dbOverride || getFirestoreDb();
     if (!db || !scope.companyId || !scope.employeeId) return () => {};
     const colRef = collection(db, 'companies', scope.companyId, 'employees');
+    const handleErr = (label: string) => (err: unknown) => {
+      console.warn(`${label}:`, err);
+      options?.onError?.(err instanceof Error ? err : new Error(String(err)));
+    };
 
     if (scope.role === 'admin') {
       return onSnapshot(
         colRef,
         (snap) => callback(snap.docs.map((d) => d.data() as EmployeeDirectoryItem)),
-        (err) => console.warn('Employees listener error:', err)
+        handleErr('Employees listener error')
       );
     }
 
@@ -166,7 +336,7 @@ export const dbService = {
           teamList = snap.docs.map((d) => d.data() as EmployeeDirectoryItem);
           emit();
         },
-        (err) => console.warn('Manager team listener error:', err)
+        handleErr('Manager team listener error')
       );
       const unsubSelf = onSnapshot(
         doc(colRef, scope.employeeId),
@@ -174,7 +344,7 @@ export const dbService = {
           selfItem = snap.exists() ? (snap.data() as EmployeeDirectoryItem) : null;
           emit();
         },
-        (err) => console.warn('Manager self listener error:', err)
+        handleErr('Manager self listener error')
       );
 
       return () => {
@@ -186,157 +356,136 @@ export const dbService = {
     return onSnapshot(
       doc(colRef, scope.employeeId),
       (snap) => callback(snap.exists() ? [snap.data() as EmployeeDirectoryItem] : []),
-      (err) => console.warn('Self employee listener error:', err)
+      handleErr('Self employee listener error')
     );
   },
 
-  async getAttendanceRecords(scope: ScopedQueryScope): Promise<DailyAttendanceRecord[]> {
-    const db = getFirestoreDb();
+  async getAttendanceRecords(
+    scope: ScopedQueryScope,
+    options?: HistoricalRangeOptions
+  ): Promise<DailyAttendanceRecord[]> {
+    const db = options?.dbOverride || getFirestoreDb();
     if (!db || !scope.companyId || !scope.employeeId) return [];
     try {
       const colRef = collection(db, 'companies', scope.companyId, 'attendance');
-      if (scope.role === 'admin') {
-        const snap = await getDocs(colRef);
-        return snap.docs.map((d) => d.data() as DailyAttendanceRecord);
+      const constraints: QueryConstraint[] = [];
+      if (options?.startDate) constraints.push(where('date', '>=', options.startDate));
+      if (options?.endDate) constraints.push(where('date', '<=', options.endDate));
+      if (options?.startDate || options?.endDate) {
+        constraints.push(orderBy('date', 'asc'));
       }
-      if (scope.role === 'manager') {
-        const [teamSnap, selfSnap] = await Promise.all([
-          getDocs(query(colRef, where('managerEmployeeId', '==', scope.employeeId))),
-          getDocs(query(colRef, where('employeeId', '==', scope.employeeId))),
-        ]);
-        return mergeById([
-          selfSnap.docs.map((d) => d.data() as DailyAttendanceRecord),
-          teamSnap.docs.map((d) => d.data() as DailyAttendanceRecord),
-        ]);
-      }
-      const snap = await getDocs(query(colRef, where('employeeId', '==', scope.employeeId)));
-      return snap.docs.map((d) => d.data() as DailyAttendanceRecord);
+      constraints.push(orderBy(documentId(), 'asc'));
+      return await fetchScopedCollection<DailyAttendanceRecord>(colRef, scope, constraints, {
+        fromServer: Boolean(options?.throwOnError),
+        pageSize: options?.pageSize,
+        signal: options?.signal,
+        onStats: options?.onStats,
+      });
     } catch (err) {
       console.warn('Scoped getAttendanceRecords notice:', err);
+      if (options?.throwOnError) throw err;
       return [];
     }
   },
 
   subscribeToAttendance(
     scope: ScopedQueryScope,
-    callback: (records: DailyAttendanceRecord[]) => void
+    callback: (records: DailyAttendanceRecord[]) => void,
+    options?: OperationalSubscriptionOptions
   ): () => void {
-    const db = getFirestoreDb();
+    const db = options?.dbOverride || getFirestoreDb();
     if (!db || !scope.companyId || !scope.employeeId) return () => {};
     const colRef = collection(db, 'companies', scope.companyId, 'attendance');
+    const constraints: QueryConstraint[] = options?.rollingStartDate
+      ? [where('date', '>=', options.rollingStartDate)]
+      : [];
 
-    if (scope.role === 'admin') {
-      return onSnapshot(
-        colRef,
-        (snap) => callback(snap.docs.map((d) => d.data() as DailyAttendanceRecord)),
-        (err) => console.warn('Attendance listener error:', err)
-      );
-    }
-    if (scope.role === 'manager') {
-      let selfDocs: DailyAttendanceRecord[] = [];
-      let teamDocs: DailyAttendanceRecord[] = [];
-      const emit = () => callback(mergeById([selfDocs, teamDocs]));
-      const u1 = onSnapshot(
-        query(colRef, where('employeeId', '==', scope.employeeId)),
-        (snap) => {
-          selfDocs = snap.docs.map((d) => d.data() as DailyAttendanceRecord);
-          emit();
-        },
-        (err) => console.warn('Self attendance listener error:', err)
-      );
-      const u2 = onSnapshot(
-        query(colRef, where('managerEmployeeId', '==', scope.employeeId)),
-        (snap) => {
-          teamDocs = snap.docs.map((d) => d.data() as DailyAttendanceRecord);
-          emit();
-        },
-        (err) => console.warn('Team attendance listener error:', err)
-      );
-      return () => {
-        u1();
-        u2();
-      };
-    }
+    const queries: Array<{ key: string; q: Query }> =
+      scope.role === 'admin'
+        ? [{ key: 'att_admin', q: constraints.length ? query(colRef, ...constraints) : colRef }]
+        : scope.role === 'manager'
+          ? [
+              { key: 'att_self', q: query(colRef, where('employeeId', '==', scope.employeeId), ...constraints) },
+              { key: 'att_team', q: query(colRef, where('managerEmployeeId', '==', scope.employeeId), ...constraints) },
+            ]
+          : [{ key: 'att_self', q: query(colRef, where('employeeId', '==', scope.employeeId), ...constraints) }];
 
-    return onSnapshot(
-      query(colRef, where('employeeId', '==', scope.employeeId)),
-      (snap) => callback(snap.docs.map((d) => d.data() as DailyAttendanceRecord)),
-      (err) => console.warn('Attendance listener error:', err)
+    return subscribeMultiQuery<DailyAttendanceRecord>(
+      queries,
+      scope.companyId,
+      callback,
+      options?.onError,
+      (a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(a.id || '').localeCompare(String(b.id || ''))
     );
   },
 
-  async getLeaveRequests(scope: ScopedQueryScope): Promise<LeaveRequest[]> {
-    const db = getFirestoreDb();
+  async getLeaveRequests(
+    scope: ScopedQueryScope,
+    options?: HistoricalRangeOptions
+  ): Promise<LeaveRequest[]> {
+    const db = options?.dbOverride || getFirestoreDb();
     if (!db || !scope.companyId || !scope.employeeId) return [];
     try {
       const colRef = collection(db, 'companies', scope.companyId, 'leave_requests');
-      if (scope.role === 'admin') {
-        const snap = await getDocs(colRef);
-        return snap.docs.map((d) => d.data() as LeaveRequest);
+      const constraints: QueryConstraint[] = options?.startDate
+        ? [where('toDate', '>=', options.startDate), orderBy('toDate', 'asc'), orderBy(documentId(), 'asc')]
+        : [orderBy(documentId(), 'asc')];
+      const list = await fetchScopedCollection<LeaveRequest>(colRef, scope, constraints, {
+        fromServer: Boolean(options?.throwOnError),
+        pageSize: options?.pageSize,
+        signal: options?.signal,
+        onStats: options?.onStats,
+      });
+      if (options?.endDate) {
+        return list.filter((l) => !l.fromDate || l.fromDate <= options.endDate!);
       }
-      if (scope.role === 'manager') {
-        const [teamSnap, selfSnap] = await Promise.all([
-          getDocs(query(colRef, where('managerEmployeeId', '==', scope.employeeId))),
-          getDocs(query(colRef, where('employeeId', '==', scope.employeeId))),
-        ]);
-        return mergeById([
-          selfSnap.docs.map((d) => d.data() as LeaveRequest),
-          teamSnap.docs.map((d) => d.data() as LeaveRequest),
-        ]);
-      }
-      const snap = await getDocs(query(colRef, where('employeeId', '==', scope.employeeId)));
-      return snap.docs.map((d) => d.data() as LeaveRequest);
+      return list;
     } catch (err) {
       console.warn('Scoped getLeaveRequests notice:', err);
+      if (options?.throwOnError) throw err;
       return [];
     }
   },
 
   subscribeToLeaveRequests(
     scope: ScopedQueryScope,
-    callback: (leaves: LeaveRequest[]) => void
+    callback: (leaves: LeaveRequest[]) => void,
+    options?: OperationalSubscriptionOptions
   ): () => void {
-    const db = getFirestoreDb();
+    const db = options?.dbOverride || getFirestoreDb();
     if (!db || !scope.companyId || !scope.employeeId) return () => {};
     const colRef = collection(db, 'companies', scope.companyId, 'leave_requests');
 
-    if (scope.role === 'admin') {
-      return onSnapshot(
-        colRef,
-        (snap) => callback(snap.docs.map((d) => d.data() as LeaveRequest)),
-        (err) => console.warn('Leaves listener error:', err)
-      );
-    }
-    if (scope.role === 'manager') {
-      let selfDocs: LeaveRequest[] = [];
-      let teamDocs: LeaveRequest[] = [];
-      const emit = () => callback(mergeById([selfDocs, teamDocs]));
-      const u1 = onSnapshot(
-        query(colRef, where('employeeId', '==', scope.employeeId)),
-        (snap) => {
-          selfDocs = snap.docs.map((d) => d.data() as LeaveRequest);
-          emit();
-        },
-        (err) => console.warn('Self leaves listener error:', err)
-      );
-      const u2 = onSnapshot(
-        query(colRef, where('managerEmployeeId', '==', scope.employeeId)),
-        (snap) => {
-          teamDocs = snap.docs.map((d) => d.data() as LeaveRequest);
-          emit();
-        },
-        (err) => console.warn('Team leaves listener error:', err)
-      );
-      return () => {
-        u1();
-        u2();
-      };
-    }
+    const buildScoped = (keyPrefix: string, extra: QueryConstraint[]): Array<{ key: string; q: Query }> => {
+      if (scope.role === 'admin') {
+        return [{ key: `${keyPrefix}_admin`, q: extra.length ? query(colRef, ...extra) : colRef }];
+      }
+      if (scope.role === 'manager') {
+        return [
+          { key: `${keyPrefix}_self`, q: query(colRef, where('employeeId', '==', scope.employeeId), ...extra) },
+          { key: `${keyPrefix}_team`, q: query(colRef, where('managerEmployeeId', '==', scope.employeeId), ...extra) },
+        ];
+      }
+      return [{ key: `${keyPrefix}_self`, q: query(colRef, where('employeeId', '==', scope.employeeId), ...extra) }];
+    };
 
-    return onSnapshot(
-      query(colRef, where('employeeId', '==', scope.employeeId)),
-      (snap) => callback(snap.docs.map((d) => d.data() as LeaveRequest)),
-      (err) => console.warn('Leaves listener error:', err)
+    const queries = options?.rollingStartDate
+      ? [
+          // Query A: overlap-safe rolling window (captures leaves starting before rollingStartDate)
+          ...buildScoped('leave_recent', [where('toDate', '>=', options.rollingStartDate)]),
+          // Query B: age-independent Pending approvals queue
+          ...buildScoped('leave_pending', [where('status', '==', 'Pending')]),
+        ]
+      : buildScoped('leave_all', []);
+
+    return subscribeMultiQuery<LeaveRequest>(
+      queries,
+      scope.companyId,
+      callback,
+      options?.onError,
+      (a, b) =>
+        String(b.appliedDate || b.fromDate || '').localeCompare(String(a.appliedDate || a.fromDate || '')) ||
+        String(a.id || '').localeCompare(String(b.id || ''))
     );
   },
 
@@ -372,85 +521,108 @@ export const dbService = {
     }
   },
 
-  async getRegularizationRequests(scope: ScopedQueryScope): Promise<RegularizationRequest[]> {
-    const db = getFirestoreDb();
+  async getRegularizationRequests(
+    scope: ScopedQueryScope,
+    options?: HistoricalRangeOptions
+  ): Promise<RegularizationRequest[]> {
+    const db = options?.dbOverride || getFirestoreDb();
     if (!db || !scope.companyId || !scope.employeeId) return [];
     try {
       const colRef = collection(db, 'companies', scope.companyId, 'regularization_requests');
-      if (scope.role === 'admin') {
-        const snap = await getDocs(colRef);
-        return snap.docs.map((d) => d.data() as RegularizationRequest);
+      const constraints: QueryConstraint[] = [];
+      if (options?.startDate) constraints.push(where('date', '>=', options.startDate));
+      if (options?.endDate) constraints.push(where('date', '<=', options.endDate));
+      if (options?.startDate || options?.endDate) {
+        constraints.push(orderBy('date', 'asc'));
       }
-      if (scope.role === 'manager') {
-        const [teamSnap, selfSnap] = await Promise.all([
-          getDocs(query(colRef, where('managerEmployeeId', '==', scope.employeeId))),
-          getDocs(query(colRef, where('employeeId', '==', scope.employeeId))),
-        ]);
-        return mergeById([
-          selfSnap.docs.map((d) => d.data() as RegularizationRequest),
-          teamSnap.docs.map((d) => d.data() as RegularizationRequest),
-        ]);
-      }
-      const snap = await getDocs(query(colRef, where('employeeId', '==', scope.employeeId)));
-      return snap.docs.map((d) => d.data() as RegularizationRequest);
+      constraints.push(orderBy(documentId(), 'asc'));
+      return await fetchScopedCollection<RegularizationRequest>(colRef, scope, constraints, {
+        fromServer: Boolean(options?.throwOnError),
+        pageSize: options?.pageSize,
+        signal: options?.signal,
+        onStats: options?.onStats,
+      });
     } catch (err) {
       console.warn('Scoped getRegularizationRequests notice:', err);
+      if (options?.throwOnError) throw err;
       return [];
     }
   },
 
   subscribeToRegularizations(
     scope: ScopedQueryScope,
-    callback: (regs: RegularizationRequest[]) => void
+    callback: (regs: RegularizationRequest[]) => void,
+    options?: OperationalSubscriptionOptions
   ): () => void {
-    const db = getFirestoreDb();
+    const db = options?.dbOverride || getFirestoreDb();
     if (!db || !scope.companyId || !scope.employeeId) return () => {};
     const colRef = collection(db, 'companies', scope.companyId, 'regularization_requests');
 
-    if (scope.role === 'admin') {
-      return onSnapshot(
-        colRef,
-        (snap) => callback(snap.docs.map((d) => d.data() as RegularizationRequest)),
-        (err) => console.warn('Regularizations listener error:', err)
-      );
-    }
-    if (scope.role === 'manager') {
-      let selfDocs: RegularizationRequest[] = [];
-      let teamDocs: RegularizationRequest[] = [];
-      const emit = () => callback(mergeById([selfDocs, teamDocs]));
-      const u1 = onSnapshot(
-        query(colRef, where('employeeId', '==', scope.employeeId)),
-        (snap) => {
-          selfDocs = snap.docs.map((d) => d.data() as RegularizationRequest);
-          emit();
-        },
-        (err) => console.warn('Self reg listener error:', err)
-      );
-      const u2 = onSnapshot(
-        query(colRef, where('managerEmployeeId', '==', scope.employeeId)),
-        (snap) => {
-          teamDocs = snap.docs.map((d) => d.data() as RegularizationRequest);
-          emit();
-        },
-        (err) => console.warn('Team reg listener error:', err)
-      );
-      return () => {
-        u1();
-        u2();
-      };
-    }
+    const buildScoped = (keyPrefix: string, extra: QueryConstraint[]): Array<{ key: string; q: Query }> => {
+      if (scope.role === 'admin') {
+        return [{ key: `${keyPrefix}_admin`, q: extra.length ? query(colRef, ...extra) : colRef }];
+      }
+      if (scope.role === 'manager') {
+        return [
+          { key: `${keyPrefix}_self`, q: query(colRef, where('employeeId', '==', scope.employeeId), ...extra) },
+          { key: `${keyPrefix}_team`, q: query(colRef, where('managerEmployeeId', '==', scope.employeeId), ...extra) },
+        ];
+      }
+      return [{ key: `${keyPrefix}_self`, q: query(colRef, where('employeeId', '==', scope.employeeId), ...extra) }];
+    };
 
-    return onSnapshot(
-      query(colRef, where('employeeId', '==', scope.employeeId)),
-      (snap) => callback(snap.docs.map((d) => d.data() as RegularizationRequest)),
-      (err) => console.warn('Regularizations listener error:', err)
+    const queries = options?.rollingStartDate
+      ? [
+          // Query A: rolling window
+          ...buildScoped('reg_recent', [where('date', '>=', options.rollingStartDate)]),
+          // Query B: age-independent Pending approvals queue
+          ...buildScoped('reg_pending', [where('status', '==', 'Pending')]),
+        ]
+      : buildScoped('reg_all', []);
+
+    return subscribeMultiQuery<RegularizationRequest>(
+      queries,
+      scope.companyId,
+      callback,
+      options?.onError,
+      (a, b) =>
+        String(b.appliedDate || b.date || '').localeCompare(String(a.appliedDate || a.date || '')) ||
+        String(a.id || '').localeCompare(String(b.id || ''))
     );
   },
 
-  async getAttendanceSettings(companyId: string): Promise<{
+  async getAttendanceSettings(
+    companyId: string,
+    dbOverride?: Firestore
+  ): Promise<{
     shiftStart: string;
     shiftEnd: string;
     gracePeriodMinutes: number;
+    absenceProcessingDelayMinutes: number;
+    attendanceGoLiveDate?: string | null;
+    attendanceCycleStartDay: number;
+    timezone: string;
+    policyVersions?: Array<{
+      versionId: string;
+      effectiveFrom: string;
+      shiftStart: string;
+      shiftEnd: string;
+      gracePeriodMinutes: number;
+      absenceProcessingDelayMinutes: number;
+      attendanceGoLiveDate?: string | null;
+      attendanceCycleStartDay?: number;
+      timezone?: string;
+      weeklyOffDays: number[];
+      holidays: CompanyHolidayConfig[];
+      isRetroactive?: boolean;
+      retroactiveConfirmed?: boolean;
+      changeReason?: string;
+      createdAt?: string;
+      createdBy?: string;
+    }>;
+    hasArchivedPolicyVersions?: boolean;
+    archivedPolicyVersionsCount?: number;
+    earliestInlineEffectiveFrom?: string | null;
     geofenceRadiusMeters: number;
     autoCheckout: boolean;
     weeklyOffDays?: number[];
@@ -458,7 +630,7 @@ export const dbService = {
     updatedAt?: string;
     updatedBy?: string;
   } | null> {
-    const db = getFirestoreDb();
+    const db = dbOverride || getFirestoreDb();
     if (!db || !companyId) return null;
     const snap = await getDoc(doc(db, 'companies', companyId, 'settings', 'attendance'));
     if (!snap.exists()) return null;
@@ -490,6 +662,33 @@ export const dbService = {
       shiftStart,
       shiftEnd: typeof d.shiftEnd === 'string' ? d.shiftEnd : '17:30',
       gracePeriodMinutes,
+      absenceProcessingDelayMinutes:
+        typeof d.absenceProcessingDelayMinutes === 'number' && Number.isFinite(d.absenceProcessingDelayMinutes)
+          ? Math.min(240, Math.max(0, Math.round(d.absenceProcessingDelayMinutes)))
+          : 30,
+      attendanceGoLiveDate:
+        typeof d.attendanceGoLiveDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d.attendanceGoLiveDate.trim())
+          ? d.attendanceGoLiveDate.trim()
+          : null,
+      attendanceCycleStartDay:
+        typeof d.attendanceCycleStartDay === 'number' &&
+        Number.isInteger(d.attendanceCycleStartDay) &&
+        d.attendanceCycleStartDay >= 1 &&
+        d.attendanceCycleStartDay <= 31
+          ? d.attendanceCycleStartDay
+          : 1,
+      timezone:
+        typeof d.timezone === 'string' && d.timezone.trim()
+          ? d.timezone.trim()
+          : 'Asia/Kolkata',
+      policyVersions: Array.isArray(d.policyVersions) ? d.policyVersions : [],
+      hasArchivedPolicyVersions: Boolean(d.hasArchivedPolicyVersions),
+      archivedPolicyVersionsCount:
+        typeof d.archivedPolicyVersionsCount === 'number' && Number.isFinite(d.archivedPolicyVersionsCount)
+          ? d.archivedPolicyVersionsCount
+          : 0,
+      earliestInlineEffectiveFrom:
+        typeof d.earliestInlineEffectiveFrom === 'string' ? d.earliestInlineEffectiveFrom : null,
       geofenceRadiusMeters:
         typeof d.geofenceRadiusMeters === 'number' && Number.isFinite(d.geofenceRadiusMeters)
           ? d.geofenceRadiusMeters
@@ -502,12 +701,76 @@ export const dbService = {
     };
   },
 
+  async loadMergedAttendancePolicy(
+    companyId: string,
+    dbOverride?: Firestore
+  ): Promise<AttendanceCalendarPolicyConfig> {
+    const loaded = await dbService.getAttendanceSettings(companyId, dbOverride);
+    let mergedVersions = loaded?.policyVersions ?? [];
+    if (loaded?.hasArchivedPolicyVersions) {
+      const archived = await dbService.getArchivedAttendancePolicyVersions(companyId, dbOverride);
+      if (archived.length > 0) {
+        const inlineDates = new Set(mergedVersions.map((v) => v.effectiveFrom));
+        mergedVersions = [
+          ...archived.filter((v) => !inlineDates.has(v.effectiveFrom)),
+          ...mergedVersions,
+        ].sort(
+          (a, b) =>
+            String(a.effectiveFrom || '').localeCompare(String(b.effectiveFrom || '')) ||
+            String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+        );
+      }
+    }
+    return {
+      holidays: loaded?.holidays ?? DEFAULT_COMPANY_HOLIDAYS,
+      weeklyOffDays: loaded?.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS,
+      shiftStart: loaded?.shiftStart ?? '09:00',
+      shiftEnd: loaded?.shiftEnd ?? '17:30',
+      gracePeriodMinutes: loaded?.gracePeriodMinutes ?? 10,
+      absenceProcessingDelayMinutes: loaded?.absenceProcessingDelayMinutes ?? 30,
+      attendanceGoLiveDate: loaded?.attendanceGoLiveDate ?? null,
+      attendanceCycleStartDay: loaded?.attendanceCycleStartDay ?? 1,
+      timezone: loaded?.timezone ?? 'Asia/Kolkata',
+      policyVersions: mergedVersions,
+    };
+  },
+
+  async getArchivedAttendancePolicyVersions(
+    companyId: string,
+    dbOverride?: Firestore
+  ): Promise<Array<any>> {
+    const db = dbOverride || getFirestoreDb();
+    if (!db || !companyId) return [];
+    const snap = await getDocs(collection(db, 'companies', companyId, 'settings'));
+    const archived: Array<any> = [];
+    for (const d of snap.docs) {
+      if (!d.id.startsWith('attendance_policy_archive_')) continue;
+      const data = d.data();
+      if (Array.isArray(data?.versions)) {
+        archived.push(...data.versions);
+      }
+    }
+    archived.sort(
+      (a, b) =>
+        String(a?.effectiveFrom || '').localeCompare(String(b?.effectiveFrom || '')) ||
+        String(a?.createdAt || '').localeCompare(String(b?.createdAt || ''))
+    );
+    return archived;
+  },
+
   async saveAttendanceSettings(
     companyId: string,
     settings: {
       shiftStart: string;
       shiftEnd: string;
       gracePeriodMinutes: number;
+      absenceProcessingDelayMinutes?: number;
+      attendanceGoLiveDate?: string | null;
+      attendanceCycleStartDay?: number;
+      timezone?: string;
+      effectiveFrom?: string;
+      confirmRetroactive?: boolean;
+      changeReason?: string;
       geofenceRadiusMeters: number;
       autoCheckout: boolean;
       weeklyOffDays?: number[];
@@ -521,10 +784,177 @@ export const dbService = {
       shiftStart: settings.shiftStart,
       shiftEnd: settings.shiftEnd,
       gracePeriodMinutes: settings.gracePeriodMinutes,
+      ...(settings.absenceProcessingDelayMinutes !== undefined
+        ? { absenceProcessingDelayMinutes: settings.absenceProcessingDelayMinutes }
+        : {}),
+      ...(settings.attendanceGoLiveDate !== undefined
+        ? { attendanceGoLiveDate: settings.attendanceGoLiveDate }
+        : {}),
+      ...(settings.attendanceCycleStartDay !== undefined
+        ? { attendanceCycleStartDay: settings.attendanceCycleStartDay }
+        : {}),
+      ...(settings.timezone !== undefined
+        ? { timezone: settings.timezone }
+        : {}),
+      ...(settings.effectiveFrom !== undefined
+        ? { effectiveFrom: settings.effectiveFrom }
+        : {}),
+      ...(settings.confirmRetroactive !== undefined
+        ? { confirmRetroactive: settings.confirmRetroactive }
+        : {}),
+      ...(settings.changeReason !== undefined
+        ? { changeReason: settings.changeReason }
+        : {}),
       geofenceRadiusMeters: settings.geofenceRadiusMeters,
       autoCheckout: settings.autoCheckout,
       ...(settings.weeklyOffDays !== undefined ? { weeklyOffDays: settings.weeklyOffDays } : {}),
       ...(settings.holidays !== undefined ? { holidays: settings.holidays } : {}),
+    });
+  },
+
+  async getCompOffLedger(
+    scope: ScopedQueryScope,
+    options?: HistoricalRangeOptions & { rollingStartDate?: string }
+  ): Promise<CompOffCredit[]> {
+    const db = options?.dbOverride || getFirestoreDb();
+    if (!db || !scope.companyId || !scope.employeeId) return [];
+    const colRef = collection(db, 'companies', scope.companyId, 'comp_off_ledger');
+    const rollingStart =
+      options?.rollingStartDate ||
+      new Date(Date.now() - 62 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+    const [recent, available] = await Promise.all([
+      fetchScopedCollection<CompOffCredit>(
+        colRef,
+        scope,
+        [where('earnedDate', '>=', rollingStart), orderBy('earnedDate', 'desc'), orderBy(documentId(), 'asc')],
+        {
+          fromServer: Boolean(options?.throwOnError),
+          pageSize: options?.pageSize,
+          signal: options?.signal,
+        }
+      ),
+      fetchScopedCollection<CompOffCredit>(
+        colRef,
+        scope,
+        [where('status', '==', 'Available'), orderBy(documentId(), 'asc')],
+        {
+          fromServer: Boolean(options?.throwOnError),
+          pageSize: options?.pageSize,
+          signal: options?.signal,
+        }
+      ),
+    ]);
+    return mergeQueryBucketsById<CompOffCredit>(
+      { recent, available },
+      {
+        companyId: scope.companyId,
+        sortFn: (a, b) => String(b.earnedDate || '').localeCompare(String(a.earnedDate || '')) || String(a.id || '').localeCompare(String(b.id || '')),
+      }
+    );
+  },
+
+  async getCompOffLedgerHistory(
+    scope: ScopedQueryScope,
+    options?: HistoricalRangeOptions
+  ): Promise<CompOffCredit[]> {
+    const db = options?.dbOverride || getFirestoreDb();
+    if (!db || !scope.companyId || !scope.employeeId) return [];
+    const colRef = collection(db, 'companies', scope.companyId, 'comp_off_ledger');
+    const constraints: QueryConstraint[] = [];
+    if (options?.startDate) constraints.push(where('earnedDate', '>=', options.startDate));
+    if (options?.endDate) constraints.push(where('earnedDate', '<=', options.endDate));
+    constraints.push(orderBy('earnedDate', 'desc'), orderBy(documentId(), 'asc'));
+    const list = await fetchScopedCollection<CompOffCredit>(colRef, scope, constraints, {
+      fromServer: Boolean(options?.throwOnError),
+      pageSize: options?.pageSize,
+      signal: options?.signal,
+      onStats: options?.onStats,
+    });
+    return mergeQueryBucketsById<CompOffCredit>(
+      { hist: list },
+      {
+        companyId: scope.companyId,
+        sortFn: (a, b) => String(b.earnedDate || '').localeCompare(String(a.earnedDate || '')) || String(a.id || '').localeCompare(String(b.id || '')),
+      }
+    );
+  },
+
+  async getCompOffPayouts(
+    scope: ScopedQueryScope,
+    options?: HistoricalRangeOptions & { maxPages?: number }
+  ): Promise<CompOffPayout[]> {
+    const db = options?.dbOverride || getFirestoreDb();
+    if (!db || !scope.companyId || !scope.employeeId) return [];
+    const colRef = collection(db, 'companies', scope.companyId, 'comp_off_payouts');
+    const pageSize = options?.pageSize ?? 100;
+    const constraints: QueryConstraint[] = [orderBy('monthKey', 'desc'), orderBy(documentId(), 'asc')];
+
+    if (options?.maxPages === 1 || options?.maxPages === undefined) {
+      // Operational default: latest 100 records ordered by monthKey desc, documentId asc
+      const runGet = options?.throwOnError ? getDocsFromServer : getDocs;
+      if (scope.role === 'admin') {
+        const snap = await runGet(query(colRef, ...constraints, limit(pageSize)));
+        options?.onStats?.({ pagesFetched: 1, totalDocsFetched: snap.docs.length });
+        return mergeQueryBucketsById<CompOffPayout>(
+          { admin: snap.docs.map((d) => ({ ...(d.data() as CompOffPayout), id: d.id })) },
+          {
+            companyId: scope.companyId,
+            sortFn: (a, b) => String(b.monthKey || '').localeCompare(String(a.monthKey || '')) || String(a.id || '').localeCompare(String(b.id || '')),
+          }
+        );
+      }
+      if (scope.role === 'manager') {
+        const [teamSnap, selfSnap] = await Promise.all([
+          runGet(query(colRef, where('managerEmployeeId', '==', scope.employeeId), ...constraints, limit(pageSize))),
+          runGet(query(colRef, where('employeeId', '==', scope.employeeId), ...constraints, limit(pageSize))),
+        ]);
+        options?.onStats?.({ pagesFetched: 2, totalDocsFetched: teamSnap.docs.length + selfSnap.docs.length });
+        return mergeQueryBucketsById<CompOffPayout>(
+          {
+            self: selfSnap.docs.map((d) => ({ ...(d.data() as CompOffPayout), id: d.id })),
+            team: teamSnap.docs.map((d) => ({ ...(d.data() as CompOffPayout), id: d.id })),
+          },
+          {
+            companyId: scope.companyId,
+            sortFn: (a, b) => String(b.monthKey || '').localeCompare(String(a.monthKey || '')) || String(a.id || '').localeCompare(String(b.id || '')),
+          }
+        );
+      }
+      const snap = await runGet(query(colRef, where('employeeId', '==', scope.employeeId), ...constraints, limit(pageSize)));
+      options?.onStats?.({ pagesFetched: 1, totalDocsFetched: snap.docs.length });
+      return mergeQueryBucketsById<CompOffPayout>(
+        { self: snap.docs.map((d) => ({ ...(d.data() as CompOffPayout), id: d.id })) },
+        {
+          companyId: scope.companyId,
+          sortFn: (a, b) => String(b.monthKey || '').localeCompare(String(a.monthKey || '')) || String(a.id || '').localeCompare(String(b.id || '')),
+        }
+      );
+    }
+
+    const list = await fetchScopedCollection<CompOffPayout>(colRef, scope, constraints, {
+      fromServer: Boolean(options?.throwOnError),
+      pageSize,
+      signal: options?.signal,
+      onStats: options?.onStats,
+    });
+    return mergeQueryBucketsById<CompOffPayout>(
+      { hist: list },
+      {
+        companyId: scope.companyId,
+        sortFn: (a, b) => String(b.monthKey || '').localeCompare(String(a.monthKey || '')) || String(a.id || '').localeCompare(String(b.id || '')),
+      }
+    );
+  },
+
+  async getCompOffPayoutsHistory(
+    scope: ScopedQueryScope,
+    options?: HistoricalRangeOptions
+  ): Promise<CompOffPayout[]> {
+    return dbService.getCompOffPayouts(scope, {
+      ...options,
+      pageSize: options?.pageSize ?? 100,
+      maxPages: 0, // paginate all pages via fetchScopedCollection
     });
   },
 

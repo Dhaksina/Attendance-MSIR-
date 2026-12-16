@@ -467,7 +467,17 @@ export async function writeCompanyAuditLog(params: CompanyAuditLogInput): Promis
   await logRef.set(buildAuditDoc(logRef.id, params));
 }
 
-export function getIstNowParts(): {
+export function isValidIanaTimeZone(tz: string | undefined | null): boolean {
+  if (!tz || typeof tz !== 'string' || !tz.trim()) return false;
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: tz.trim() }).format(new Date());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getCompanyNowParts(timeZone: string = 'Asia/Kolkata'): {
   dateStr: string;
   dayName: string;
   timeFormatted: string;
@@ -475,24 +485,64 @@ export function getIstNowParts(): {
   nowMs: number;
 } {
   const nowMs = Date.now();
-  // Convert to IST (+05:30) deterministically regardless of host timezone
-  const istDate = new Date(nowMs + 330 * 60 * 1000);
-  const year = istDate.getUTCFullYear();
-  const month = String(istDate.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(istDate.getUTCDate()).padStart(2, '0');
-  const hours24 = istDate.getUTCHours();
-  const mins = istDate.getUTCMinutes();
-  const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const safeTz = isValidIanaTimeZone(timeZone) ? timeZone.trim() : 'Asia/Kolkata';
+  if (safeTz === 'Asia/Kolkata') {
+    const istDate = new Date(nowMs + 330 * 60 * 1000);
+    const year = istDate.getUTCFullYear();
+    const month = String(istDate.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(istDate.getUTCDate()).padStart(2, '0');
+    const hours24 = istDate.getUTCHours();
+    const mins = istDate.getUTCMinutes();
+    const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    const ampm = hours24 >= 12 ? 'PM' : 'AM';
+    const hours12 = hours24 % 12 === 0 ? 12 : hours24 % 12;
+
+    return {
+      dateStr: `${year}-${month}-${day}`,
+      dayName: dayNames[istDate.getUTCDay()],
+      timeFormatted: `${String(hours12).padStart(2, '0')}:${String(mins).padStart(2, '0')} ${ampm}`,
+      minutesSinceMidnight: hours24 * 60 + mins,
+      nowMs,
+    };
+  }
+
+  const now = new Date(nowMs);
+  const partsMap: Record<string, string> = {};
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: safeTz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    weekday: 'long',
+    hour12: false,
+  });
+  for (const part of fmt.formatToParts(now)) {
+    if (part.type !== 'literal') partsMap[part.type] = part.value;
+  }
+  const hours24 = Number(partsMap.hour) === 24 ? 0 : Number(partsMap.hour);
+  const mins = Number(partsMap.minute);
   const ampm = hours24 >= 12 ? 'PM' : 'AM';
   const hours12 = hours24 % 12 === 0 ? 12 : hours24 % 12;
 
   return {
-    dateStr: `${year}-${month}-${day}`,
-    dayName: dayNames[istDate.getUTCDay()],
+    dateStr: `${partsMap.year}-${partsMap.month}-${partsMap.day}`,
+    dayName: partsMap.weekday || 'Monday',
     timeFormatted: `${String(hours12).padStart(2, '0')}:${String(mins).padStart(2, '0')} ${ampm}`,
     minutesSinceMidnight: hours24 * 60 + mins,
     nowMs,
   };
+}
+
+export function getIstNowParts(): {
+  dateStr: string;
+  dayName: string;
+  timeFormatted: string;
+  minutesSinceMidnight: number;
+  nowMs: number;
+} {
+  return getCompanyNowParts('Asia/Kolkata');
 }
 
 export function generateStrongTempPassword(length = 12): string {

@@ -17,21 +17,33 @@ import { AttendanceStatus, DailyAttendanceRecord } from '../../types';
 import { useAttendance } from '../../context/AttendanceContext';
 import { useAuth } from '../../context/AuthContext';
 import { DEFAULT_COMPANY_HOLIDAYS } from '../../utils/monthlyAttendanceReport';
-import { formatIsoDate, getDaysInMonthUtc, getIstDateString, getIstNow, getWeekdayFromIso, isWeekendIso, normalizeToIsoDateString } from '../../utils/dateUtils';
+import { formatIsoDate, getCompanyNow, getCompanyNowParts, getDaysInMonthUtc, getWeekdayFromIso, normalizeToIsoDateString } from '../../utils/dateUtils';
+import { resolveDailyAttendanceStatus } from '../../utils/attendanceStatusEngine';
 import { RegularizationModal } from './RegularizationModal';
 
 export const AttendanceCalendar: React.FC = () => {
-  const { attendanceHistory, leaveRequests, attendanceCalendarPolicy, isCheckedIn, isCheckedOut, checkInTime, checkOutTime } = useAttendance();
+  const {
+    attendanceHistory,
+    leaveRequests,
+    regularizationRequests,
+    attendanceCalendarPolicy,
+    isCheckedIn,
+    isCheckedOut,
+    checkInTime,
+    checkOutTime,
+  } = useAttendance();
   const { user } = useAuth();
   const [selectedRecord, setSelectedRecord] = useState<DailyAttendanceRecord | null>(null);
   const [isRegModalOpen, setIsRegModalOpen] = useState(false);
 
-  // Dynamic IST-anchored Current Month & Year
-  const today = getIstNow();
-  const todayIso = getIstDateString();
+  // Dynamic company-timezone-anchored Current Month & Year
+  const companyTz = attendanceCalendarPolicy?.timezone || 'Asia/Kolkata';
+  const today = getCompanyNow(companyTz);
+  const todayParts = getCompanyNowParts(companyTz);
+  const todayIso = todayParts.dateStr;
   const [currentYear, setCurrentYear] = useState(() => today.getFullYear());
   const [currentMonth, setCurrentMonth] = useState(() => today.getMonth()); // 0-indexed
-  const [regTargetDate, setRegTargetDate] = useState<string>(() => getIstDateString());
+  const [regTargetDate, setRegTargetDate] = useState<string>(() => todayIso);
 
   const monthNames = [
     'January', 'February', 'March', 'April', 'May', 'June',
@@ -60,210 +72,83 @@ export const AttendanceCalendar: React.FC = () => {
     }
   };
 
-  // Map known statuses from live database records, holidays, weekly offs & approved leaves
+  // Map known statuses from shared Attendance Status Engine (single source of truth)
   const getDayStatus = (day: number): { status: AttendanceStatus; record?: DailyAttendanceRecord } => {
     const formattedDate = formatIsoDate(currentYear, currentMonth, day);
     const dayOfWeek = getWeekdayFromIso(formattedDate);
     const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
     const empIdLower = (user?.employeeId || '').trim().toLowerCase();
 
-    // 1. Check verified live attendance history records for current user
     const found = attendanceHistory.find(
       (item) =>
         normalizeToIsoDateString(item.date) === formattedDate &&
         (!empIdLower || (item.employeeId && item.employeeId.trim().toLowerCase() === empIdLower))
     );
-    if (found) {
-      return { status: found.status, record: found };
-    }
-
-    // 2. Official Company Holidays (always take precedence over leave spans)
-    const activeHolidays = attendanceCalendarPolicy?.holidays ?? DEFAULT_COMPANY_HOLIDAYS;
-    const activeWeeklyOffs = attendanceCalendarPolicy?.weeklyOffDays ?? [0, 6];
-    const holiday = activeHolidays.find((h) => h.date === formattedDate);
-    if (holiday) {
-      return {
-        status: 'Holiday',
-        record: {
-          id: `ATT-HOL-${formattedDate}`,
-          date: formattedDate,
-          dayName: dayNames[dayOfWeek],
-          checkIn: null,
-          checkOut: null,
-          workingHours: '-',
-          workingMinutes: 0,
-          breakDuration: '-',
-          status: 'Holiday',
-          note: `Official Holiday: ${holiday.name}`,
-        },
-      };
-    }
-
-    // 3. Weekly Offs (Configured company weekly off days take precedence over leave spans)
-    if (isWeekendIso(formattedDate, activeWeeklyOffs)) {
-      return {
-        status: 'Weekend',
-        record: {
-          id: `ATT-WKD-${formattedDate}`,
-          date: formattedDate,
-          dayName: dayNames[dayOfWeek],
-          checkIn: null,
-          checkOut: null,
-          workingHours: '-',
-          workingMinutes: 0,
-          breakDuration: '-',
-          status: 'Weekend',
-          note: 'Scheduled weekly rest day',
-        },
-      };
-    }
-
-    // 4. Check APPROVED leave requests only (Pending leave must not mark day as Leave or override off-days)
-    const approvedLeave = leaveRequests.find(
+    const leavesForDate = leaveRequests.filter(
       (l) =>
         (!empIdLower || (l.employeeId && l.employeeId.trim().toLowerCase() === empIdLower)) &&
-        l.status === 'Approved' &&
-        l.category !== 'Permission' &&
         normalizeToIsoDateString(l.fromDate) <= formattedDate &&
         formattedDate <= (normalizeToIsoDateString(l.toDate) || normalizeToIsoDateString(l.fromDate))
     );
-    if (approvedLeave) {
-      const isHalfDay =
-        approvedLeave.leaveType.toLowerCase().includes('half day') || approvedLeave.days === 0.5;
-      const leaveStatus: AttendanceStatus = isHalfDay ? 'Half Day Leave' : 'Leave';
-      return {
-        status: leaveStatus,
-        record: {
-          id: approvedLeave.id,
-          date: formattedDate,
-          dayName: dayNames[dayOfWeek],
-          checkIn: null,
-          checkOut: null,
-          workingHours: '-',
-          workingMinutes: 0,
-          breakDuration: '-',
-          status: leaveStatus,
-          note: `Approved ${approvedLeave.leaveType}: ${approvedLeave.reason}`,
-        },
-      };
+    const regsForDate = regularizationRequests.filter(
+      (r) =>
+        (!empIdLower || (r.employeeId && r.employeeId.trim().toLowerCase() === empIdLower)) &&
+        normalizeToIsoDateString(r.date) === formattedDate
+    );
+
+    const resolved = resolveDailyAttendanceStatus({
+      employee: {
+        employeeId: user?.employeeId || '',
+        joiningDate: user?.joiningDate,
+        relievingDate: (user as any)?.relievingDate,
+        todayDate: formattedDate === todayIso && isCheckedIn ? todayIso : undefined,
+        todayStatus: formattedDate === todayIso && isCheckedIn ? 'Present' : undefined,
+        todayCheckIn: formattedDate === todayIso && isCheckedIn ? checkInTime || 'Active Session' : undefined,
+        todayCheckOut: formattedDate === todayIso && isCheckedOut ? checkOutTime : undefined,
+      },
+      dateStr: formattedDate,
+      nowIst: { dateStr: todayParts.dateStr, minutesSinceMidnight: todayParts.hour * 60 + todayParts.minute },
+      policy: {
+        ...attendanceCalendarPolicy,
+        holidays: attendanceCalendarPolicy?.holidays ?? DEFAULT_COMPANY_HOLIDAYS,
+        weeklyOffDays: attendanceCalendarPolicy?.weeklyOffDays ?? [0, 6],
+      },
+      attendanceRecord: found || null,
+      leavesForDate,
+      regularizationsForDate: regsForDate,
+    });
+
+    const mappedStatus: AttendanceStatus =
+      resolved.status === 'Weekly Off' || resolved.status === 'Not Applicable' || resolved.status === 'Upcoming'
+        ? resolved.status === 'Weekly Off'
+          ? 'Weekend'
+          : 'Holiday'
+        : resolved.status === 'Half Day'
+          ? 'Half Day Leave'
+          : resolved.status === 'Not Marked' || resolved.status === 'Regularization Pending'
+            ? 'Holiday'
+            : (resolved.status as AttendanceStatus);
+
+    if (found && resolved.status !== 'Not Applicable') {
+      return { status: mappedStatus, record: { ...found, status: mappedStatus, note: resolved.notes } };
     }
 
-    // 5. Today (Active working session in IST)
-    const isToday = formattedDate === todayIso;
-
-    if (isToday) {
-      if (isCheckedIn) {
-        // Evaluate if check-in time was after 09:10 AM grace cutoff
-        let isLateCheckIn = false;
-        if (checkInTime) {
-          const match = checkInTime.match(/(\d+):(\d+)\s*(AM|PM)?/i);
-          if (match) {
-            let h = parseInt(match[1], 10);
-            const m = parseInt(match[2], 10);
-            const meridiem = (match[3] || '').toUpperCase();
-            if (meridiem === 'PM' && h < 12) h += 12;
-            if (meridiem === 'AM' && h === 12) h = 0;
-            if (h * 60 + m > 9 * 60 + 10) {
-              isLateCheckIn = true;
-            }
-          }
-        }
-        const activeStatus: AttendanceStatus = isLateCheckIn ? 'Half Day Leave' : 'Present';
-        return {
-          status: activeStatus,
-          record: {
-            id: `ATT-TODAY-${formattedDate}`,
-            date: formattedDate,
-            dayName: dayNames[dayOfWeek],
-            checkIn: checkInTime || 'Active Session',
-            checkOut: isCheckedOut ? checkOutTime : null,
-            workingHours: isCheckedOut ? 'Completed' : 'In Progress',
-            workingMinutes: 0,
-            breakDuration: '-',
-            status: activeStatus,
-            note: isLateCheckIn
-              ? `Today - Checked in at ${checkInTime} (after 09:10 AM cutoff) • Marked as Half Day Leave`
-              : 'Today - Active working session (Shift 09:00 AM - 05:30 PM)',
-          },
-        };
-      }
-      if (dayOfWeek === 0 || dayOfWeek === 6) {
-        return {
-          status: 'Weekend',
-          record: {
-            id: `ATT-WKD-${formattedDate}`,
-            date: formattedDate,
-            dayName: dayNames[dayOfWeek],
-            checkIn: null,
-            checkOut: null,
-            workingHours: '-',
-            workingMinutes: 0,
-            breakDuration: '-',
-            status: 'Weekend',
-            note: 'Scheduled weekly rest day',
-          },
-        };
-      }
-      return {
-        status: 'Absent',
-        record: {
-          id: `ATT-TODAY-${formattedDate}`,
-          date: formattedDate,
-          dayName: dayNames[dayOfWeek],
-          checkIn: null,
-          checkOut: null,
-          workingHours: '-',
-          workingMinutes: 0,
-          breakDuration: '-',
-          status: 'Absent',
-          note: 'Shift scheduled today - not checked in yet. Punch check-in to record attendance.',
-        },
-      };
-    }
-
-    // 6. Past days (Before today IST)
-    if (formattedDate < todayIso) {
-      const pendingLeave = leaveRequests.find(
-        (l) =>
-          (!empIdLower || (l.employeeId && l.employeeId.trim().toLowerCase() === empIdLower)) &&
-          l.status === 'Pending' &&
-          l.category !== 'Permission' &&
-          normalizeToIsoDateString(l.fromDate) <= formattedDate &&
-          formattedDate <= (normalizeToIsoDateString(l.toDate) || normalizeToIsoDateString(l.fromDate))
-      );
-      return {
-        status: 'Absent',
-        record: {
-          id: `ATT-ABS-${formattedDate}`,
-          date: formattedDate,
-          dayName: dayNames[dayOfWeek],
-          checkIn: null,
-          checkOut: null,
-          workingHours: '-',
-          workingMinutes: 0,
-          breakDuration: '-',
-          status: 'Absent',
-          note: pendingLeave
-            ? `Unrecorded punch (Pending leave request: ${pendingLeave.leaveType})`
-            : 'Unrecorded punch / Missed attendance. Click to apply regularization.',
-        },
-      };
-    }
-
-    // 7. Future upcoming days (After today IST)
     return {
-      status: 'Holiday',
+      status: mappedStatus,
       record: {
-        id: `ATT-FUT-${formattedDate}`,
+        id: `ATT-${formattedDate}`,
         date: formattedDate,
         dayName: dayNames[dayOfWeek],
-        checkIn: null,
-        checkOut: null,
-        workingHours: '-',
-        workingMinutes: 0,
+        checkIn: resolved.checkIn,
+        checkOut: resolved.checkOut,
+        workingHours:
+          resolved.workingMinutes > 0
+            ? `${Math.floor(resolved.workingMinutes / 60)}h ${String(resolved.workingMinutes % 60).padStart(2, '0')}m`
+            : '-',
+        workingMinutes: resolved.workingMinutes,
         breakDuration: '-',
-        status: 'Holiday',
-        note: 'Upcoming scheduled working day',
+        status: mappedStatus,
+        note: resolved.notes,
       },
     };
   };
@@ -333,7 +218,7 @@ export const AttendanceCalendar: React.FC = () => {
 
           <button
             onClick={() => {
-              setRegTargetDate(selectedRecord ? selectedRecord.date : getIstDateString());
+              setRegTargetDate(selectedRecord ? selectedRecord.date : todayIso);
               setIsRegModalOpen(true);
             }}
             className="sm:hidden px-3 py-1.5 rounded-xl text-xs font-bold text-white bg-[#123B66] hover:bg-[#1b4b7d] transition-all flex items-center gap-1 shadow-soft-xs"
@@ -374,7 +259,7 @@ export const AttendanceCalendar: React.FC = () => {
 
           <button
             onClick={() => {
-              setRegTargetDate(selectedRecord ? selectedRecord.date : getIstDateString());
+              setRegTargetDate(selectedRecord ? selectedRecord.date : todayIso);
               setIsRegModalOpen(true);
             }}
             className="hidden sm:flex px-3.5 py-1.5 rounded-xl text-xs font-bold text-white bg-[#123B66] hover:bg-[#1b4b7d] transition-all items-center gap-1.5 shadow-soft-xs"

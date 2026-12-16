@@ -2,7 +2,12 @@ import React, { useMemo, useRef, useState } from 'react';
 import { X, CreditCard, AlertTriangle } from 'lucide-react';
 import { useClaims } from '../../context/ClaimsContext';
 import { MonthlyClaim } from '../../types/claims';
-import { formatINR } from '../../utils/claimsCurrency';
+import { formatPaiseAsINR, fromPaise } from '../../utils/claimsCurrency';
+import {
+  getClaimTotalsPaise,
+  getPaymentAmountPaise,
+  parseExactRupeeInputToPaise,
+} from '../../utils/claimsMoneyHelpers';
 import { getIstDateString } from '../../utils/dateUtils';
 
 interface ClaimPaymentModalProps {
@@ -25,8 +30,10 @@ export const ClaimPaymentModal: React.FC<ClaimPaymentModalProps> = ({ claim: ini
     [payments, claim.id]
   );
 
+  const claimTotals = useMemo(() => getClaimTotalsPaise(claim), [claim]);
+
   const [amountPaid, setAmountPaid] = useState<string>(() =>
-    String(claim.outstandingPayable || 0)
+    String(fromPaise(getClaimTotalsPaise(claim).outstandingPayablePaise))
   );
   const [paymentDate, setPaymentDate] = useState<string>(() => getIstDateString());
   const [paymentMode, setPaymentMode] = useState<'Cash' | 'Bank Transfer' | 'UPI'>('Bank Transfer');
@@ -41,12 +48,19 @@ export const ClaimPaymentModal: React.FC<ClaimPaymentModalProps> = ({ claim: ini
     if (lockRef.current || isProcessing) return;
     setErrorBanner(null);
 
+    const parsedAmount = parseExactRupeeInputToPaise(amountPaid, { allowZero: false });
+    if (!parsedAmount.ok) {
+      setErrorBanner(parsedAmount.error);
+      return;
+    }
+
     lockRef.current = true;
     setIsProcessing(true);
     try {
       await recordClaimPayment({
         claimId: claim.id,
-        amountPaid: parseFloat(amountPaid) || 0,
+        amountPaid: parsedAmount.rupees,
+        amountPaidPaise: parsedAmount.paise,
         paymentDate,
         paymentMode,
         referenceNo: referenceNo.trim() || undefined,
@@ -90,19 +104,19 @@ export const ClaimPaymentModal: React.FC<ClaimPaymentModalProps> = ({ claim: ini
             <div>
               <span className="text-[10px] font-bold uppercase text-[#667085] block">Approved</span>
               <span className="text-sm font-extrabold text-[#172033]">
-                {formatINR(claim.totalApproved)}
+                {formatPaiseAsINR(claimTotals.totalApprovedPaise)}
               </span>
             </div>
             <div>
               <span className="text-[10px] font-bold uppercase text-[#667085] block">Paid So Far</span>
               <span className="text-sm font-extrabold text-emerald-700">
-                {formatINR(claim.totalPaid)}
+                {formatPaiseAsINR(claimTotals.totalPaidPaise)}
               </span>
             </div>
             <div>
               <span className="text-[10px] font-bold uppercase text-[#667085] block">Outstanding Due</span>
               <span className="text-sm font-extrabold text-[#123B66]">
-                {formatINR(claim.outstandingPayable)}
+                {formatPaiseAsINR(claimTotals.outstandingPayablePaise)}
               </span>
             </div>
           </div>
@@ -120,7 +134,7 @@ export const ClaimPaymentModal: React.FC<ClaimPaymentModalProps> = ({ claim: ini
                 <label className="font-bold text-[#172033]">Amount Paid (₹) *</label>
                 <button
                   type="button"
-                  onClick={() => setAmountPaid(String(claim.outstandingPayable || 0))}
+                  onClick={() => setAmountPaid(String(fromPaise(claimTotals.outstandingPayablePaise)))}
                   className="text-[10px] font-bold text-[#3D78C5] hover:underline"
                 >
                   Pay Full Balance
@@ -195,7 +209,9 @@ export const ClaimPaymentModal: React.FC<ClaimPaymentModalProps> = ({ claim: ini
                     #{p.instalmentNumber} • {p.paymentDate} ({p.paymentMode}
                     {p.referenceNo ? ` • ${p.referenceNo}` : ''})
                   </span>
-                  <span className="font-bold text-emerald-700">{formatINR(p.amountPaid)}</span>
+                  <span className="font-bold text-emerald-700">
+                    {formatPaiseAsINR(getPaymentAmountPaise(p))}
+                  </span>
                 </div>
               ))}
             </div>

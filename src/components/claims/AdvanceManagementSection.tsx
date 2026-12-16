@@ -15,7 +15,13 @@ import { useAuth } from '../../context/AuthContext';
 import { useAttendance } from '../../context/AttendanceContext';
 import { useClaims } from '../../context/ClaimsContext';
 import { ExpenseCategoryKey, SiteAdvance } from '../../types/claims';
-import { formatINR, fromPaise, toPaise } from '../../utils/claimsCurrency';
+import { formatPaiseAsINR, fromPaise } from '../../utils/claimsCurrency';
+import {
+  getAdvanceTotalsPaise,
+  getClaimTotalsPaise,
+  parseExactRupeeInputToPaise,
+  readClaimAmountPaise,
+} from '../../utils/claimsMoneyHelpers';
 import { addDaysIso, getIstDateString } from '../../utils/dateUtils';
 import { getAssignedEmployeesForManager } from '../../utils/managerScope';
 
@@ -100,7 +106,7 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
           a.employeeId === effectiveEmpId &&
           a.settlementStatus !== 'Settled' &&
           a.settlementStatus !== 'Closed' &&
-          toPaise(Number(a.outstandingBalance || 0)) > 0
+          getAdvanceTotalsPaise(a).outstandingPaise > 0
       ).length,
     [advances, effectiveEmpId]
   );
@@ -171,13 +177,19 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
 
   const handleIssueSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const parsedIssued = parseExactRupeeInputToPaise(issuedAmount, { allowZero: false });
+    if (!parsedIssued.ok) {
+      setBanner({ type: 'err', text: `Issued amount: ${parsedIssued.error}` });
+      return;
+    }
     const ok = await runAction(
       {
         action: 'issue',
         employeeId: effectiveEmpId,
         customerName: customerName.trim(),
         siteLocation: siteLocation.trim(),
-        issuedAmount: parseFloat(issuedAmount) || 0,
+        issuedAmount: parsedIssued.rupees,
+        issuedPaise: parsedIssued.paise,
         issuedDate,
         settlementPeriodDays: settlementDays,
         unsettledExceptionReason: exceptionReason.trim() || undefined,
@@ -218,9 +230,9 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
     [scopedAdvances, todayIst]
   );
 
-  const totalIssuedPaise = scopedAdvances.reduce((s, a) => s + toPaise(Number(a.issuedAmount || 0)), 0);
+  const totalIssuedPaise = scopedAdvances.reduce((s, a) => s + getAdvanceTotalsPaise(a).issuedPaise, 0);
   const totalOutstandingPaise = scopedAdvances.reduce(
-    (s, a) => s + toPaise(Number(a.outstandingBalance || 0)),
+    (s, a) => s + getAdvanceTotalsPaise(a).outstandingPaise,
     0
   );
 
@@ -239,8 +251,8 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
             </span>
           </h3>
           <p className="text-xs text-[#667085] mt-0.5">
-            Max settlement window: {maxPeriodDays} days • Issued: <strong className="font-mono">{formatINR(fromPaise(totalIssuedPaise))}</strong> • Outstanding:{' '}
-            <strong className="font-mono text-[#123B66]">{formatINR(fromPaise(totalOutstandingPaise))}</strong>
+            Max settlement window: {maxPeriodDays} days • Issued: <strong className="font-mono">{formatPaiseAsINR(totalIssuedPaise)}</strong> • Outstanding:{' '}
+            <strong className="font-mono text-[#123B66]">{formatPaiseAsINR(totalOutstandingPaise)}</strong>
             {overdueCount > 0 && (
               <span className="ml-2 inline-flex items-center gap-1 text-red-700 font-bold">
                 • {overdueCount} Overdue
@@ -321,7 +333,7 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
               <input
                 type="number"
                 min="1"
-                step="1"
+                step="0.01"
                 placeholder="5000"
                 value={issuedAmount}
                 onChange={(e) => setIssuedAmount(e.target.value)}
@@ -415,10 +427,8 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
                 adv.settlementStatus !== 'Closed' &&
                 Boolean(adv.settlementDueDate) &&
                 adv.settlementDueDate < todayIst;
-              const utilised = fromPaise(
-                toPaise(Number(adv.expensesAdjustedAmount || 0)) +
-                  toPaise(Number(adv.cashReturnedAmount || 0))
-              );
+              const advTotals = getAdvanceTotalsPaise(adv);
+              const utilisedPaise = advTotals.expensesAdjustedPaise + advTotals.cashReturnedPaise;
               return (
                 <div
                   key={adv.id}
@@ -448,16 +458,16 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
                   <div className="grid grid-cols-3 gap-2 font-mono text-[11px] bg-white p-2.5 rounded-xl border border-[#E4EAF1]">
                     <div>
                       <span className="text-[#667085] block text-[10px]">Issued</span>
-                      <span className="font-bold text-[#123B66]">{formatINR(adv.issuedAmount)}</span>
+                      <span className="font-bold text-[#123B66]">{formatPaiseAsINR(advTotals.issuedPaise)}</span>
                     </div>
                     <div>
                       <span className="text-[#667085] block text-[10px]">Utilised</span>
-                      <span className="font-bold text-emerald-700">{formatINR(utilised)}</span>
+                      <span className="font-bold text-emerald-700">{formatPaiseAsINR(utilisedPaise)}</span>
                     </div>
                     <div>
                       <span className="text-[#667085] block text-[10px]">Remaining</span>
                       <span className="font-extrabold text-[#172033]">
-                        {formatINR(adv.outstandingBalance)}
+                        {formatPaiseAsINR(advTotals.outstandingPaise)}
                       </span>
                     </div>
                   </div>
@@ -503,11 +513,8 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
                   adv.settlementStatus !== 'Closed' &&
                   Boolean(adv.settlementDueDate) &&
                   adv.settlementDueDate < todayIst;
-                const utilised =
-                  fromPaise(
-                    toPaise(Number(adv.expensesAdjustedAmount || 0)) +
-                      toPaise(Number(adv.cashReturnedAmount || 0))
-                  );
+                const advTotals = getAdvanceTotalsPaise(adv);
+                const utilisedPaise = advTotals.expensesAdjustedPaise + advTotals.cashReturnedPaise;
 
                 return (
                   <tr key={adv.id} className="hover:bg-[#F8FAFC]">
@@ -527,33 +534,33 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
                       </td>
                     )}
                     <td className="py-3 px-3 font-mono font-bold text-[#123B66]">
-                      {formatINR(adv.issuedAmount)}
+                      {formatPaiseAsINR(advTotals.issuedPaise)}
                       <span className="block text-[10px] font-normal text-[#667085]">
                         {adv.issuedDate}
                       </span>
                     </td>
                     <td className="py-3 px-3 font-mono text-[11px]">
                       <span className="block text-emerald-700 font-bold">
-                        Exp Adj: {formatINR(adv.expensesAdjustedAmount)}
+                        Exp Adj: {formatPaiseAsINR(advTotals.expensesAdjustedPaise)}
                       </span>
                       <span className="block text-[#667085]">
-                        Cash Ret: {formatINR(adv.cashReturnedAmount)}
+                        Cash Ret: {formatPaiseAsINR(advTotals.cashReturnedPaise)}
                       </span>
                       <span className="block text-[10px] text-[#172033]">
-                        Total Utilised: {formatINR(utilised)}
+                        Total Utilised: {formatPaiseAsINR(utilisedPaise)}
                       </span>
                     </td>
                     <td className="py-3 px-3 font-mono font-extrabold">
                       <span
                         className={
-                          adv.outstandingBalance > 0 ? 'text-amber-700' : 'text-emerald-700'
+                          advTotals.outstandingPaise > 0 ? 'text-amber-700' : 'text-emerald-700'
                         }
                       >
-                        {formatINR(adv.outstandingBalance)}
+                        {formatPaiseAsINR(advTotals.outstandingPaise)}
                       </span>
-                      {(adv.shortfallDueAmount || 0) > 0 && (
+                      {advTotals.shortfallDuePaise > 0 && (
                         <span className="block text-[10px] text-blue-700 mt-0.5">
-                          Shortfall Due: {formatINR(adv.shortfallDueAmount || 0)}
+                          Shortfall Due: {formatPaiseAsINR(advTotals.shortfallDuePaise)}
                         </span>
                       )}
                     </td>
@@ -615,15 +622,20 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
                 <h4 className="text-lg font-extrabold text-[#172033] mt-1">
                   {activeLedgerAdvance.employeeName} ({activeLedgerAdvance.employeeId}) — {activeLedgerAdvance.customerName} ({activeLedgerAdvance.siteLocation})
                 </h4>
-                <p className="text-[#667085] font-mono">
-                  Issued: {formatINR(activeLedgerAdvance.issuedAmount)} • Adjusted:{' '}
-                  {formatINR(activeLedgerAdvance.expensesAdjustedAmount)} • Returned:{' '}
-                  {formatINR(activeLedgerAdvance.cashReturnedAmount)} • Remaining Balance:{' '}
-                  <strong className="text-[#123B66]">{formatINR(activeLedgerAdvance.outstandingBalance)}</strong>
-                  {(activeLedgerAdvance.shortfallDueAmount || 0) > 0 && (
-                    <> • Shortfall Due to Employee: <strong className="text-blue-700">{formatINR(activeLedgerAdvance.shortfallDueAmount || 0)}</strong></>
-                  )}
-                </p>
+                {(() => {
+                  const ledgerTotals = getAdvanceTotalsPaise(activeLedgerAdvance);
+                  return (
+                    <p className="text-[#667085] font-mono">
+                      Issued: {formatPaiseAsINR(ledgerTotals.issuedPaise)} • Adjusted:{' '}
+                      {formatPaiseAsINR(ledgerTotals.expensesAdjustedPaise)} • Returned:{' '}
+                      {formatPaiseAsINR(ledgerTotals.cashReturnedPaise)} • Remaining Balance:{' '}
+                      <strong className="text-[#123B66]">{formatPaiseAsINR(ledgerTotals.outstandingPaise)}</strong>
+                      {ledgerTotals.shortfallDuePaise > 0 && (
+                        <> • Shortfall Due to Employee: <strong className="text-blue-700">{formatPaiseAsINR(ledgerTotals.shortfallDuePaise)}</strong></>
+                      )}
+                    </p>
+                  );
+                })()}
               </div>
               <button
                 type="button"
@@ -674,7 +686,7 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
                             </p>
                           </div>
                           <span className="font-mono font-extrabold text-[#123B66] shrink-0">
-                            {formatINR(adj.amount)}
+                            {formatPaiseAsINR(readClaimAmountPaise(adj as Record<string, any>, 'amountPaise', 'amount'))}
                           </span>
                         </div>
                       ))}
@@ -703,7 +715,7 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
                             </p>
                           </div>
                           <span className="font-mono font-extrabold text-emerald-700 shrink-0">
-                            {formatINR(ret.amount)}
+                            {formatPaiseAsINR(readClaimAmountPaise(ret as Record<string, any>, 'amountPaise', 'amount'))}
                           </span>
                         </div>
                       ))}
@@ -716,7 +728,7 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
                             <p className="text-[11px] text-[#667085]">{re.reimbursedDate}</p>
                           </div>
                           <span className="font-mono font-extrabold text-[#123B66] shrink-0">
-                            {formatINR(re.amount)}
+                            {formatPaiseAsINR(readClaimAmountPaise(re as Record<string, any>, 'amountPaise', 'amount'))}
                           </span>
                         </div>
                       ))}
@@ -742,7 +754,7 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
                         ) : (
                           employeeClaimsForLedger.map((c) => (
                             <option key={c.id} value={c.id}>
-                              {c.claimMonthKey} ({c.status}) — Advance Claimed: {formatINR(c.advanceClaimed)}
+                              {c.claimMonthKey} ({c.status}) — Advance Claimed: {formatPaiseAsINR(getClaimTotalsPaise(c).advanceClaimedPaise)}
                             </option>
                           ))
                         )}
@@ -822,13 +834,19 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
                         type="button"
                         disabled={isSubmitting}
                         onClick={async () => {
+                          const parsedManual = parseExactRupeeInputToPaise(manualAmount, { allowZero: false });
+                          if (!parsedManual.ok) {
+                            setLedgerBanner({ type: 'err', text: `Adjustment amount: ${parsedManual.error}` });
+                            return;
+                          }
                           const ok = await runAction(
                             {
                               action: 'adjust_manual',
                               advanceId: activeLedgerAdvance.id,
                               category: manualCategory,
                               date: manualDate,
-                              amount: parseFloat(manualAmount) || 0,
+                              amount: parsedManual.rupees,
+                              amountPaise: parsedManual.paise,
                               description: manualDesc.trim(),
                               requestId: `ADJ-${Date.now()}-${Math.floor(Math.random() * 100000)}`,
                             },
@@ -892,11 +910,17 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
                         type="button"
                         disabled={isSubmitting}
                         onClick={async () => {
+                          const parsedCash = parseExactRupeeInputToPaise(cashAmount, { allowZero: false });
+                          if (!parsedCash.ok) {
+                            setLedgerBanner({ type: 'err', text: `Return amount: ${parsedCash.error}` });
+                            return;
+                          }
                           const ok = await runAction(
                             {
                               action: 'record_cash_return',
                               advanceId: activeLedgerAdvance.id,
-                              amount: parseFloat(cashAmount) || 0,
+                              amount: parsedCash.rupees,
+                              amountPaise: parsedCash.paise,
                               returnedDate: cashDate,
                               mode: cashMode,
                               referenceNo: cashRef.trim() || undefined,
@@ -919,16 +943,17 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
                   </div>
 
                   {/* 4. Reimburse Shortfall (when expenses > advance) */}
-                  {(activeLedgerAdvance.shortfallDueAmount || 0) > 0 && (
+                  {getAdvanceTotalsPaise(activeLedgerAdvance).shortfallDuePaise > 0 && (
                     <div className="p-4 rounded-2xl bg-blue-50/70 border border-blue-200 space-y-2.5">
                       <h5 className="font-extrabold text-[#123B66]">
-                        4. Reimburse Employee Expense Shortfall ({formatINR(activeLedgerAdvance.shortfallDueAmount || 0)} due)
+                        4. Reimburse Employee Expense Shortfall ({formatPaiseAsINR(getAdvanceTotalsPaise(activeLedgerAdvance).shortfallDuePaise)} due)
                       </h5>
                       <div className="flex flex-wrap gap-2 items-center">
                         <input
                           type="number"
                           min="1"
-                          placeholder={String(activeLedgerAdvance.shortfallDueAmount || '')}
+                          step="0.01"
+                          placeholder={String(fromPaise(getAdvanceTotalsPaise(activeLedgerAdvance).shortfallDuePaise))}
                           value={reimbAmount}
                           onChange={(e) => setReimbAmount(e.target.value)}
                           className="w-32 px-3 py-1.5 bg-white border border-blue-200 rounded-xl font-mono font-bold"
@@ -959,11 +984,19 @@ export const AdvanceManagementSection: React.FC<AdvanceManagementSectionProps> =
                           type="button"
                           disabled={isSubmitting}
                           onClick={async () => {
+                            const shortfallPaise = getAdvanceTotalsPaise(activeLedgerAdvance).shortfallDuePaise;
+                            const rawReimb = reimbAmount.trim() || String(fromPaise(shortfallPaise));
+                            const parsedReimb = parseExactRupeeInputToPaise(rawReimb, { allowZero: false });
+                            if (!parsedReimb.ok) {
+                              setLedgerBanner({ type: 'err', text: `Shortfall reimbursement: ${parsedReimb.error}` });
+                              return;
+                            }
                             const ok = await runAction(
                               {
                                 action: 'reimburse_shortfall',
                                 advanceId: activeLedgerAdvance.id,
-                                amount: parseFloat(reimbAmount) || activeLedgerAdvance.shortfallDueAmount || 0,
+                                amount: parsedReimb.rupees,
+                                amountPaise: parsedReimb.paise,
                                 reimbursedDate: reimbDate,
                                 mode: reimbMode,
                                 referenceNo: reimbRef.trim() || undefined,

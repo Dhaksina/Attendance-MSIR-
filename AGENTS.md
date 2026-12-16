@@ -223,6 +223,45 @@ changing production.
 -   When a policy is ambiguous or conflicts with statutory requirements,
     flag it for confirmation rather than inventing a rule.
 
+## 17. Audit Evidence, Read-Only Operations and Performance Measurement
+
+1.  **Read-only audits**
+    -   When a task is explicitly designated read-only, do not modify
+        source files, configuration, database records, security rules,
+        indexes, environment variables or infrastructure.
+    -   Do not commit, push or deploy.
+    -   Produce findings and recommendations only.
+
+2.  **Evidence-based findings**
+    -   Every finding must include its severity, exact file path,
+        relevant function or component, observed evidence, impact and
+        recommended action.
+    -   Clearly distinguish confirmed defects, potential risks,
+        assumptions and recommendations.
+    -   Never present estimates as measured facts.
+
+3.  **Performance measurement**
+    -   Measure or report available evidence for Firestore reads, query
+        limits, pagination, listener counts, API execution time, bundle
+        size and frontend rendering.
+    -   Record measurement methods and limitations.
+    -   Do not invent metrics when measurement is unavailable.
+
+4.  **Safe load testing**
+    -   Use isolated Firebase emulators or approved synthetic test
+        environments.
+    -   Never run stress or load tests against production.
+    -   Never reset or delete existing emulator data without a verified
+        backup and explicit approval.
+
+5.  **Audit report quality**
+    -   Include findings, evidence, severity, business impact, security
+        implications, dependencies and proposed implementation order.
+    -   Identify which findings require further investigation before
+        implementation.
+    -   Preserve historical reporting, tenant isolation and backward
+        compatibility in all recommendations.
+
 ## Required completion report
 
 Every completed task must report: - Root cause and scope. - Files and

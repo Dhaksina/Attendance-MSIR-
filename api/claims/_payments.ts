@@ -10,13 +10,17 @@ import {
   sendJson,
 } from '../_lib/firebaseAdmin.js';
 import {
+  extractIdempotencyKey,
   fromPaise,
   MAX_SINGLE_EXPENSE_PAISE,
+  MONEY_PRECISION_VERSION,
+  MoneyMismatchDiagnostic,
   parseIsoDateParts,
   PaymentMode,
+  readClaimFieldPaise,
   stripUndefinedDeep,
-  toPaise,
   VALID_PAYMENT_MODES,
+  validateDualMoneyInput,
 } from './_shared.js';
 
 const PAYABLE_CLAIM_STATUSES = new Set([
@@ -46,21 +50,34 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   const claimId = String(body.claimId || '').trim();
-  const rawAmount = Number(body.amountPaid);
   const ist = getIstNowParts();
   const paymentDate = String(body.paymentDate || ist.dateStr).trim();
   const paymentMode = String(body.paymentMode || '').trim() as PaymentMode;
   const referenceNo = String(body.referenceNo || '').trim().slice(0, 100);
   const remarks = String(body.remarks || '').trim().slice(0, 400);
-  const idempotencyKey = body.idempotencyKey ? String(body.idempotencyKey).trim().slice(0, 120) : '';
+  const idempCheck = extractIdempotencyKey(req, body);
+  if (!idempCheck.ok) {
+    return sendJson(res, 400, { error: idempCheck.error });
+  }
+  const idempotencyKey = idempCheck.key || '';
 
-  const payPaise = toPaise(rawAmount);
   if (!claimId) {
     return sendJson(res, 400, { error: 'claimId is required.' });
   }
-  if (!Number.isFinite(rawAmount) || payPaise <= 0 || payPaise > MAX_SINGLE_EXPENSE_PAISE) {
-    return sendJson(res, 400, { error: 'Payment amountPaid must be a valid positive amount.' });
+  const amtCheck = validateDualMoneyInput(body.amountPaidPaise, body.amountPaid, {
+    allowNegative: false,
+    allowZero: false,
+    maxPaise: MAX_SINGLE_EXPENSE_PAISE,
+    maxDecimalPlaces: 2,
+    fieldName: 'amountPaid',
+    paiseFieldName: 'amountPaidPaise',
+  });
+  if (!amtCheck.ok || !amtCheck.provided || amtCheck.paise === undefined) {
+    return sendJson(res, 400, {
+      error: !amtCheck.ok ? amtCheck.error : 'Payment amountPaid must be a valid positive amount.',
+    });
   }
+  const payPaise = amtCheck.paise;
   if (!parseIsoDateParts(paymentDate) || paymentDate > ist.dateStr) {
     return sendJson(res, 400, {
       error: `Invalid paymentDate "${paymentDate}". Expected YYYY-MM-DD not in future (today IST: ${ist.dateStr}).`,
@@ -128,29 +145,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         throw err;
       }
 
-      const approvedPaise = toPaise(Number(claim.totalApproved || 0));
+      const mismatchDiagnostics: MoneyMismatchDiagnostic[] = [];
+      const approvedPaise = readClaimFieldPaise(
+        claim,
+        'totalApprovedPaise',
+        'totalApproved',
+        mismatchDiagnostics,
+        `claim:${claimId}`
+      );
       const existingPayments = existingPaymentsSnap.docs.map((d) => d.data());
       const paidSoFarPaise = existingPayments.reduce(
-        (sum, p) => sum + toPaise(Number(p.amountPaid || 0)),
+        (sum, p, idx) =>
+          sum +
+          readClaimFieldPaise(
+            p,
+            'amountPaidPaise',
+            'amountPaid',
+            mismatchDiagnostics,
+            `payment:${p?.id || idx}`
+          ),
         0
       );
       const outstandingPaise = approvedPaise - paidSoFarPaise;
 
-      if (approvedPaise <= 0 || outstandingPaise <= 0) {
-        const err: any = new Error('Claim has no remaining outstanding payable balance.');
-        err.statusCode = 409;
-        throw err;
-      }
-
-      if (payPaise > outstandingPaise) {
-        const err: any = new Error(
-          `Overpayment rejected: ₹${fromPaise(payPaise).toFixed(2)} exceeds outstanding payable balance ₹${fromPaise(outstandingPaise).toFixed(2)}.`
-        );
-        err.statusCode = 400;
-        throw err;
-      }
-
-      // Duplicate payment checks: idempotencyKey or duplicate non-cash referenceNo on same claim
+      // Duplicate payment checks first: idempotencyKey or duplicate non-cash referenceNo on same claim
       if (
         idempotencyKey &&
         existingPayments.some((p) => p.idempotencyKey === idempotencyKey)
@@ -174,6 +192,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         throw err;
       }
 
+      if (approvedPaise <= 0 || outstandingPaise <= 0) {
+        const err: any = new Error('Claim has no remaining outstanding payable balance.');
+        err.statusCode = 409;
+        throw err;
+      }
+
+      if (payPaise > outstandingPaise) {
+        const err: any = new Error(
+          `Overpayment rejected: ₹${fromPaise(payPaise).toFixed(2)} exceeds outstanding payable balance ₹${fromPaise(outstandingPaise).toFixed(2)}.`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+
       const newTotalPaidPaise = paidSoFarPaise + payPaise;
       const newOutstandingPaise = approvedPaise - newTotalPaidPaise;
       const nextStatus = newOutstandingPaise === 0 ? 'Paid' : 'Partially Paid';
@@ -190,6 +222,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         claimMonthKey: claim.claimMonthKey,
         instalmentNumber,
         amountPaid: fromPaise(payPaise),
+        amountPaidPaise: payPaise,
+        moneyPrecisionVersion: MONEY_PRECISION_VERSION,
         paymentDate,
         paymentMode,
         referenceNo: referenceNo || undefined,
@@ -203,7 +237,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         ...claim,
         status: nextStatus,
         totalPaid: fromPaise(newTotalPaidPaise),
+        totalPaidPaise: newTotalPaidPaise,
         outstandingPayable: fromPaise(newOutstandingPaise),
+        outstandingPayablePaise: newOutstandingPaise,
+        moneyPrecisionVersion: MONEY_PRECISION_VERSION,
         updatedAt: nowIso,
       });
 
@@ -242,24 +279,34 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         before: {
           status: currentStatus,
           totalPaid: fromPaise(paidSoFarPaise),
+          totalPaidPaise: paidSoFarPaise,
           outstandingPayable: fromPaise(outstandingPaise),
+          outstandingPayablePaise: outstandingPaise,
         },
         after: {
           status: nextStatus,
           totalPaid: fromPaise(newTotalPaidPaise),
+          totalPaidPaise: newTotalPaidPaise,
           outstandingPayable: fromPaise(newOutstandingPaise),
+          outstandingPayablePaise: newOutstandingPaise,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
         },
         details: {
           claimId,
           employeeId: claim.employeeId,
           instalmentNumber,
           amountPaid: fromPaise(payPaise),
+          amountPaidPaise: payPaise,
           paymentMode,
           paymentDate,
           referenceNo: referenceNo || null,
           totalPaid: fromPaise(newTotalPaidPaise),
+          totalPaidPaise: newTotalPaidPaise,
           outstandingPayable: fromPaise(newOutstandingPaise),
+          outstandingPayablePaise: newOutstandingPaise,
           nextStatus,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
+          ...(mismatchDiagnostics.length > 0 ? { moneyMismatchDiagnostics: mismatchDiagnostics } : {}),
         },
       });
 

@@ -31,8 +31,9 @@ import {
   EmployeeMonthlySummary,
 } from '../utils/monthlyAttendanceReport';
 import { ALL_CALIBRATION_DEPARTMENT_NAMES } from '../data/calibrationRoles';
-import { getIstDateString, getIstNow, getIstNowParts } from '../utils/dateUtils';
+import { getCompanyDateString, getCompanyNow, getCompanyNowParts } from '../utils/dateUtils';
 import { escapeXml } from '../utils/xlsxBuilder';
+import { useHistoricalReportData } from '../utils/useHistoricalReportData';
 import { getAssignedEmployeesForManager } from '../utils/managerScope';
 
 interface MonthlyAttendanceReportPageProps {
@@ -40,9 +41,15 @@ interface MonthlyAttendanceReportPageProps {
 }
 
 export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPageProps> = () => {
-  const { user, role } = useAuth();
-  const { employees, leaveRequests, regularizationRequests, attendanceHistory, attendanceCalendarPolicy, addNotification } =
-    useAttendance();
+  const { user, role, companyId } = useAuth();
+  const {
+    employees,
+    leaveRequests: operationalLeaves,
+    regularizationRequests: operationalRegularizations,
+    attendanceHistory: operationalAttendance,
+    attendanceCalendarPolicy,
+    addNotification,
+  } = useAttendance();
 
   const scopedEmployees = useMemo(() => {
     if (role === 'manager' && user?.employeeId) {
@@ -51,13 +58,37 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
     return employees;
   }, [employees, role, user?.employeeId]);
 
-  // Selected filters (IST-anchored calendar period; selectedMonth is 1..12 for UI select)
-  const istInitial = useMemo(() => getIstNowParts(), []);
+  // Selected filters (company-timezone-anchored calendar period; selectedMonth is 1..12 for UI select)
+  const istInitial = useMemo(
+    () => getCompanyNowParts(attendanceCalendarPolicy?.timezone),
+    [attendanceCalendarPolicy?.timezone]
+  );
   const [selectedYear, setSelectedYear] = useState<number>(() => istInitial.year);
   const [selectedMonth, setSelectedMonth] = useState<number>(() => istInitial.month);
+  const {
+    attendanceRecords: effectiveAttendanceHistory,
+    leaveRequests: effectiveLeaveRequests,
+    regularizationRequests: effectiveRegularizationRequests,
+    isLoadingHistorical,
+    historicalError,
+    blockHistoricalReport,
+    retryHistoricalLoad,
+  } = useHistoricalReportData({
+    companyId,
+    role,
+    employeeId: user?.employeeId,
+    selectedYear,
+    selectedMonth,
+    calendarPolicy: attendanceCalendarPolicy,
+    operationalAttendance,
+    operationalLeaves,
+    operationalRegularizations,
+  });
   const [selectedDepartment, setSelectedDepartment] = useState<string>('All');
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [uiPage, setUiPage] = useState(1);
+  const UI_PAGE_SIZE = 50;
 
   // Modal states
   const [inspectEmployee, setInspectEmployee] = useState<EmployeeMonthlySummary | null>(null);
@@ -101,21 +132,21 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
   const monthlySummaries = useMemo(() => {
     return calculateAllEmployeesMonthlyAttendance({
       employees: scopedEmployees,
-      leaves: leaveRequests,
-      regularizations: regularizationRequests,
-      historicalRecords: attendanceHistory,
+      leaves: effectiveLeaveRequests,
+      regularizations: effectiveRegularizationRequests,
+      historicalRecords: effectiveAttendanceHistory,
       year: selectedYear,
       month: selectedMonth - 1, // 0-indexed for date engine
       department: selectedDepartment,
       employeeId: selectedEmployeeId,
-      systemDate: getIstNow(),
+      systemDate: getCompanyNow(attendanceCalendarPolicy?.timezone),
       calendarPolicy: attendanceCalendarPolicy,
     });
   }, [
     scopedEmployees,
-    leaveRequests,
-    regularizationRequests,
-    attendanceHistory,
+    effectiveLeaveRequests,
+    effectiveRegularizationRequests,
+    effectiveAttendanceHistory,
     selectedYear,
     selectedMonth,
     selectedDepartment,
@@ -123,18 +154,29 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
     attendanceCalendarPolicy,
   ]);
 
-  // Apply search query filter
+  // Apply search query filter & deterministic employeeId ordering
   const filteredSummaries = useMemo(() => {
-    if (!searchQuery.trim()) return monthlySummaries;
-    const q = searchQuery.toLowerCase().trim();
-    return monthlySummaries.filter(
-      (s) =>
-        s.employeeName.toLowerCase().includes(q) ||
-        s.employeeId.toLowerCase().includes(q) ||
-        s.department.toLowerCase().includes(q) ||
-        s.designation.toLowerCase().includes(q)
-    );
+    const base = !searchQuery.trim()
+      ? [...monthlySummaries]
+      : monthlySummaries.filter((s) => {
+          const q = searchQuery.toLowerCase().trim();
+          return (
+            s.employeeName.toLowerCase().includes(q) ||
+            s.employeeId.toLowerCase().includes(q) ||
+            s.department.toLowerCase().includes(q) ||
+            s.designation.toLowerCase().includes(q)
+          );
+        });
+    base.sort((a, b) => String(a.employeeId || '').localeCompare(String(b.employeeId || '')));
+    return base;
   }, [monthlySummaries, searchQuery]);
+
+  const totalUiPages = Math.max(1, Math.ceil(filteredSummaries.length / UI_PAGE_SIZE));
+  const safeUiPage = Math.min(uiPage, totalUiPages);
+  const paginatedSummaries = useMemo(
+    () => filteredSummaries.slice((safeUiPage - 1) * UI_PAGE_SIZE, safeUiPage * UI_PAGE_SIZE),
+    [filteredSummaries, safeUiPage]
+  );
 
   // Aggregate high-level totals across the filtered list
   const aggregateTotals = useMemo(() => {
@@ -185,6 +227,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
     detailLevel?: 'summary' | 'daily';
     scope?: 'all' | 'selected';
   }) => {
+    if (blockHistoricalReport) return;
     const activeFormat = options?.format ?? exportFormat;
     const activeDetailLevel = options?.detailLevel ?? exportDetailLevel;
     const activeScope = options?.scope ?? exportScope;
@@ -270,7 +313,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
 </head>
 <body>
   <h1>MSIR HRMS — Monthly Attendance & Salary Report (${escapeXml(currentMonthName)} ${selectedYear})</h1>
-  <p>Generated on ${escapeXml(getIstDateString())} IST | Scope: ${targetSummaries.length} Employee(s) | Prepared for ${escapeXml(user?.name || 'Admin/Manager')}</p>
+  <p>Generated on ${escapeXml(getCompanyDateString(attendanceCalendarPolicy?.timezone))} (${escapeXml(attendanceCalendarPolicy?.timezone || 'Asia/Kolkata')}) | Scope: ${targetSummaries.length} Employee(s) | Prepared for ${escapeXml(user?.name || 'Admin/Manager')}</p>
   <table>
     <thead>
       <tr>
@@ -292,6 +335,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
 
   // Quick single employee export helper
   const handleExportSingleEmployee = (emp: EmployeeMonthlySummary, format: 'xlsx' | 'csv') => {
+    if (blockHistoricalReport) return;
     const month0 = selectedMonth - 1;
     const filename = `Attendance_${emp.employeeId}_${emp.employeeName.replace(/\s+/g, '_')}_${currentMonthName}_${selectedYear}`;
     if (format === 'csv') {
@@ -343,10 +387,12 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
 
           <button
             onClick={() => {
+              if (blockHistoricalReport) return;
               setExportScope('all');
               setShowExportModal(true);
             }}
-            className="px-5 py-2.5 rounded-xl font-bold text-xs text-white bg-gradient-to-r from-[#123B66] to-[#1E4E8C] hover:from-[#0E2E50] hover:to-[#173F73] shadow-soft-sm transition-all flex items-center gap-2"
+            disabled={blockHistoricalReport}
+            className="px-5 py-2.5 rounded-xl font-bold text-xs text-white bg-gradient-to-r from-[#123B66] to-[#1E4E8C] hover:from-[#0E2E50] hover:to-[#173F73] shadow-soft-sm transition-all flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Download className="w-4 h-4" />
             Download Report
@@ -398,6 +444,23 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
       )}
 
       {/* 2. Filters Bar: Month, Year, Department, Employee, Search */}
+      {isLoadingHistorical && (
+        <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 text-xs font-semibold text-blue-800">
+          Loading historical attendance, leave, and regularization records for {currentMonthName} {selectedYear}...
+        </div>
+      )}
+      {historicalError && (
+        <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-3">
+          <span className="text-xs font-semibold text-red-800">{historicalError}</span>
+          <button
+            type="button"
+            onClick={retryHistoricalLoad}
+            className="px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700"
+          >
+            Retry
+          </button>
+        </div>
+      )}
       <div className="bg-white rounded-2xl p-5 border border-[#E4EAF1] shadow-soft-xs space-y-4">
         <div className="flex items-center justify-between pb-3 border-b border-[#E4EAF1]">
           <div className="flex items-center gap-2 text-xs font-extrabold text-[#172033]">
@@ -524,6 +587,8 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
       </div>
 
       {/* 3. Summary Totals Cards at Top */}
+      {!blockHistoricalReport && (
+      <>
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
         {/* Card 1: Total Employees Audited */}
         <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs">
@@ -705,7 +770,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E4EAF1] text-xs font-medium text-[#172033]">
-              {filteredSummaries.length === 0 ? (
+              {paginatedSummaries.length === 0 ? (
                 <tr>
                   <td colSpan={12} className="py-12 text-center text-[#667085]">
                     <div className="max-w-xs mx-auto text-center space-y-2">
@@ -718,7 +783,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
                   </td>
                 </tr>
               ) : (
-                filteredSummaries.map((summary) => (
+                paginatedSummaries.map((summary) => (
                   <tr
                     key={summary.employeeId}
                     className="hover:bg-[#F8FAFC] transition-colors group"
@@ -895,7 +960,34 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
             </tbody>
           </table>
         </div>
+        {totalUiPages > 1 && (
+          <div className="px-6 py-3.5 border-t border-[#E4EAF1] flex items-center justify-between text-xs text-[#667085]">
+            <span>
+              Page {safeUiPage} of {totalUiPages} ({filteredSummaries.length} total employees — exports include all rows)
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safeUiPage <= 1}
+                onClick={() => setUiPage((p) => Math.max(1, p - 1))}
+                className="px-3 py-1.5 rounded-lg border border-[#E4EAF1] font-semibold disabled:opacity-40"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={safeUiPage >= totalUiPages}
+                onClick={() => setUiPage((p) => Math.min(totalUiPages, p + 1))}
+                className="px-3 py-1.5 rounded-lg border border-[#E4EAF1] font-semibold disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
+      </>
+      )}
 
       {/* 5. Day-by-Day Attendance Record Detail Modal */}
       {inspectEmployee && (

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   DailyAttendanceRecord,
   AttendanceStatus,
@@ -35,7 +35,21 @@ import {
   AttendanceCalendarPolicyConfig,
   DEFAULT_COMPANY_HOLIDAYS,
 } from '../utils/monthlyAttendanceReport';
-import { DEFAULT_WEEKLY_OFF_DAYS } from '../utils/dateUtils';
+import {
+  DEFAULT_WEEKLY_OFF_DAYS,
+  getCompanyDateString,
+  getCompanyNowParts,
+  getIstNowParts,
+  normalizeToIsoDateString,
+} from '../utils/dateUtils';
+import { getRollingStartDate } from '../utils/queryHelpers';
+import {
+  formatLateCutoffLabel,
+  formatMinutesTo12hClock,
+  parseHhMmToMinutes,
+  resolveDailyAttendanceStatus,
+  ResolvedDailyStatusResult,
+} from '../utils/attendanceStatusEngine';
 
 export const getIstDateString = (d: Date = new Date()): string => {
   return new Intl.DateTimeFormat('en-CA', {
@@ -87,11 +101,19 @@ interface AttendanceContextType {
 
   compOffCredits: CompOffCredit[];
   compOffPayouts: CompOffPayout[];
+  isLoadingCompOffHistory: boolean;
+  compOffHistoryError: string | null;
+  hasLoadedFullCompOffHistory: boolean;
+  loadHistoricalCompOffData: () => Promise<void>;
   awardSundayCompOff: (employeeId: string, date: string) => Promise<CompOffCredit>;
   rejectSundayCompOff: (employeeId: string, date: string, rejectionReason: string) => Promise<CompOffCredit>;
   generateCompOffPayout: (employeeId: string, monthKey: string, remarks?: string) => Promise<CompOffPayout>;
   attendanceCalendarPolicy: AttendanceCalendarPolicyConfig;
+  isPolicyReady: boolean;
+  policyLoadError: string | null;
+  retryAttendancePolicyLoad: () => Promise<void>;
   refreshAttendanceSettings: () => Promise<void>;
+  getEmployeeTodayStatus: (employee: EmployeeDirectoryItem) => ResolvedDailyStatusResult;
 
   tasks: TaskItem[];
   toggleTaskStatus: (id: string) => void;
@@ -161,10 +183,26 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     useState<AttendanceCalendarPolicyConfig>({
       holidays: DEFAULT_COMPANY_HOLIDAYS,
       weeklyOffDays: DEFAULT_WEEKLY_OFF_DAYS,
+      shiftStart: '09:00',
+      shiftEnd: '17:30',
+      gracePeriodMinutes: 10,
+      absenceProcessingDelayMinutes: 30,
+      attendanceGoLiveDate: null,
+      attendanceCycleStartDay: 1,
+      timezone: 'Asia/Kolkata',
+      policyVersions: [],
     });
   const [tasks, setTasks] = useState<TaskItem[]>(initialTasks);
   const [notifications, setNotifications] = useState<NotificationItem[]>(initialNotifications);
   const [employees, setEmployees] = useState<EmployeeDirectoryItem[]>([]);
+  const [isPolicyReady, setIsPolicyReady] = useState(false);
+  const [policyLoadError, setPolicyLoadError] = useState<string | null>(null);
+  const [isLoadingCompOffHistory, setIsLoadingCompOffHistory] = useState(false);
+  const [compOffHistoryError, setCompOffHistoryError] = useState<string | null>(null);
+  const [hasLoadedFullCompOffHistory, setHasLoadedFullCompOffHistory] = useState(false);
+  const policyLoadSeqRef = useRef(0);
+  const compOffSeqRef = useRef(0);
+  const compOffHistoryAbortRef = useRef<AbortController | null>(null);
 
   const addNotification = useCallback(
     (title: string, message: string, type: NotificationItem['type'] = 'system') => {
@@ -183,20 +221,92 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   const refreshAttendanceSettings = useCallback(async () => {
     if (!companyId) return;
+    const seq = ++policyLoadSeqRef.current;
+    setPolicyLoadError(null);
     try {
-      const loaded = await dbService.getAttendanceSettings(companyId);
-      setAttendanceCalendarPolicy({
-        holidays: loaded?.holidays ?? DEFAULT_COMPANY_HOLIDAYS,
-        weeklyOffDays: loaded?.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS,
-      });
-    } catch (err) {
+      const mergedPolicy = await dbService.loadMergedAttendancePolicy(companyId);
+      if (seq === policyLoadSeqRef.current) {
+        setAttendanceCalendarPolicy(mergedPolicy);
+        setIsPolicyReady(true);
+        setPolicyLoadError(null);
+      }
+    } catch (err: any) {
       console.warn('Attendance settings policy load notice:', err);
+      if (seq === policyLoadSeqRef.current) {
+        setPolicyLoadError(
+          err?.message || 'Unable to load company attendance policy. Please retry.'
+        );
+      }
     }
   }, [companyId]);
+
+  const retryAttendancePolicyLoad = useCallback(async () => {
+    await refreshAttendanceSettings();
+  }, [refreshAttendanceSettings]);
+
+  const refreshCompOffData = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!isAuthenticated || !companyId || !user?.employeeId) return;
+      const seq = ++compOffSeqRef.current;
+      const scope = { companyId, role, employeeId: user.employeeId };
+      const rollingStartDate = getRollingStartDate(attendanceCalendarPolicy.timezone, 62);
+      try {
+        const [credits, payouts] = await Promise.all([
+          dbService.getCompOffLedger(scope, { rollingStartDate, signal }),
+          dbService.getCompOffPayouts(scope, { pageSize: 100, signal }),
+        ]);
+        if (!signal?.aborted && seq === compOffSeqRef.current) {
+          setCompOffCredits(credits);
+          setCompOffPayouts(payouts);
+        }
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          console.warn('Comp Off sync warning:', err);
+        }
+      }
+    },
+    [isAuthenticated, companyId, role, user?.employeeId, attendanceCalendarPolicy.timezone]
+  );
+
+  const loadHistoricalCompOffData = useCallback(async () => {
+    if (!isAuthenticated || !companyId || !user?.employeeId) return;
+    compOffHistoryAbortRef.current?.abort();
+    const controller = new AbortController();
+    compOffHistoryAbortRef.current = controller;
+    const seq = ++compOffSeqRef.current;
+    const scope = { companyId, role, employeeId: user.employeeId };
+    setIsLoadingCompOffHistory(true);
+    setCompOffHistoryError(null);
+    try {
+      const [allCredits, allPayouts] = await Promise.all([
+        dbService.getCompOffLedgerHistory(scope, { throwOnError: true, signal: controller.signal }),
+        dbService.getCompOffPayoutsHistory(scope, { throwOnError: true, signal: controller.signal }),
+      ]);
+      if (!controller.signal.aborted && seq === compOffSeqRef.current) {
+        setCompOffCredits(allCredits);
+        setCompOffPayouts(allPayouts);
+        setHasLoadedFullCompOffHistory(true);
+        setIsLoadingCompOffHistory(false);
+        setCompOffHistoryError(null);
+      }
+    } catch (err: any) {
+      if (controller.signal.aborted || err?.name === 'AbortError' || seq !== compOffSeqRef.current) return;
+      setIsLoadingCompOffHistory(false);
+      setCompOffHistoryError(err?.message || 'Unable to load full Comp Off history. Please retry.');
+    }
+  }, [isAuthenticated, companyId, role, user?.employeeId]);
 
   // Clear state cleanly when logged out, hydrate ONLY scoped data when authenticated
   useEffect(() => {
     if (!isAuthenticated || !companyId || !user?.employeeId) {
+      policyLoadSeqRef.current += 1;
+      compOffSeqRef.current += 1;
+      compOffHistoryAbortRef.current?.abort();
+      setIsPolicyReady(false);
+      setPolicyLoadError(null);
+      setIsLoadingCompOffHistory(false);
+      setCompOffHistoryError(null);
+      setHasLoadedFullCompOffHistory(false);
       setEmployees([]);
       setAttendanceHistory([]);
       setLeaveRequests([]);
@@ -206,6 +316,14 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       setAttendanceCalendarPolicy({
         holidays: DEFAULT_COMPANY_HOLIDAYS,
         weeklyOffDays: DEFAULT_WEEKLY_OFF_DAYS,
+        shiftStart: '09:00',
+        shiftEnd: '17:30',
+        gracePeriodMinutes: 10,
+        absenceProcessingDelayMinutes: 30,
+        attendanceGoLiveDate: null,
+        attendanceCycleStartDay: 1,
+        timezone: 'Asia/Kolkata',
+        policyVersions: [],
       });
       setEmployeeBalancesMap({});
       setIsCheckedIn(false);
@@ -223,78 +341,135 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     let cancelled = false;
 
     const loadInitial = async () => {
+      const seq = ++policyLoadSeqRef.current;
+      setIsPolicyReady(false);
+      setPolicyLoadError(null);
       try {
-        const [emps, att, leaves, regs, attSettings] = await Promise.all([
-          dbService.getEmployees(scope),
-          dbService.getAttendanceRecords(scope),
-          dbService.getLeaveRequests(scope),
-          dbService.getRegularizationRequests(scope),
-          dbService.getAttendanceSettings(companyId),
-        ]);
-        if (cancelled) return;
-        setEmployees(emps);
-        setAttendanceHistory(att);
-        setLeaveRequests(leaves);
-        setRegularizationRequests(regs);
-        setAttendanceCalendarPolicy({
-          holidays: attSettings?.holidays ?? DEFAULT_COMPANY_HOLIDAYS,
-          weeklyOffDays: attSettings?.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS,
-        });
-
-        const teamIds = emps.map((e) => e.employeeId);
-        const balances = await dbService.getLeaveBalances(
-          companyId,
-          role,
-          user.employeeId,
-          teamIds
-        );
-        if (!cancelled) {
-          setEmployeeBalancesMap(balances);
+        const mergedPolicy = await dbService.loadMergedAttendancePolicy(companyId);
+        if (!cancelled && seq === policyLoadSeqRef.current) {
+          setAttendanceCalendarPolicy(mergedPolicy);
+          setIsPolicyReady(true);
+          setPolicyLoadError(null);
         }
-      } catch (err) {
-        console.warn('Scoped initial sync warning:', err);
+      } catch (policyErr: any) {
+        if (!cancelled && seq === policyLoadSeqRef.current) {
+          setIsPolicyReady(false);
+          setPolicyLoadError(
+            policyErr?.message ||
+              'Unable to load company attendance policy. Please retry before marking or reviewing attendance.'
+          );
+        }
       }
     };
 
     void loadInitial();
 
-    const unsubEmps = dbService.subscribeToEmployees(scope, (emps) => {
-      setEmployees(emps);
-    });
-    const unsubAtt = dbService.subscribeToAttendance(scope, (records) => {
-      setAttendanceHistory(records);
-    });
-    const unsubLeaves = dbService.subscribeToLeaveRequests(scope, (leaves) => {
-      setLeaveRequests(leaves);
-    });
-    const unsubRegs = dbService.subscribeToRegularizations(scope, (regs) => {
-      setRegularizationRequests(regs);
-    });
-    const unsubCompCredits = dbService.subscribeToCompOffLedger(scope, (credits) => {
-      setCompOffCredits(credits);
-    });
-    const unsubCompPayouts = dbService.subscribeToCompOffPayouts(scope, (payouts) => {
-      setCompOffPayouts(payouts);
-    });
+    const unsubEmps = dbService.subscribeToEmployees(
+      scope,
+      (emps) => {
+        if (!cancelled) setEmployees(emps);
+      },
+      {
+        onError: (err) => console.warn('Employees listener error:', err),
+      }
+    );
 
     return () => {
       cancelled = true;
       unsubEmps();
-      unsubAtt();
-      unsubLeaves();
-      unsubRegs();
-      unsubCompCredits();
-      unsubCompPayouts();
     };
   }, [isAuthenticated, companyId, role, user?.employeeId]);
 
-  // Synchronize today's punch UI strictly from server-verified today IST record
+  // Attach bounded operational listeners ONLY after company policy (timezone) is ready
   useEffect(() => {
-    if (!user?.employeeId) return;
-    const todayIst = getIstDateString();
+    if (!isAuthenticated || !companyId || !user?.employeeId || !isPolicyReady) {
+      return;
+    }
+
+    const scope = { companyId, role, employeeId: user.employeeId };
+    const rollingStartDate = getRollingStartDate(attendanceCalendarPolicy.timezone, 62);
+    let cancelled = false;
+    const compOffController = new AbortController();
+    void refreshCompOffData(compOffController.signal);
+
+    const handleListenerError = (label: string) => (err: Error) => {
+      if (!cancelled) {
+        console.warn(`${label}:`, err);
+      }
+    };
+
+    const unsubAtt = dbService.subscribeToAttendance(
+      scope,
+      (records) => {
+        if (!cancelled) setAttendanceHistory(records);
+      },
+      { rollingStartDate, onError: handleListenerError('Attendance listener error') }
+    );
+    const unsubLeaves = dbService.subscribeToLeaveRequests(
+      scope,
+      (leaves) => {
+        if (!cancelled) setLeaveRequests(leaves);
+      },
+      { rollingStartDate, onError: handleListenerError('Leave requests listener error') }
+    );
+    const unsubRegs = dbService.subscribeToRegularizations(
+      scope,
+      (regs) => {
+        if (!cancelled) setRegularizationRequests(regs);
+      },
+      { rollingStartDate, onError: handleListenerError('Regularizations listener error') }
+    );
+
+    return () => {
+      cancelled = true;
+      compOffController.abort();
+      unsubAtt();
+      unsubLeaves();
+      unsubRegs();
+    };
+  }, [isAuthenticated, companyId, role, user?.employeeId, isPolicyReady, attendanceCalendarPolicy.timezone, refreshCompOffData]);
+
+  const managerTeamIdsSignature = useMemo(
+    () =>
+      role === 'manager'
+        ? employees
+            .map((e) => e.employeeId)
+            .filter(Boolean)
+            .sort()
+            .join(',')
+        : '',
+    [role, employees]
+  );
+
+  // Hydrate non-realtime leave_balances once role scope (and manager's team IDs) are available
+  useEffect(() => {
+    if (!isAuthenticated || !companyId || !user?.employeeId) {
+      return;
+    }
+    if (role === 'manager' && !managerTeamIdsSignature) {
+      return;
+    }
+    let cancelled = false;
+    const teamIds = role === 'manager' ? managerTeamIdsSignature.split(',').filter(Boolean) : [];
+    void dbService
+      .getLeaveBalances(companyId, role, user.employeeId, teamIds)
+      .then((balances) => {
+        if (!cancelled) setEmployeeBalancesMap(balances);
+      })
+      .catch((err) => console.warn('Leave balances sync warning:', err));
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, companyId, role, user?.employeeId, managerTeamIdsSignature]);
+
+  // Synchronize today's punch UI strictly from server-verified company-timezone today record
+  useEffect(() => {
+    if (!user?.employeeId || !isPolicyReady) return;
+    const todayCompanyDate = getCompanyDateString(attendanceCalendarPolicy?.timezone);
     const todayRecord = attendanceHistory.find(
       (r) =>
-        r.date === todayIst &&
+        r.date === todayCompanyDate &&
         r.employeeId?.toLowerCase() === user.employeeId.toLowerCase()
     );
 
@@ -350,18 +525,25 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       setCheckInLocation(null);
       setCheckOutLocation(null);
       setWorkingDurationSeconds(0);
+      const startLabel = formatMinutesTo12hClock(
+        parseHhMmToMinutes(attendanceCalendarPolicy.shiftStart) ?? 9 * 60
+      );
+      const endLabel = formatMinutesTo12hClock(
+        parseHhMmToMinutes(attendanceCalendarPolicy.shiftEnd) ?? 17 * 60 + 30
+      );
+      const cutoffLabel = formatLateCutoffLabel(attendanceCalendarPolicy);
       setTimelineItems([
         {
           id: 'tl-in',
-          time: '09:00 AM',
+          time: startLabel,
           title: 'Check In (Scheduled)',
-          description: 'Office shift starts 09:00 AM (grace cutoff 09:10 AM)',
+          description: `Office shift starts ${startLabel} (grace cutoff ${cutoffLabel})`,
           type: 'check-in',
           completed: false,
         },
         {
           id: 'tl-out',
-          time: '05:30 PM',
+          time: endLabel,
           title: 'Check Out (Scheduled)',
           description: 'Standard shift end',
           type: 'check-out',
@@ -369,7 +551,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         },
       ]);
     }
-  }, [attendanceHistory, user?.employeeId]);
+  }, [attendanceHistory, user?.employeeId, attendanceCalendarPolicy, isPolicyReady]);
 
   // Live ticker while checked in
   useEffect(() => {
@@ -618,6 +800,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       );
       setEmployeeBalancesMap(updated);
     }
+    void refreshCompOffData();
     addNotification('Leave Approved', `Leave request ${id} approved securely.`, 'leave');
   };
 
@@ -675,6 +858,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       date,
     });
     upsertCompOffCreditState(res.credit);
+    void refreshCompOffData();
     addNotification('Comp Off Awarded', `Awarded 1 Comp Off credit to ${employeeId} for Sunday ${date}.`, 'leave');
     return res.credit;
   };
@@ -691,6 +875,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       rejectionReason,
     });
     upsertCompOffCreditState(res.credit);
+    void refreshCompOffData();
     addNotification(
       'Sunday Attendance Rejected',
       `Sunday Comp Off claim for ${employeeId} (${date}) was rejected.`,
@@ -710,6 +895,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       monthKey,
       remarks,
     });
+    void refreshCompOffData();
     addNotification(
       'Comp Off Payout Generated',
       `Month-end Comp Off cash payout ₹${res.payout.totalPayoutAmount.toFixed(2)} processed for ${employeeId} (${monthKey}).`,
@@ -792,7 +978,8 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   ) => {
     const target = employees.find((e) => e.id === idOrEmpId || e.employeeId === idOrEmpId);
     const employeeId = target?.employeeId || idOrEmpId;
-    const effectiveRelievingDate = options?.relievingDate || getIstDateString();
+    const effectiveRelievingDate =
+      options?.relievingDate || getCompanyDateString(attendanceCalendarPolicy?.timezone);
     await adminEmployeesApi({
       action: 'set_status',
       payload: {
@@ -819,7 +1006,9 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       payload: {
         employeeId: target.employeeId,
         status: nextStatus,
-        ...(nextStatus === 'Inactive' ? { relievingDate: getIstDateString() } : {}),
+        ...(nextStatus === 'Inactive'
+          ? { relievingDate: getCompanyDateString(attendanceCalendarPolicy?.timezone) }
+          : {}),
       },
     });
     addNotification(
@@ -881,6 +1070,39 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     );
   };
 
+  const getEmployeeTodayStatus = useCallback(
+    (employee: EmployeeDirectoryItem): ResolvedDailyStatusResult => {
+      const nowParts = getCompanyNowParts(attendanceCalendarPolicy?.timezone);
+      const empIdLower = (employee.employeeId || '').trim().toLowerCase();
+      const hist = attendanceHistory.find(
+        (h) =>
+          (h.employeeId || '').trim().toLowerCase() === empIdLower &&
+          normalizeToIsoDateString(h.date) === nowParts.dateStr
+      );
+      const leavesForDate = leaveRequests.filter((l) => {
+        if ((l.employeeId || '').trim().toLowerCase() !== empIdLower) return false;
+        const f = normalizeToIsoDateString(l.fromDate);
+        const t = normalizeToIsoDateString(l.toDate) || f;
+        return Boolean(f && nowParts.dateStr >= f && nowParts.dateStr <= t);
+      });
+      const regsForDate = regularizationRequests.filter(
+        (r) =>
+          (r.employeeId || '').trim().toLowerCase() === empIdLower &&
+          normalizeToIsoDateString(r.date) === nowParts.dateStr
+      );
+      return resolveDailyAttendanceStatus({
+        employee,
+        dateStr: nowParts.dateStr,
+        nowIst: { dateStr: nowParts.dateStr, minutesSinceMidnight: nowParts.hour * 60 + nowParts.minute },
+        policy: attendanceCalendarPolicy,
+        attendanceRecord: hist || null,
+        leavesForDate,
+        regularizationsForDate: regsForDate,
+      });
+    },
+    [attendanceHistory, leaveRequests, regularizationRequests, attendanceCalendarPolicy]
+  );
+
   return (
     <AttendanceContext.Provider
       value={{
@@ -916,11 +1138,19 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         rejectRegularization,
         compOffCredits,
         compOffPayouts,
+        isLoadingCompOffHistory,
+        compOffHistoryError,
+        hasLoadedFullCompOffHistory,
+        loadHistoricalCompOffData,
         awardSundayCompOff,
         rejectSundayCompOff,
         generateCompOffPayout,
         attendanceCalendarPolicy,
+        isPolicyReady,
+        policyLoadError,
+        retryAttendancePolicyLoad,
         refreshAttendanceSettings,
+        getEmployeeTodayStatus,
         tasks,
         toggleTaskStatus,
         addTask,

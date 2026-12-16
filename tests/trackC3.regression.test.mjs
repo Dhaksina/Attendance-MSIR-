@@ -634,7 +634,12 @@ test('Track C3 Regression (Emulator): Manager & Admin Approvals, Partial Reasons
     assert.ok(actions.includes('Site Allowance Rejected'));
 
     // Once payment starts (totalPaid > 0), Admin cannot edit claim amounts or adjust Site Allowance (409)
-    await db.doc(`companies/C3_MAIN/claims/${claimIdE1}`).update({ totalPaid: 100, outstandingPayable: 400 });
+    await db.doc(`companies/C3_MAIN/claims/${claimIdE1}`).update({
+      totalPaid: 100,
+      totalPaidPaise: 10000,
+      outstandingPayable: 400,
+      outstandingPayablePaise: 40000,
+    });
     const postPayEdit = await callApi(reviewHandler, {
       token: adminUser.token,
       body: { claimId: claimIdE1, action: 'admin_edit', expenseEdits: [{ expenseId: 'EXP_BUS', approvedAmount: 100 }], reductionReason: 'Too late' },

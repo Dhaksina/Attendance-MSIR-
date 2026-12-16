@@ -55,6 +55,10 @@ export const AdminApprovalsPage: React.FC = () => {
     attendanceHistory,
     compOffCredits,
     compOffPayouts,
+    isLoadingCompOffHistory,
+    compOffHistoryError,
+    hasLoadedFullCompOffHistory,
+    loadHistoricalCompOffData,
     awardSundayCompOff,
     rejectSundayCompOff,
     generateCompOffPayout,
@@ -1059,11 +1063,37 @@ export const AdminApprovalsPage: React.FC = () => {
               </button>
             </div>
 
+            {compOffHistoryError && (
+              <div className="p-3 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-2 text-xs text-red-800">
+                <span>{compOffHistoryError}</span>
+                <button
+                  type="button"
+                  onClick={() => void loadHistoricalCompOffData()}
+                  className="px-3 py-1 rounded-xl bg-red-600 text-white font-bold hover:bg-red-700"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#E4EAF1]">
+              <span className="text-[11px] font-bold uppercase text-[#667085]">
+                Employee Comp Off Ledger &amp; Weekly-Off Decisions ({compOffCredits.length} record(s))
+              </span>
+              {!hasLoadedFullCompOffHistory && (
+                <button
+                  type="button"
+                  disabled={isLoadingCompOffHistory}
+                  onClick={() => void loadHistoricalCompOffData()}
+                  className="px-3 py-1.5 rounded-xl text-[11px] font-bold text-[#123B66] bg-[#EAF2FB] hover:bg-[#d8e8fa] border border-[#CBE0F7] disabled:opacity-50"
+                >
+                  {isLoadingCompOffHistory ? 'Loading Full History...' : 'Load Full Comp Off History'}
+                </button>
+              )}
+            </div>
+
             {compOffCredits.length > 0 && (
-              <div className="pt-3 border-t border-[#E4EAF1] space-y-2 text-xs">
-                <span className="text-[11px] font-bold uppercase text-[#667085] block">
-                  Employee Comp Off Ledger &amp; Weekly-Off Decisions ({compOffCredits.length} record(s))
-                </span>
+              <div className="space-y-2 text-xs">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                   {compOffCredits.map((c) => (
                     <div

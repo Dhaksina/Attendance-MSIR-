@@ -11,6 +11,16 @@
     {
       "source": "/api/claims/settings",
       "destination": "/api/claims/admin?op=settings"
+    },
+    {
+      "source": "/api/attendance/process-absences",
+      "destination": "/api/attendance/punch?op=process-absences"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/attendance/process-absences",
+      "schedule": "0 19 * * *"
     }
   ]
 }

@@ -13,9 +13,14 @@ import {
   checkDeadlineServer,
   ClaimAction,
   collectClaimReferencedAdvanceIds,
+  extractIdempotencyKey,
   fromPaise,
+  idempotencyDocId,
   mergeClaimsSettingsFromDoc,
+  MONEY_PRECISION_VERSION,
+  MoneyMismatchDiagnostic,
   parseMonthKey,
+  readClaimFieldPaise,
   recomputeClaimTotalsPaise,
   reconcileClaimAdvancesInTx,
   stripUndefinedDeep,
@@ -46,6 +51,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       error: 'Invalid claim action. Expected "draft", "submit", or "resubmit".',
     });
   }
+
+  const idempCheck = extractIdempotencyKey(req, body);
+  if (!idempCheck.ok) {
+    return sendJson(res, 400, { error: idempCheck.error });
+  }
+  const idempKey = idempCheck.key;
 
   // Never trust client-supplied companyId or employeeId; reject explicit spoofing attempts & Admin self-claims
   if (caller.role === 'admin') {
@@ -96,9 +107,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
     }
 
+    const mismatchDiagnostics: MoneyMismatchDiagnostic[] = [];
     const preSettings = mergeClaimsSettingsFromDoc(
       caller.companyId,
-      preSettingsSnap.exists ? preSettingsSnap.data() : null
+      preSettingsSnap.exists ? preSettingsSnap.data() : null,
+      mismatchDiagnostics
     );
 
     const designation = String(caller.employeeDoc.designation || 'Calibration Engineer');
@@ -118,10 +131,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       relievingDate,
     });
 
+    const idempRef = idempKey
+      ? db.doc(`companies/${caller.companyId}/claims_idempotency/${idempotencyDocId(`submit_${claimId}`, idempKey)}`)
+      : null;
+
     // 2. Atomic Firestore transaction for state validation, duplicate protection, advances, claim write, immutable revision, and audit logs
     const result = await db.runTransaction(async (tx) => {
       const managerEmpId = normalizeOptionalEmployeeId(caller.employeeDoc.managerEmployeeId) || undefined;
-      const [companySnap, settingsSnap, claimSnap, dupQuerySnap, employeeAdvanceSnaps, mgrSnap] = await Promise.all([
+      const [companySnap, settingsSnap, claimSnap, dupQuerySnap, employeeAdvanceSnaps, mgrSnap, idempSnap] = await Promise.all([
         tx.get(companyRef),
         tx.get(settingsRef),
         tx.get(claimRef),
@@ -139,7 +156,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         managerEmpId
           ? tx.get(db.doc(`companies/${caller.companyId}/employees/${managerEmpId}`))
           : Promise.resolve(null),
+        idempRef ? tx.get(idempRef) : Promise.resolve(null),
       ]);
+
+      if (idempSnap && idempSnap.exists) {
+        const prevIdemp = idempSnap.data()!;
+        if (prevIdemp.action !== action || prevIdemp.claimId !== claimId) {
+          const err: any = new Error('Idempotency key was already used for a different claim operation.');
+          err.statusCode = 409;
+          throw err;
+        }
+        return {
+          claim: prevIdemp.claim,
+          updatedAdvances: prevIdemp.updatedAdvances || [],
+          idempotentReplay: true,
+        };
+      }
 
       const existing = claimSnap.exists ? (claimSnap.data() as Record<string, any>) : null;
       const alreadyLinkedIds = collectClaimReferencedAdvanceIds(existing);
@@ -220,7 +252,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         err.statusCode = 409;
         throw err;
       }
-      const txSettings = mergeClaimsSettingsFromDoc(caller.companyId, txSettingsData);
+      const txSettings = mergeClaimsSettingsFromDoc(
+        caller.companyId,
+        txSettingsData,
+        mismatchDiagnostics
+      );
 
       // Verify monthly submission deadline & late submission exception (authoritative IST clock)
       let isLateSubmission = Boolean(existing?.isLateSubmission);
@@ -264,6 +300,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           ? String(mgrSnap.data()!.fullName)
           : caller.employeeDoc.manager || existing?.managerName;
 
+      const existingTotalPaidPaise = existing
+        ? readClaimFieldPaise(existing, 'totalPaidPaise', 'totalPaid', mismatchDiagnostics, `claim:${claimId}`)
+        : 0;
+      const prevClaimedPaise = existing
+        ? readClaimFieldPaise(existing, 'totalClaimedPaise', 'totalClaimed', mismatchDiagnostics, `claim:${claimId}`)
+        : 0;
+
       const draftClaimDoc = stripUndefinedDeep({
         id: claimId,
         companyId: caller.companyId,
@@ -281,11 +324,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         visits: preEvaluated.visits,
         siteAllowance: existing?.siteAllowance ?? null,
         totalClaimed: preEvaluated.totalClaimed,
+        totalClaimedPaise: preEvaluated.totalClaimedPaise,
         personalClaimed: preEvaluated.personalClaimed,
+        personalClaimedPaise: preEvaluated.personalClaimedPaise,
         advanceClaimed: preEvaluated.advanceClaimed,
-        totalApproved: existing?.totalApproved || 0,
-        totalPaid: existing?.totalPaid || 0,
-        outstandingPayable: existing?.outstandingPayable || 0,
+        advanceClaimedPaise: preEvaluated.advanceClaimedPaise,
+        totalApproved: 0,
+        totalApprovedPaise: 0,
+        advanceApproved: 0,
+        advanceApprovedPaise: 0,
+        grossApproved: 0,
+        grossApprovedPaise: 0,
+        totalPaid: fromPaise(existingTotalPaidPaise),
+        totalPaidPaise: existingTotalPaidPaise,
+        outstandingPayable: 0,
+        outstandingPayablePaise: 0,
+        moneyPrecisionVersion: MONEY_PRECISION_VERSION,
         hasExcessClaims: preEvaluated.hasExcessClaims,
         isLateSubmission,
         lateExceptionId,
@@ -312,18 +366,43 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         actorRole: caller.role,
         ipAddress: getClientIp(req),
         nowIso,
+        diagnostics: mismatchDiagnostics,
       });
 
-      const syncedTotals = recomputeClaimTotalsPaise(advReconcile.visits, existing?.siteAllowance ?? null);
+      const syncedTotals = recomputeClaimTotalsPaise(
+        advReconcile.visits,
+        existing?.siteAllowance ?? null,
+        mismatchDiagnostics
+      );
+      const syncedTotalClaimed = fromPaise(syncedTotals.totalClaimedPaise);
+      const syncedPersonalClaimed = fromPaise(syncedTotals.personalClaimedPaise);
+      const syncedAdvanceClaimed = fromPaise(syncedTotals.advanceClaimedPaise);
+
       const claimDoc = stripUndefinedDeep({
         ...draftClaimDoc,
         visits: advReconcile.visits,
-        totalClaimed: fromPaise(syncedTotals.totalClaimedPaise),
-        personalClaimed: fromPaise(syncedTotals.personalClaimedPaise),
-        advanceClaimed: fromPaise(syncedTotals.advanceClaimedPaise),
+        totalClaimed: syncedTotalClaimed,
+        totalClaimedPaise: syncedTotals.totalClaimedPaise,
+        personalClaimed: syncedPersonalClaimed,
+        personalClaimedPaise: syncedTotals.personalClaimedPaise,
+        advanceClaimed: syncedAdvanceClaimed,
+        advanceClaimedPaise: syncedTotals.advanceClaimedPaise,
       });
 
       tx.set(claimRef, claimDoc);
+
+      if (idempRef) {
+        tx.create(idempRef, {
+          key: idempKey,
+          scope: `submit_${claimId}`,
+          action,
+          claimId,
+          actorEmployeeId: caller.employeeId,
+          claim: claimDoc,
+          updatedAdvances: advReconcile.updatedAdvances,
+          createdAt: nowIso,
+        });
+      }
 
       if (action === 'submit' || action === 'resubmit') {
         const revRef = db.doc(
@@ -342,8 +421,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             actorRole: caller.role,
             comments:
               action === 'resubmit'
-                ? `Resubmitted v${nextVersion} after correction (Total claimed: ₹${preEvaluated.totalClaimed.toFixed(2)})`
-                : `Submitted v${nextVersion} monthly claim (Total claimed: ₹${preEvaluated.totalClaimed.toFixed(2)})`,
+                ? `Resubmitted v${nextVersion} after correction (Total claimed: ₹${syncedTotalClaimed.toFixed(2)})`
+                : `Submitted v${nextVersion} monthly claim (Total claimed: ₹${syncedTotalClaimed.toFixed(2)})`,
             createdAt: nowIso,
           })
         );
@@ -370,9 +449,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               ? `Claim Resubmitted (v${nextVersion})`
               : `Claim Submitted (v${nextVersion})`,
           previousValue: existingStatus
-            ? `${existingStatus} (v${prevVersion}, ₹${Number(existing?.totalClaimed || 0).toFixed(2)})`
+            ? `${existingStatus} (v${prevVersion}, ₹${fromPaise(prevClaimedPaise).toFixed(2)})`
             : 'None',
-          updatedValue: `${nextStatus} (v${nextVersion}, ₹${preEvaluated.totalClaimed.toFixed(2)})`,
+          updatedValue: `${nextStatus} (v${nextVersion}, ₹${syncedTotalClaimed.toFixed(2)})`,
           comments:
             action === 'resubmit'
               ? 'Employee corrected and resubmitted returned monthly claim.'
@@ -397,30 +476,40 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           ? {
               status: existingStatus,
               version: prevVersion,
-              totalClaimed: Number(existing.totalClaimed || 0),
+              totalClaimed: fromPaise(prevClaimedPaise),
+              totalClaimedPaise: prevClaimedPaise,
             }
           : null,
         after: {
           status: nextStatus,
           version: nextVersion,
-          totalClaimed: preEvaluated.totalClaimed,
+          totalClaimed: syncedTotalClaimed,
+          totalClaimedPaise: syncedTotals.totalClaimedPaise,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
         },
         details: {
           claimMonthKey,
           version: nextVersion,
           status: nextStatus,
-          totalClaimed: preEvaluated.totalClaimed,
+          totalClaimed: syncedTotalClaimed,
+          totalClaimedPaise: syncedTotals.totalClaimedPaise,
+          personalClaimedPaise: syncedTotals.personalClaimedPaise,
+          advanceClaimedPaise: syncedTotals.advanceClaimedPaise,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
           visitCount: preEvaluated.visits.length,
+          ...(idempKey ? { idempotencyKey: idempKey } : {}),
+          ...(mismatchDiagnostics.length > 0 ? { moneyMismatchDiagnostics: mismatchDiagnostics } : {}),
         },
       });
 
-      return { claim: claimDoc, updatedAdvances: advReconcile.updatedAdvances };
+      return { claim: claimDoc, updatedAdvances: advReconcile.updatedAdvances, idempotentReplay: false };
     });
 
     return sendJson(res, 200, {
       success: true,
       claim: result.claim,
       updatedAdvances: result.updatedAdvances,
+      ...(result.idempotentReplay ? { idempotentReplay: true } : {}),
     });
   } catch (err: any) {
     return sendJson(res, err?.statusCode || 500, {

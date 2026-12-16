@@ -3,10 +3,19 @@ import {
   ExpenseCategoryKey,
   ExpenseEntry,
   LateSubmissionException,
+  SiteAllowanceLineItem,
   SiteVisit,
   TravelScope,
 } from '../types/claims';
-import { addINR, computeBikeExpensePaise, formatINR, fromPaise, multiplyINR, toPaise } from './claimsCurrency';
+import { computeBikeExpensePaise, formatPaiseAsINR, fromPaise, toPaise } from './claimsCurrency';
+import { getTieredCapsForDesignation } from './claimsDefaults';
+import {
+  getClaimsSettingsPaise,
+  getExpenseClaimedPaise,
+  getSiteAllowancePaise,
+  isAdvanceFundedExpense,
+  readOptionalClaimAmountPaise,
+} from './claimsMoneyHelpers';
 import { getIstDateString, getIstNow, getIstNowParts, parseIsoDateParts } from './dateUtils';
 
 export const MANUAL_EXPENSE_CATEGORY_KEYS: ExpenseCategoryKey[] = [
@@ -118,57 +127,72 @@ export const getCategoryCapForEmployee = (
   designation: string,
   settings: CompanyClaimsSettings,
   stayNights: number = 1
-): { hasCap: boolean; capLimit: number | null } => {
+): { hasCap: boolean; capLimit: number | null; capLimitPaise: number | null } => {
   if (categoryKey === 'parking' || categoryKey === 'tolls' || categoryKey === 'own_bike' || categoryKey === 'site_allowance') {
-    return { hasCap: false, capLimit: null };
+    return { hasCap: false, capLimit: null, capLimitPaise: null };
   }
 
   const catConfig = settings.categories.find((c) => c.key === categoryKey);
   if (!catConfig || !catConfig.hasCap) {
-    return { hasCap: false, capLimit: null };
+    return { hasCap: false, capLimit: null, capLimitPaise: null };
   }
 
   if (categoryKey === 'lodge_hotel' || categoryKey === 'meals') {
-    const desigMatch = settings.designationCaps.find(
-      (d) => d.designation.toLowerCase() === (designation || '').toLowerCase()
-    );
-    if (desigMatch) {
-      if (categoryKey === 'meals') {
-        return {
-          hasCap: true,
-          capLimit:
-            travelScope === 'Local'
-              ? desigMatch.mealLocalDailyCap
-              : desigMatch.mealOutstationDailyCap,
-        };
-      }
-      const perNight =
+    const desigMatch =
+      settings.designationCaps.find(
+        (d) => d.designation.toLowerCase() === (designation || '').toLowerCase()
+      ) || getTieredCapsForDesignation(designation || '');
+
+    if (categoryKey === 'meals') {
+      const capPaise =
         travelScope === 'Local'
-          ? desigMatch.lodgeLocalDailyCap
-          : desigMatch.lodgeOutstationDailyCap;
+          ? readOptionalClaimAmountPaise(desigMatch, 'mealLocalDailyCapPaise', 'mealLocalDailyCap') ??
+            toPaise(desigMatch.mealLocalDailyCap)
+          : readOptionalClaimAmountPaise(desigMatch, 'mealOutstationDailyCapPaise', 'mealOutstationDailyCap') ??
+            toPaise(desigMatch.mealOutstationDailyCap);
       return {
         hasCap: true,
-        capLimit: multiplyINR(perNight, Math.max(1, stayNights)),
+        capLimit: fromPaise(capPaise),
+        capLimitPaise: capPaise,
       };
     }
+    const perNightPaise =
+      travelScope === 'Local'
+        ? readOptionalClaimAmountPaise(desigMatch, 'lodgeLocalDailyCapPaise', 'lodgeLocalDailyCap') ??
+          toPaise(desigMatch.lodgeLocalDailyCap)
+        : readOptionalClaimAmountPaise(desigMatch, 'lodgeOutstationDailyCapPaise', 'lodgeOutstationDailyCap') ??
+          toPaise(desigMatch.lodgeOutstationDailyCap);
+    const totalCapPaise = perNightPaise * Math.max(1, stayNights);
+    return {
+      hasCap: true,
+      capLimit: fromPaise(totalCapPaise),
+      capLimitPaise: totalCapPaise,
+    };
   }
 
-  const baseCap = travelScope === 'Local' ? catConfig.localCap : catConfig.outstationCap;
-  if (baseCap === null || baseCap === undefined) {
-    return { hasCap: false, capLimit: null };
+  const baseCapPaise =
+    travelScope === 'Local'
+      ? readOptionalClaimAmountPaise(catConfig, 'localCapPaise', 'localCap')
+      : readOptionalClaimAmountPaise(catConfig, 'outstationCapPaise', 'outstationCap');
+  if (baseCapPaise === undefined || baseCapPaise === null) {
+    return { hasCap: false, capLimit: null, capLimitPaise: null };
   }
   return {
     hasCap: true,
-    capLimit: categoryKey === 'lodge_hotel' ? multiplyINR(baseCap, Math.max(1, stayNights)) : baseCap,
+    capLimit: fromPaise(baseCapPaise),
+    capLimitPaise: baseCapPaise,
   };
 };
 
 export interface EvaluatedClaimResult {
   visits: SiteVisit[];
-  dailyMealTotals: Record<string, { total: number; hasReceipt: boolean; count: number }>;
+  dailyMealTotals: Record<string, { total: number; totalPaise: number; hasReceipt: boolean; count: number }>;
   totalClaimed: number;
+  totalClaimedPaise: number;
   personalClaimed: number;
+  personalClaimedPaise: number;
   advanceClaimed: number;
+  advanceClaimedPaise: number;
   hasExcessClaims: boolean;
   validationErrors: string[];
   validationWarnings: string[];
@@ -179,28 +203,29 @@ const PETROL_KEYWORDS_REGEX = /\b(petrol|fuel|gasoline|diesel)\b/i;
 export const evaluateClaimRulesAndTotals = (
   rawVisits: SiteVisit[],
   designation: string,
-  settings: CompanyClaimsSettings
+  settings: CompanyClaimsSettings,
+  existingSiteAllowance?: SiteAllowanceLineItem | null
 ): EvaluatedClaimResult => {
   const validationErrors: string[] = [];
   const validationWarnings: string[] = [];
+  const { ownBikeRatePerKmPaise, mealReceiptRequiredAbovePaise } = getClaimsSettingsPaise(settings);
 
   if (!rawVisits || rawVisits.length === 0) {
     validationErrors.push('Add at least one customer/site visit before submitting.');
   }
 
-  // First pass: calculate combined daily meal spend across personal + advance for all visits
-  const dailyMealTotals: Record<string, { total: number; hasReceipt: boolean; count: number }> = {};
+  // First pass: calculate combined daily meal spend in integer paise across personal + advance for all visits
+  const dailyMealTotals: Record<string, { total: number; totalPaise: number; hasReceipt: boolean; count: number }> = {};
   const dailyMealMaxCapPaise: Record<string, number> = {};
   rawVisits.forEach((visit) => {
     visit.expenses.forEach((exp) => {
       if (exp.category === 'meals' && exp.date) {
         if (!dailyMealTotals[exp.date]) {
-          dailyMealTotals[exp.date] = { total: 0, hasReceipt: false, count: 0 };
+          dailyMealTotals[exp.date] = { total: 0, totalPaise: 0, hasReceipt: false, count: 0 };
         }
-        dailyMealTotals[exp.date].total = addINR(
-          dailyMealTotals[exp.date].total,
-          exp.claimedAmount || 0
-        );
+        const entryPaise = getExpenseClaimedPaise(exp);
+        dailyMealTotals[exp.date].totalPaise += entryPaise;
+        dailyMealTotals[exp.date].total = fromPaise(dailyMealTotals[exp.date].totalPaise);
         dailyMealTotals[exp.date].count += 1;
         if (exp.receipts && exp.receipts.length > 0) {
           dailyMealTotals[exp.date].hasReceipt = true;
@@ -212,21 +237,21 @@ export const evaluateClaimRulesAndTotals = (
           settings,
           1
         );
-        if (mealCap.hasCap && mealCap.capLimit !== null) {
+        if (mealCap.hasCap && mealCap.capLimitPaise !== null) {
           dailyMealMaxCapPaise[exp.date] = Math.max(
             dailyMealMaxCapPaise[exp.date] || 0,
-            toPaise(mealCap.capLimit)
+            mealCap.capLimitPaise
           );
         }
       }
     });
   });
 
-  // Check combined daily meal receipt rule (> ₹350/day combined across personal + advance)
+  // Check combined daily meal receipt rule (> threshold/day combined across personal + advance) in integer paise
   Object.entries(dailyMealTotals).forEach(([date, info]) => {
-    if (info.total > settings.mealReceiptRequiredAbove && !info.hasReceipt) {
+    if (info.totalPaise > mealReceiptRequiredAbovePaise && !info.hasReceipt) {
       validationErrors.push(
-        `Meal receipts required for ${date}: combined daily meal total is ${formatINR(info.total)} (exceeds ${formatINR(settings.mealReceiptRequiredAbove)}/day limit across personal & advance funds).`
+        `Meal receipts required for ${date}: combined daily meal total is ${formatPaiseAsINR(info.totalPaise)} (exceeds ${formatPaiseAsINR(mealReceiptRequiredAbovePaise)}/day limit across personal & advance funds).`
       );
     }
   });
@@ -264,26 +289,29 @@ export const evaluateClaimRulesAndTotals = (
         validationErrors.push(`${prefix}: Category is disabled in Claims Settings.`);
       }
 
-      let computedAmount = fromPaise(toPaise(exp.claimedAmount || 0));
+      let entryPaise = getExpenseClaimedPaise(exp);
       let ratePerKm = exp.ratePerKm;
+      let ratePerKmPaise = exp.ratePerKmPaise;
 
       if (exp.category === 'own_bike') {
         const km = exp.kilometres || 0;
         if (km <= 0) {
           validationErrors.push(`${prefix}: Enter valid total kilometres (> 0).`);
         }
-        ratePerKm = settings.ownBikeRatePerKm;
-        computedAmount = fromPaise(computeBikeExpensePaise(ratePerKm, km));
+        ratePerKmPaise = ownBikeRatePerKmPaise;
+        ratePerKm = fromPaise(ownBikeRatePerKmPaise);
+        entryPaise = computeBikeExpensePaise(ratePerKm, km);
       } else {
-        if (computedAmount <= 0) {
+        if (entryPaise <= 0) {
           validationErrors.push(`${prefix}: Expense amount must be greater than ₹0.`);
         }
         if (PETROL_KEYWORDS_REGEX.test(exp.description || '')) {
           validationErrors.push(
-            `${prefix}: Separate petrol/fuel claims are not allowed. Use "Own Bike Travel" (₹${settings.ownBikeRatePerKm.toFixed(2)}/km) instead.`
+            `${prefix}: Separate petrol/fuel claims are not allowed. Use "Own Bike Travel" (${formatPaiseAsINR(ownBikeRatePerKmPaise)}/km) instead.`
           );
         }
       }
+      const computedAmount = fromPaise(entryPaise);
 
       if (!exp.date) {
         validationErrors.push(`${prefix}: Expense date is required.`);
@@ -324,7 +352,7 @@ export const evaluateClaimRulesAndTotals = (
       }
 
       // Cap comparison (with non-duplicating incremental daily excess for same-day meals)
-      const { hasCap, capLimit } = getCategoryCapForEmployee(
+      const { hasCap, capLimitPaise } = getCategoryCapForEmployee(
         exp.category,
         exp.travelScope || visit.travelScope,
         designation,
@@ -332,14 +360,13 @@ export const evaluateClaimRulesAndTotals = (
         stayNights
       );
 
-      const entryPaise = toPaise(computedAmount);
       let isAboveCap = false;
-      let excessAmount = 0;
-      let capAppliedOut = capLimit ?? undefined;
+      let excessPaise = 0;
+      let capAppliedPaise: number | undefined = capLimitPaise ?? undefined;
 
       if (exp.category === 'meals' && exp.date && dailyMealMaxCapPaise[exp.date] !== undefined) {
         const dayCapPaise = dailyMealMaxCapPaise[exp.date];
-        capAppliedOut = fromPaise(dayCapPaise);
+        capAppliedPaise = dayCapPaise;
         const prevPaise = dailyMealCumulativePaise[exp.date] || 0;
         const nextPaise = prevPaise + entryPaise;
         dailyMealCumulativePaise[exp.date] = nextPaise;
@@ -351,37 +378,36 @@ export const evaluateClaimRulesAndTotals = (
         if (incrementalExcessPaise > 0) {
           isAboveCap = true;
           hasExcessClaims = true;
-          excessAmount = fromPaise(incrementalExcessPaise);
+          excessPaise = incrementalExcessPaise;
           if (!exp.excessJustification || !exp.excessJustification.trim()) {
             validationErrors.push(
-              `${prefix}: Combined daily meals exceed ${formatINR(capAppliedOut)} cap (${formatINR(excessAmount)} marginal excess). Enter mandatory justification.`
+              `${prefix}: Combined daily meals exceed ${formatPaiseAsINR(dayCapPaise)} cap (${formatPaiseAsINR(incrementalExcessPaise)} marginal excess). Enter mandatory justification.`
             );
           } else {
             validationWarnings.push(
-              `${prefix}: Flagged excess (${formatINR(excessAmount)} above ${formatINR(capAppliedOut)} daily cap) with justification.`
+              `${prefix}: Flagged excess (${formatPaiseAsINR(incrementalExcessPaise)} above ${formatPaiseAsINR(dayCapPaise)} daily cap) with justification.`
             );
           }
         }
-      } else if (hasCap && capLimit !== null) {
-        const capPaise = toPaise(capLimit);
-        if (entryPaise > capPaise) {
+      } else if (hasCap && capLimitPaise !== null) {
+        if (entryPaise > capLimitPaise) {
           isAboveCap = true;
           hasExcessClaims = true;
-          excessAmount = fromPaise(entryPaise - capPaise);
+          excessPaise = entryPaise - capLimitPaise;
           if (!exp.excessJustification || !exp.excessJustification.trim()) {
             validationErrors.push(
-              `${prefix}: Exceeds ${exp.travelScope || visit.travelScope} cap of ${formatINR(capLimit)}. Enter mandatory justification.`
+              `${prefix}: Exceeds ${exp.travelScope || visit.travelScope} cap of ${formatPaiseAsINR(capLimitPaise)}. Enter mandatory justification.`
             );
           } else {
             validationWarnings.push(
-              `${prefix}: Flagged excess (${formatINR(excessAmount)} above ${formatINR(capLimit)} cap) with justification.`
+              `${prefix}: Flagged excess (${formatPaiseAsINR(excessPaise)} above ${formatPaiseAsINR(capLimitPaise)} cap) with justification.`
             );
           }
         }
       }
 
       totalClaimedPaise += entryPaise;
-      if (exp.paymentSource === 'advance') {
+      if (isAdvanceFundedExpense(exp)) {
         advanceClaimedPaise += entryPaise;
       } else {
         personalClaimedPaise += entryPaise;
@@ -390,10 +416,14 @@ export const evaluateClaimRulesAndTotals = (
       return {
         ...exp,
         ratePerKm,
+        ratePerKmPaise,
         claimedAmount: computedAmount,
+        claimedPaise: entryPaise,
         isAboveCap,
-        capLimitApplied: capAppliedOut,
-        excessAmount,
+        capLimitApplied: capAppliedPaise !== undefined ? fromPaise(capAppliedPaise) : undefined,
+        capLimitAppliedPaise: capAppliedPaise,
+        excessAmount: fromPaise(excessPaise),
+        excessPaise,
       };
     });
 
@@ -403,12 +433,22 @@ export const evaluateClaimRulesAndTotals = (
     };
   });
 
+  // Align with backend: include active existing site allowance in claim totals
+  if (existingSiteAllowance && existingSiteAllowance.status !== 'Rejected') {
+    const saPaise = getSiteAllowancePaise(existingSiteAllowance).generatedPaise;
+    totalClaimedPaise += saPaise;
+    personalClaimedPaise += saPaise;
+  }
+
   return {
     visits,
     dailyMealTotals,
     totalClaimed: fromPaise(totalClaimedPaise),
+    totalClaimedPaise,
     personalClaimed: fromPaise(personalClaimedPaise),
+    personalClaimedPaise,
     advanceClaimed: fromPaise(advanceClaimedPaise),
+    advanceClaimedPaise,
     hasExcessClaims,
     validationErrors,
     validationWarnings,

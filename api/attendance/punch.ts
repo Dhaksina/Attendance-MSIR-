@@ -3,11 +3,12 @@ import {
   appendAuditLogInTx,
   getAdminDb,
   getClientIp,
-  getIstNowParts,
+  getCompanyNowParts,
   normalizeOptionalEmployeeId,
   requireVerifiedCaller,
   sendJson,
 } from '../_lib/firebaseAdmin.js';
+import { handleAbsenceProcessing } from './_absenceProcessor.js';
 
 const DEFAULT_OFFICE = {
   latitude: 12.9516,
@@ -152,6 +153,18 @@ function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number)
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  const rawUrl = String(req.url || '');
+  const op = String((req.query as any)?.op || '').trim();
+  const bodyAction = String((req.body as any)?.action || '').trim();
+  if (
+    op === 'process-absences' ||
+    rawUrl.includes('/api/attendance/process-absences') ||
+    bodyAction === 'process_absences' ||
+    bodyAction === 'get_absence_runs'
+  ) {
+    return handleAbsenceProcessing(req, res);
+  }
+
   if (req.method !== 'POST') {
     return sendJson(res, 405, { error: 'Method not allowed.' });
   }
@@ -189,11 +202,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   const db = getAdminDb();
-  const ist = getIstNowParts();
+  const settingsRef = db.doc(`companies/${caller.companyId}/settings/attendance`);
+  const preSettingsSnap = await settingsRef.get();
+  const companyTz = String(preSettingsSnap.data()?.timezone || 'Asia/Kolkata').trim() || 'Asia/Kolkata';
+  const ist = getCompanyNowParts(companyTz);
   const docId = `${caller.employeeId}_${ist.dateStr}`;
   const attRef = db.doc(`companies/${caller.companyId}/attendance/${docId}`);
   const empRef = db.doc(`companies/${caller.companyId}/employees/${caller.employeeId}`);
-  const settingsRef = db.doc(`companies/${caller.companyId}/settings/attendance`);
 
   try {
     const result = await db.runTransaction(async (tx) => {
@@ -248,6 +263,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
 
       const settings = settingsSnap.data() || {};
+      const goLiveDate = String(settings.attendanceGoLiveDate || '').trim();
+      if (goLiveDate && /^\d{4}-\d{2}-\d{2}$/.test(goLiveDate) && ist.dateStr < goLiveDate) {
+        const err: any = new Error(
+          `Cannot mark attendance on ${ist.dateStr} prior to company Attendance Go-Live Date (${goLiveDate}).`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
       const cutoffMinutes = Number(settings.graceCutoffMinutes ?? 9 * 60 + 10);
 
       const validated = validatePunchPolicyAndLocation({ location, empData, settings });
@@ -299,6 +322,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           throw err;
         }
 
+        const formatCutoffLabel = (mins: number): string => {
+          const clamped = ((Math.round(mins) % 1440) + 1440) % 1440;
+          const h24 = Math.floor(clamped / 60);
+          const m = clamped % 60;
+          const ampm = h24 >= 12 ? 'PM' : 'AM';
+          const h12 = h24 % 12 || 12;
+          return `${String(h12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${ampm}`;
+        };
         const punchStatus = ist.minutesSinceMidnight > cutoffMinutes ? 'Half Day Leave' : 'Present';
         const record = {
           id: docId,
@@ -321,7 +352,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           mapsUrl: locRecord.mapsUrl,
           note:
             punchStatus === 'Half Day Leave'
-              ? `Late Check-In at ${ist.timeFormatted} (after 09:10 AM cutoff)`
+              ? `Late Check-In at ${ist.timeFormatted} (after ${formatCutoffLabel(cutoffMinutes)} cutoff)`
               : `On-Time Check-In at ${ist.timeFormatted}`,
         };
 

@@ -7,7 +7,17 @@ import {
   SiteAdvance,
   SiteAllowanceRun,
 } from '../types/claims';
-import { formatINR, fromPaise, toPaise } from './claimsCurrency';
+import { formatINR, fromPaise } from './claimsCurrency';
+import {
+  getAdvanceTotalsPaise,
+  getClaimTotalsPaise,
+  getExpenseClaimedPaise,
+  getPaymentAmountPaise,
+  getSiteAllowancePaise,
+  getSiteAllowanceRunPaise,
+  isAdvanceFundedExpense,
+  readClaimAmountPaise,
+} from './claimsMoneyHelpers';
 import { DEFAULT_EXPENSE_CATEGORIES } from './claimsDefaults';
 import { generateWorkbookXlsxBlob, generateWorkbookXlsxBytes, XlsxCellInput, XlsxSheetInput } from './xlsxBuilder';
 import { getIstDateString } from './dateUtils';
@@ -343,24 +353,22 @@ export function computeClaimsDashboardKpis(data: RoleScopedClaimsBundle): Claims
     if (c.status === 'Returned') returnedClaimsCount += 1;
     if (c.status === 'Rejected') rejectedClaimsCount += 1;
 
-    const cClaimedPaise = toPaise(Number(c.totalClaimed || 0));
-    totalClaimedPaise += cClaimedPaise;
+    const ct = getClaimTotalsPaise(c);
+    totalClaimedPaise += ct.totalClaimedPaise;
 
     if (c.status === 'Submitted' || c.status === 'Manager Approved' || c.status === 'Pending Admin Review') {
-      pendingAmountPaise += cClaimedPaise;
+      pendingAmountPaise += ct.totalClaimedPaise;
     }
 
     if (APPROVED_OR_BEYOND.has(c.status)) {
-      approvedAmountPaise += toPaise(Number(c.totalApproved || 0));
-      outstandingPaise += toPaise(Number(c.outstandingPayable || 0));
+      approvedAmountPaise += ct.totalApprovedPaise;
+      outstandingPaise += ct.outstandingPayablePaise;
     }
 
-    paidAmountPaise += toPaise(Number(c.totalPaid || 0));
+    paidAmountPaise += ct.totalPaidPaise;
 
     if (c.siteAllowance && c.siteAllowance.status !== 'Rejected') {
-      siteAllowancePaise += toPaise(
-        Number(c.siteAllowance.approvedAmount ?? c.siteAllowance.generatedAmount ?? 0)
-      );
+      siteAllowancePaise += getSiteAllowancePaise(c.siteAllowance).approvedPaise;
       siteAllowanceDaysCount += Number(c.siteAllowance.eligiblePresentDays || 0);
     }
   }
@@ -369,8 +377,9 @@ export function computeClaimsDashboardKpis(data: RoleScopedClaimsBundle): Claims
   let advanceShortfallPaise = 0;
   for (const adv of data.advances) {
     if (adv.settlementStatus !== 'Closed') {
-      advanceBalancePaise += toPaise(Number(adv.outstandingBalance || 0));
-      advanceShortfallPaise += toPaise(Number(adv.shortfallDueAmount || 0));
+      const at = getAdvanceTotalsPaise(adv);
+      advanceBalancePaise += at.outstandingPaise;
+      advanceShortfallPaise += at.shortfallDuePaise;
     }
   }
 
@@ -502,17 +511,18 @@ export function buildClaimsReportSheets(params: {
         paidPaise: 0,
         outstandingPaise: 0,
       };
+      const ct = getClaimTotalsPaise(c);
       cur.claimsCount += 1;
       cur.visitsCount += (c.visits || []).length;
-      cur.claimedPaise += toPaise(Number(c.totalClaimed || 0));
-      cur.personalPaise += toPaise(Number(c.personalClaimed || 0));
-      cur.advancePaise += toPaise(Number(c.advanceClaimed || 0));
+      cur.claimedPaise += ct.totalClaimedPaise;
+      cur.personalPaise += ct.personalClaimedPaise;
+      cur.advancePaise += ct.advanceClaimedPaise;
       if (c.siteAllowance && c.siteAllowance.status !== 'Rejected') {
-        cur.allowancePaise += toPaise(Number(c.siteAllowance.approvedAmount ?? c.siteAllowance.generatedAmount ?? 0));
+        cur.allowancePaise += getSiteAllowancePaise(c.siteAllowance).approvedPaise;
       }
-      cur.approvedPaise += toPaise(Number(c.totalApproved || 0));
-      cur.paidPaise += toPaise(Number(c.totalPaid || 0));
-      cur.outstandingPaise += toPaise(Number(c.outstandingPayable || 0));
+      cur.approvedPaise += ct.totalApprovedPaise;
+      cur.paidPaise += ct.totalPaidPaise;
+      cur.outstandingPaise += ct.outstandingPayablePaise;
       byMonth.set(m, cur);
     }
 
@@ -616,16 +626,17 @@ export function buildClaimsReportSheets(params: {
         paidPaise: 0,
         outstandingPaise: 0,
       };
+      const ct = getClaimTotalsPaise(c);
       cur.claimsCount += 1;
-      cur.personalPaise += toPaise(Number(c.personalClaimed || 0));
-      cur.advancePaise += toPaise(Number(c.advanceClaimed || 0));
+      cur.personalPaise += ct.personalClaimedPaise;
+      cur.advancePaise += ct.advanceClaimedPaise;
       if (c.siteAllowance && c.siteAllowance.status !== 'Rejected') {
-        cur.allowancePaise += toPaise(Number(c.siteAllowance.approvedAmount ?? c.siteAllowance.generatedAmount ?? 0));
+        cur.allowancePaise += getSiteAllowancePaise(c.siteAllowance).approvedPaise;
       }
-      cur.claimedPaise += toPaise(Number(c.totalClaimed || 0));
-      cur.approvedPaise += toPaise(Number(c.totalApproved || 0));
-      cur.paidPaise += toPaise(Number(c.totalPaid || 0));
-      cur.outstandingPaise += toPaise(Number(c.outstandingPayable || 0));
+      cur.claimedPaise += ct.totalClaimedPaise;
+      cur.approvedPaise += ct.totalApprovedPaise;
+      cur.paidPaise += ct.totalPaidPaise;
+      cur.outstandingPaise += ct.outstandingPayablePaise;
       byEmp.set(key, cur);
     }
 
@@ -734,7 +745,7 @@ export function buildClaimsReportSheets(params: {
         for (const exp of v.expenses || []) {
           if (filters.category !== 'ALL' && exp.category !== filters.category) continue;
           const bucket = ensureCat(exp.category);
-          const p = toPaise(Number(exp.claimedAmount || 0));
+          const p = getExpenseClaimedPaise(exp);
           bucket.entriesCount += 1;
           bucket.totalPaise += p;
           if ((exp.travelScope || v.travelScope) === 'Outstation') {
@@ -742,12 +753,12 @@ export function buildClaimsReportSheets(params: {
           } else {
             bucket.localPaise += p;
           }
-          if (exp.paymentSource === 'advance' || Boolean(exp.settledViaAdvanceId)) {
+          if (isAdvanceFundedExpense(exp)) {
             bucket.advancePaise += p;
           } else {
             bucket.personalPaise += p;
           }
-          bucket.excessPaise += toPaise(Number(exp.excessAmount || 0));
+          bucket.excessPaise += readClaimAmountPaise(exp as Record<string, any>, 'excessPaise', 'excessAmount');
         }
       }
 
@@ -757,9 +768,7 @@ export function buildClaimsReportSheets(params: {
         (filters.category === 'ALL' || filters.category === 'site_allowance')
       ) {
         const bucket = ensureCat('site_allowance');
-        const saPaise = toPaise(
-          Number(c.siteAllowance.approvedAmount ?? c.siteAllowance.generatedAmount ?? 0)
-        );
+        const saPaise = getSiteAllowancePaise(c.siteAllowance).approvedPaise;
         if (saPaise > 0) {
           bucket.entriesCount += Number(c.siteAllowance.eligiblePresentDays || 0);
           bucket.localPaise += saPaise;
@@ -832,7 +841,7 @@ export function buildClaimsReportSheets(params: {
     const sorted = [...data.payments].sort((a, b) => (b.paymentDate || '').localeCompare(a.paymentDate || ''));
     let sumPaid = 0;
     const rows = sorted.map((p) => {
-      const paise = toPaise(Number(p.amountPaid || 0));
+      const paise = getPaymentAmountPaise(p);
       sumPaid += paise;
       return [
         p.id,
@@ -913,15 +922,16 @@ export function buildClaimsReportSheets(params: {
       if (!c.siteAllowance) continue;
       const sa = c.siteAllowance;
       coveredRunKeys.add(`${c.claimMonthKey}_${c.employeeId}`);
+      const saP = getSiteAllowancePaise(sa);
       rowsList.push({
         monthKey: c.claimMonthKey,
         empId: c.employeeId,
         empName: c.employeeName,
         days: Number(sa.eligiblePresentDays || 0),
         excludedHalf: Number(sa.excludedHalfDaysCount || 0),
-        ratePaise: toPaise(Number(sa.dailyRate || 50)),
-        genPaise: toPaise(Number(sa.generatedAmount || 0)),
-        appPaise: toPaise(Number(sa.status === 'Rejected' ? 0 : sa.approvedAmount ?? sa.generatedAmount ?? 0)),
+        ratePaise: saP.dailyRatePaise || 5000,
+        genPaise: saP.generatedPaise,
+        appPaise: saP.approvedPaise,
         status: sa.status,
         dates: (sa.eligibleDates || []).join(', ') || 'None',
         remarks: sa.adminRemarks || '-',
@@ -931,15 +941,16 @@ export function buildClaimsReportSheets(params: {
     for (const run of data.siteAllowanceRuns) {
       const k = `${run.claimMonthKey}_${run.employeeId}`;
       if (coveredRunKeys.has(k)) continue;
+      const runP = getSiteAllowanceRunPaise(run);
       rowsList.push({
         monthKey: run.claimMonthKey,
         empId: run.employeeId,
         empName: run.employeeId,
         days: Number(run.eligiblePresentDays || 0),
         excludedHalf: 0,
-        ratePaise: toPaise(Number(run.dailyRate || 50)),
-        genPaise: toPaise(Number(run.generatedAmount || 0)),
-        appPaise: toPaise(Number(run.generatedAmount || 0)),
+        ratePaise: runP.dailyRatePaise || 5000,
+        genPaise: runP.generatedPaise,
+        appPaise: runP.generatedPaise,
         status: 'Generated',
         dates: (run.eligibleDates || []).join(', ') || 'None',
         remarks: run.generatedBy || '-',
@@ -1011,12 +1022,13 @@ export function buildClaimsReportSheets(params: {
     const sorted = [...data.advances].sort((a, b) => (b.issuedDate || '').localeCompare(a.issuedDate || ''));
     let tIssued = 0, tAdj = 0, tCash = 0, tShortDue = 0, tReimb = 0, tOut = 0;
     const rows = sorted.map((adv) => {
-      const issuedP = toPaise(Number(adv.issuedAmount || 0));
-      const adjP = toPaise(Number(adv.expensesAdjustedAmount || 0));
-      const cashP = toPaise(Number(adv.cashReturnedAmount || 0));
-      const shortDueP = toPaise(Number(adv.shortfallDueAmount || 0));
-      const reimbP = toPaise(Number(adv.excessReimbursedAmount || 0));
-      const outP = toPaise(Number(adv.outstandingBalance || 0));
+      const at = getAdvanceTotalsPaise(adv);
+      const issuedP = at.issuedPaise;
+      const adjP = at.expensesAdjustedPaise;
+      const cashP = at.cashReturnedPaise;
+      const shortDueP = at.shortfallDuePaise;
+      const reimbP = at.excessReimbursedPaise;
+      const outP = at.outstandingPaise;
       const isOverdue =
         adv.settlementStatus !== 'Settled' &&
         adv.settlementStatus !== 'Closed' &&
@@ -1134,12 +1146,13 @@ export function buildClaimsReportSheets(params: {
       adv.settlementDueDate < todayIst;
     cur.count += 1;
     if (isOverdue) cur.overdueCount += 1;
-    cur.issuedP += toPaise(Number(adv.issuedAmount || 0));
-    cur.adjP += toPaise(Number(adv.expensesAdjustedAmount || 0));
-    cur.cashP += toPaise(Number(adv.cashReturnedAmount || 0));
-    cur.shortDueP += toPaise(Number(adv.shortfallDueAmount || 0));
-    cur.reimbP += toPaise(Number(adv.excessReimbursedAmount || 0));
-    cur.outP += toPaise(Number(adv.outstandingBalance || 0));
+    const at = getAdvanceTotalsPaise(adv);
+    cur.issuedP += at.issuedPaise;
+    cur.adjP += at.expensesAdjustedPaise;
+    cur.cashP += at.cashReturnedPaise;
+    cur.shortDueP += at.shortfallDuePaise;
+    cur.reimbP += at.excessReimbursedPaise;
+    cur.outP += at.outstandingPaise;
     byAdvMonth.set(m, cur);
   }
 

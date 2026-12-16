@@ -17,7 +17,16 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useClaims } from '../../context/ClaimsContext';
-import { formatINR, fromPaise, toPaise } from '../../utils/claimsCurrency';
+import { formatPaiseAsINR, fromPaise } from '../../utils/claimsCurrency';
+import {
+  getClaimTotalsPaise,
+  getExpenseApprovedPaise,
+  getExpenseClaimedPaise,
+  getSiteAllowancePaise,
+  isAdvanceFundedExpense,
+  parseExactRupeeInputToPaise,
+  readClaimAmountPaise,
+} from '../../utils/claimsMoneyHelpers';
 import { ClaimAuditLog, ClaimRevision, MonthlyClaim } from '../../types/claims';
 
 interface ClaimReviewAndHistoryModalProps {
@@ -73,16 +82,23 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
   const [comments, setComments] = useState('');
   const [reductionReason, setReductionReason] = useState('');
   const [expenseEdits, setExpenseEdits] = useState<
-    Record<string, { approvedAmount: number; reductionReason: string }>
+    Record<string, { approvedAmount: number; approvedPaise: number; rawInput: string; reductionReason: string }>
   >(() => {
-    const init: Record<string, { approvedAmount: number; reductionReason: string }> = {};
+    const init: Record<
+      string,
+      { approvedAmount: number; approvedPaise: number; rawInput: string; reductionReason: string }
+    > = {};
     (initialClaim.visits || []).forEach((v) => {
       (v.expenses || []).forEach((e) => {
+        const initialPaise =
+          e.approvedPaise !== undefined || e.approvedAmount !== undefined
+            ? getExpenseApprovedPaise(e, initialClaim.status)
+            : getExpenseClaimedPaise(e);
+        const rupees = fromPaise(initialPaise);
         init[e.id] = {
-          approvedAmount:
-            e.approvedAmount !== undefined && e.approvedAmount !== null
-              ? Number(e.approvedAmount)
-              : Number(e.claimedAmount || 0),
+          approvedAmount: rupees,
+          approvedPaise: initialPaise,
+          rawInput: String(rupees),
           reductionReason: e.adminReductionReason || '',
         };
       });
@@ -92,9 +108,7 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
 
   const [saEditAmount, setSaEditAmount] = useState<string>(() =>
     String(
-      claim.siteAllowance
-        ? claim.siteAllowance.approvedAmount ?? claim.siteAllowance.generatedAmount ?? 0
-        : 0
+      fromPaise(claim.siteAllowance ? getSiteAllowancePaise(claim.siteAllowance).approvedPaise : 0)
     )
   );
   const [saReason, setSaReason] = useState('');
@@ -106,7 +120,8 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
 
   const currentEmpId = user?.employeeId || '';
   const isSelf = claim.employeeId.toLowerCase() === currentEmpId.toLowerCase();
-  const isPaidStarted = Number(claim.totalPaid || 0) > 0;
+  const claimTotals = useMemo(() => getClaimTotalsPaise(claim), [claim]);
+  const isPaidStarted = claimTotals.totalPaidPaise > 0;
 
   const canManagerReview =
     portalMode === 'manager' &&
@@ -173,34 +188,38 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
     let expClaimedPaise = 0;
     (claim.visits || []).forEach((v) => {
       (v.expenses || []).forEach((e) => {
-        expClaimedPaise += toPaise(Number(e.claimedAmount || 0));
+        const claimedPaise = getExpenseClaimedPaise(e);
+        expClaimedPaise += claimedPaise;
         const edited = expenseEdits[e.id];
-        const amt = edited ? edited.approvedAmount : e.approvedAmount ?? e.claimedAmount ?? 0;
-        const amtPaise = toPaise(Number(amt || 0));
-        if (e.paymentSource === 'advance' || Boolean(e.settledViaAdvanceId)) {
+        const amtPaise = edited
+          ? edited.approvedPaise
+          : e.approvedPaise !== undefined || e.approvedAmount !== undefined
+            ? getExpenseApprovedPaise(e, claim.status)
+            : claimedPaise;
+        if (isAdvanceFundedExpense(e)) {
           expAdvanceApprovedPaise += amtPaise;
         } else {
           expPersonalApprovedPaise += amtPaise;
         }
       });
     });
-    const saApprovedPaise =
-      claim.siteAllowance && claim.siteAllowance.status !== 'Rejected'
-        ? toPaise(Number(claim.siteAllowance.approvedAmount ?? claim.siteAllowance.generatedAmount ?? 0))
-        : 0;
-    const saGeneratedPaise = claim.siteAllowance
-      ? toPaise(Number(claim.siteAllowance.generatedAmount || 0))
-      : 0;
+    const saInfo = getSiteAllowancePaise(claim.siteAllowance);
+    const saApprovedPaise = saInfo.isActive ? saInfo.approvedPaise : 0;
+    const saGeneratedPaise = saInfo.generatedPaise;
     const grossApprovedPaise = expPersonalApprovedPaise + expAdvanceApprovedPaise + saApprovedPaise;
     const cashPayablePaise = expPersonalApprovedPaise + saApprovedPaise;
     return {
+      originalTotalPaise: expClaimedPaise + saGeneratedPaise,
+      proposedApprovedTotalPaise: grossApprovedPaise,
+      proposedCashPayablePaise: cashPayablePaise,
+      proposedAdvanceSettledPaise: expAdvanceApprovedPaise,
       originalTotal: fromPaise(expClaimedPaise + saGeneratedPaise),
       proposedApprovedTotal: fromPaise(grossApprovedPaise),
       proposedCashPayable: fromPaise(cashPayablePaise),
       proposedAdvanceSettled: fromPaise(expAdvanceApprovedPaise),
       hasReduction: grossApprovedPaise < expClaimedPaise + saGeneratedPaise,
     };
-  }, [claim.visits, claim.siteAllowance, expenseEdits]);
+  }, [claim.visits, claim.siteAllowance, claim.status, expenseEdits]);
 
   const runReviewAction = async (
     action:
@@ -218,13 +237,29 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
     setSuccessBanner(null);
 
     const isAdminAmountsAction = action === 'admin_edit' || action === 'admin_partial_approve' || action === 'admin_approve';
-    const editsList = isAdminAmountsAction
-      ? Object.entries(expenseEdits).map(([expenseId, val]) => ({
+    const editsList: Array<{
+      expenseId: string;
+      approvedAmount: number;
+      approvedPaise: number;
+      reductionReason?: string;
+    }> = [];
+    if (isAdminAmountsAction) {
+      for (const [expenseId, val] of Object.entries(expenseEdits)) {
+        const parsed = parseExactRupeeInputToPaise(val.rawInput.trim() === '' ? '0' : val.rawInput, {
+          allowZero: true,
+        });
+        if (!parsed.ok) {
+          setErrorBanner(`Invalid approved amount: ${parsed.error}`);
+          return;
+        }
+        editsList.push({
           expenseId,
-          approvedAmount: Number(val.approvedAmount || 0),
+          approvedAmount: parsed.rupees,
+          approvedPaise: parsed.paise,
           reductionReason: val.reductionReason?.trim() || undefined,
-        }))
-      : undefined;
+        });
+      }
+    }
 
     isProcessingRef.current = true;
     setIsProcessing(true);
@@ -234,7 +269,7 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
         action,
         comments: comments.trim() || undefined,
         reductionReason: reductionReason.trim() || undefined,
-        expenseEdits: editsList,
+        expenseEdits: isAdminAmountsAction ? editsList : undefined,
       });
       await loadHistory();
       setSuccessBanner(`Action "${action.replace(/_/g, ' ')}" completed and logged.`);
@@ -254,13 +289,27 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
     if (isProcessingRef.current || isProcessing) return;
     setErrorBanner(null);
     setSuccessBanner(null);
+
+    let approvedAmount = 0;
+    let approvedPaise = 0;
+    if (saAction === 'adjust') {
+      const parsed = parseExactRupeeInputToPaise(saEditAmount, { allowZero: true });
+      if (!parsed.ok) {
+        setErrorBanner(`Invalid Site Allowance amount: ${parsed.error}`);
+        return;
+      }
+      approvedAmount = parsed.rupees;
+      approvedPaise = parsed.paise;
+    }
+
     isProcessingRef.current = true;
     setIsProcessing(true);
     try {
       await adjustOrRejectSiteAllowance({
         action: saAction,
         claimId: claim.id,
-        approvedAmount: saAction === 'adjust' ? parseFloat(saEditAmount) || 0 : 0,
+        approvedAmount,
+        approvedPaise,
         reason: saReason.trim(),
       });
       await loadHistory();
@@ -302,12 +351,12 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
             </h3>
             <p className="text-xs text-[#667085]">
               {claim.department} • {claim.designation} • Claimed:{' '}
-              <strong className="font-mono text-[#123B66]">{formatINR(claim.totalClaimed)}</strong>
-              {claim.totalApproved > 0 && (
+              <strong className="font-mono text-[#123B66]">{formatPaiseAsINR(claimTotals.totalClaimedPaise)}</strong>
+              {claimTotals.totalApprovedPaise > 0 && (
                 <>
                   {' '}
                   • Approved:{' '}
-                  <strong className="font-mono text-emerald-700">{formatINR(claim.totalApproved)}</strong>
+                  <strong className="font-mono text-emerald-700">{formatPaiseAsINR(claimTotals.totalApprovedPaise)}</strong>
                 </>
               )}
             </p>
@@ -418,12 +467,12 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
                     </div>
                     <div className="font-mono text-right">
                       <span className="text-[#667085] mr-3">
-                        {claim.siteAllowance.eligiblePresentDays} onsite day(s) × {formatINR(claim.siteAllowance.dailyRate)}/day
+                        {claim.siteAllowance.eligiblePresentDays} onsite day(s) × {formatPaiseAsINR(getSiteAllowancePaise(claim.siteAllowance).dailyRatePaise)}/day
                       </span>
                       <span className="font-extrabold text-[#123B66]">
-                        Generated: {formatINR(claim.siteAllowance.generatedAmount)} • Approved:{' '}
+                        Generated: {formatPaiseAsINR(getSiteAllowancePaise(claim.siteAllowance).generatedPaise)} • Approved:{' '}
                         <span className={claim.siteAllowance.status === 'Rejected' ? 'text-red-700' : 'text-emerald-700'}>
-                          {formatINR(claim.siteAllowance.approvedAmount)}
+                          {formatPaiseAsINR(getSiteAllowancePaise(claim.siteAllowance).approvedPaise)}
                         </span>
                       </span>
                     </div>
@@ -454,7 +503,7 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
                         <input
                           type="number"
                           min="0"
-                          step="1"
+                          step="0.01"
                           value={saEditAmount}
                           onChange={(e) => setSaEditAmount(e.target.value)}
                           className="w-32 px-3 py-1.5 bg-white border border-[#CBE0F7] rounded-xl font-mono font-bold"
@@ -538,7 +587,7 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
                                 </p>
                                 {exp.isAboveCap && (
                                   <p className="text-[11px] text-orange-800 font-semibold">
-                                    Above cap ({formatINR(exp.excessAmount)} excess): {exp.excessJustification}
+                                    Above cap ({formatPaiseAsINR(readClaimAmountPaise(exp as Record<string, any>, 'excessPaise', 'excessAmount'))} excess): {exp.excessJustification}
                                   </p>
                                 )}
                                 {exp.adminReductionReason && (
@@ -562,7 +611,7 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
                                 </div>
                               </td>
                               <td className="py-2.5 px-3 font-mono font-bold text-[#172033]">
-                                {formatINR(exp.claimedAmount)}
+                                {formatPaiseAsINR(getExpenseClaimedPaise(exp))}
                               </td>
                               <td className="py-2.5 px-3">
                                 {canAdminEditBeforePayment && editState ? (
@@ -571,16 +620,28 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
                                       type="number"
                                       min="0"
                                       step="0.01"
-                                      value={editState.approvedAmount}
-                                      onChange={(e) =>
+                                      value={editState.rawInput}
+                                      onChange={(e) => {
+                                        const rawVal = e.target.value;
+                                        const parsed = parseExactRupeeInputToPaise(
+                                          rawVal.trim() === '' ? '0' : rawVal,
+                                          { allowZero: true }
+                                        );
+                                        if (!parsed.ok) {
+                                          setErrorBanner(`Expense ${exp.description || exp.category}: ${parsed.error}`);
+                                        } else {
+                                          setErrorBanner(null);
+                                        }
                                         setExpenseEdits((prev) => ({
                                           ...prev,
                                           [exp.id]: {
                                             ...prev[exp.id],
-                                            approvedAmount: parseFloat(e.target.value) || 0,
+                                            rawInput: rawVal,
+                                            approvedAmount: parsed.ok ? parsed.rupees : prev[exp.id].approvedAmount,
+                                            approvedPaise: parsed.ok ? parsed.paise : prev[exp.id].approvedPaise,
                                           },
-                                        }))
-                                      }
+                                        }));
+                                      }}
                                       className="w-28 px-2.5 py-1 bg-[#F8FAFC] border border-[#E4EAF1] rounded-lg font-mono font-bold text-[#123B66]"
                                     />
                                     <input
@@ -601,8 +662,8 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
                                   </div>
                                 ) : (
                                   <span className="font-mono font-bold text-emerald-700">
-                                    {exp.approvedAmount !== undefined && exp.approvedAmount !== null
-                                      ? formatINR(exp.approvedAmount)
+                                    {exp.approvedPaise !== undefined || (exp.approvedAmount !== undefined && exp.approvedAmount !== null)
+                                      ? formatPaiseAsINR(getExpenseApprovedPaise(exp, claim.status))
                                       : 'Pending'}
                                   </span>
                                 )}
@@ -671,12 +732,12 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
                       <span>Company Admin Final Review & Approval</span>
                     </div>
                     <div className="font-mono font-bold text-[#172033]">
-                      Original: {formatINR(draftApprovedTotals.originalTotal)} → Gross Approved:{' '}
-                      <span className="text-[#123B66]">{formatINR(draftApprovedTotals.proposedApprovedTotal)}</span>
+                      Original: {formatPaiseAsINR(draftApprovedTotals.originalTotalPaise)} → Gross Approved:{' '}
+                      <span className="text-[#123B66]">{formatPaiseAsINR(draftApprovedTotals.proposedApprovedTotalPaise)}</span>
                       <span className="block text-[11px] font-semibold text-[#667085]">
-                        Cash Payable: <strong className="text-emerald-700">{formatINR(draftApprovedTotals.proposedCashPayable)}</strong>
-                        {draftApprovedTotals.proposedAdvanceSettled > 0 && (
-                          <> • Settled via Advance: <strong className="text-indigo-700">{formatINR(draftApprovedTotals.proposedAdvanceSettled)}</strong></>
+                        Cash Payable: <strong className="text-emerald-700">{formatPaiseAsINR(draftApprovedTotals.proposedCashPayablePaise)}</strong>
+                        {draftApprovedTotals.proposedAdvanceSettledPaise > 0 && (
+                          <> • Settled via Advance: <strong className="text-indigo-700">{formatPaiseAsINR(draftApprovedTotals.proposedAdvanceSettledPaise)}</strong></>
                         )}
                       </span>
                     </div>
@@ -862,9 +923,9 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
                                 </div>
                                 <div className="flex items-center gap-3">
                                   <span className="font-mono font-bold text-[#123B66]">
-                                    Claimed: {formatINR(rev.snapshot.totalClaimed)}
-                                    {rev.snapshot.totalApproved > 0
-                                      ? ` • Approved: ${formatINR(rev.snapshot.totalApproved)}`
+                                    Claimed: {formatPaiseAsINR(readClaimAmountPaise(rev.snapshot as Record<string, any>, 'totalClaimedPaise', 'totalClaimed'))}
+                                    {readClaimAmountPaise(rev.snapshot as Record<string, any>, 'totalApprovedPaise', 'totalApproved') > 0
+                                      ? ` • Approved: ${formatPaiseAsINR(readClaimAmountPaise(rev.snapshot as Record<string, any>, 'totalApprovedPaise', 'totalApproved'))}`
                                       : ''}
                                   </span>
                                   <span className="font-mono text-[11px] text-[#667085]">
@@ -880,10 +941,10 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
                                     Status in snapshot: <strong>{rev.snapshot.status}</strong> •{' '}
                                     {rev.snapshot.visits?.length || 0} visit(s)
                                     {rev.snapshot.siteAllowance
-                                      ? ` • Site Allowance: ${rev.snapshot.siteAllowance.eligiblePresentDays}d × ${formatINR(
-                                          rev.snapshot.siteAllowance.dailyRate
-                                        )} (${rev.snapshot.siteAllowance.status}, Approved: ${formatINR(
-                                          rev.snapshot.siteAllowance.approvedAmount
+                                      ? ` • Site Allowance: ${rev.snapshot.siteAllowance.eligiblePresentDays}d × ${formatPaiseAsINR(
+                                          getSiteAllowancePaise(rev.snapshot.siteAllowance).dailyRatePaise
+                                        )} (${rev.snapshot.siteAllowance.status}, Approved: ${formatPaiseAsINR(
+                                          getSiteAllowancePaise(rev.snapshot.siteAllowance).approvedPaise
                                         )})`
                                       : ''}
                                   </p>

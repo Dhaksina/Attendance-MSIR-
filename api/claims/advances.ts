@@ -12,15 +12,21 @@ import {
 import {
   addDaysIsoServer,
   computeAdvanceBalancesPaise,
+  extractIdempotencyKey,
   fromPaise,
+  idempotencyDocId,
   MANUAL_CATEGORY_KEYS,
   MAX_SINGLE_EXPENSE_PAISE,
+  MONEY_PRECISION_VERSION,
+  MoneyMismatchDiagnostic,
   parseIsoDateParts,
   PaymentMode,
+  readClaimFieldPaise,
+  readOptionalClaimFieldPaise,
   recomputeClaimTotalsPaise,
   stripUndefinedDeep,
-  toPaise,
   VALID_PAYMENT_MODES,
+  validateDualMoneyInput,
   ExpenseCategoryKey,
 } from './_shared.js';
 
@@ -77,9 +83,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const customerName = String(body.customerName || '').trim().slice(0, 160);
     const siteLocation = String(body.siteLocation || '').trim().slice(0, 160);
     const issuedDate = String(body.issuedDate || ist.dateStr).trim();
-    const rawAmount = Number(body.issuedAmount);
     const unsettledExceptionReason = String(body.unsettledExceptionReason || '').trim().slice(0, 400);
     const remarks = String(body.remarks || '').trim().slice(0, 400);
+
+    const idempCheck = extractIdempotencyKey(req, body);
+    if (!idempCheck.ok) {
+      return sendJson(res, 400, { error: idempCheck.error });
+    }
+    const idempKey = idempCheck.key;
 
     if (!employeeId || !customerName || !siteLocation) {
       return sendJson(res, 400, {
@@ -96,18 +107,31 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return sendJson(res, 400, { error: 'Invalid issuedDate format (expected YYYY-MM-DD).' });
     }
 
-    const issuedPaise = toPaise(rawAmount);
-    if (!Number.isFinite(rawAmount) || issuedPaise <= 0 || issuedPaise > MAX_SINGLE_EXPENSE_PAISE) {
-      return sendJson(res, 400, { error: 'Advance issuedAmount must be a positive valid INR amount.' });
+    const issuedCheck = validateDualMoneyInput(body.issuedPaise, body.issuedAmount, {
+      allowNegative: false,
+      allowZero: false,
+      maxPaise: MAX_SINGLE_EXPENSE_PAISE,
+      maxDecimalPlaces: 2,
+      fieldName: 'issuedAmount',
+      paiseFieldName: 'issuedPaise',
+    });
+    if (!issuedCheck.ok || !issuedCheck.provided || issuedCheck.paise === undefined) {
+      return sendJson(res, 400, {
+        error: !issuedCheck.ok ? issuedCheck.error : 'Advance issuedAmount must be a positive valid INR amount.',
+      });
     }
+    const issuedPaise = issuedCheck.paise;
 
     const empRef = db.doc(`companies/${caller.companyId}/employees/${employeeId}`);
     const advId = `ADV-${ist.dateStr.replace(/-/g, '')}-${crypto.randomInt(100000, 999999)}`;
     const advRef = db.doc(`companies/${caller.companyId}/advances/${advId}`);
+    const idempRef = idempKey
+      ? db.doc(`companies/${caller.companyId}/claims_idempotency/${idempotencyDocId('adv_issue', idempKey)}`)
+      : null;
 
     try {
       const outcome = await db.runTransaction(async (tx) => {
-        const [companySnap, settingsSnap, empSnap, existingAdvsSnap] = await Promise.all([
+        const [companySnap, settingsSnap, empSnap, existingAdvsSnap, idempSnap] = await Promise.all([
           tx.get(companyRef),
           tx.get(settingsRef),
           tx.get(empRef),
@@ -116,12 +140,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               .collection(`companies/${caller.companyId}/advances`)
               .where('employeeId', '==', employeeId)
           ),
+          idempRef ? tx.get(idempRef) : Promise.resolve(null),
         ]);
 
         if (!companySnap.exists || companySnap.data()?.claimsEnabled !== true) {
           const err: any = new Error('Claims module is not enabled for this company.');
           err.statusCode = 403;
           throw err;
+        }
+        if (idempSnap && idempSnap.exists) {
+          const prevIdemp = idempSnap.data()!;
+          if (prevIdemp.action !== 'ADVANCE_ISSUED') {
+            const err: any = new Error('Idempotency key was already used for a different operation.');
+            err.statusCode = 409;
+            throw err;
+          }
+          return { advance: prevIdemp.advance, idempotentReplay: true };
         }
         if (!empSnap.exists) {
           const err: any = new Error(`Employee "${employeeId}" not found in company.`);
@@ -182,12 +216,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           settlementDueDate = addDaysIsoServer(issuedDate, settlementPeriodDays);
         }
 
+        const mismatchDiagnostics: MoneyMismatchDiagnostic[] = [];
         const hasOpenUnsettled = existingAdvsSnap.docs.some((d) => {
           const a = d.data();
           return (
             a.settlementStatus !== 'Closed' &&
             a.settlementStatus !== 'Settled' &&
-            toPaise(Number(a.outstandingBalance || 0)) > 0
+            readClaimFieldPaise(a, 'outstandingPaise', 'outstandingBalance', mismatchDiagnostics, `advance:${d.id}`) > 0
           );
         });
 
@@ -230,6 +265,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           customerName,
           siteLocation,
           issuedAmount: fromPaise(issuedPaise),
+          issuedPaise,
           issuedDate,
           settlementDueDate,
           settlementPeriodDays,
@@ -237,10 +273,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           unsettledExceptionFlag: hasOpenUnsettled,
           unsettledExceptionReason: hasOpenUnsettled ? unsettledExceptionReason : undefined,
           expensesAdjustedAmount: 0,
+          expensesAdjustedPaise: 0,
           cashReturnedAmount: 0,
+          cashReturnedPaise: 0,
           excessReimbursedAmount: 0,
+          excessReimbursedPaise: 0,
           shortfallDueAmount: 0,
+          shortfallDuePaise: 0,
           outstandingBalance: fromPaise(issuedPaise),
+          outstandingPaise: issuedPaise,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
           settlementStatus: 'Active',
           adjustments: [],
           cashReturns: [],
@@ -251,6 +293,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         });
 
         tx.create(advRef, advanceDoc);
+
+        if (idempRef) {
+          tx.create(idempRef, {
+            key: idempKey,
+            scope: 'adv_issue',
+            action: 'ADVANCE_ISSUED',
+            actorEmployeeId: caller.employeeId,
+            advance: advanceDoc,
+            createdAt: nowIso,
+          });
+        }
 
         appendAuditLogInTx(tx, db, {
           companyId: caller.companyId,
@@ -264,26 +317,37 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           after: {
             employeeId,
             issuedAmount: fromPaise(issuedPaise),
+            issuedPaise,
             outstandingBalance: fromPaise(issuedPaise),
+            outstandingPaise: issuedPaise,
             settlementStatus: 'Active',
+            moneyPrecisionVersion: MONEY_PRECISION_VERSION,
           },
           details: {
             employeeId,
             customerName,
             siteLocation,
             issuedAmount: fromPaise(issuedPaise),
+            issuedPaise,
             issuedDate,
             settlementDueDate,
             settlementPeriodDays,
             unsettledExceptionFlag: hasOpenUnsettled,
             unsettledExceptionReason: hasOpenUnsettled ? unsettledExceptionReason : null,
+            moneyPrecisionVersion: MONEY_PRECISION_VERSION,
+            ...(idempKey ? { idempotencyKey: idempKey } : {}),
+            ...(mismatchDiagnostics.length > 0 ? { moneyMismatchDiagnostics: mismatchDiagnostics } : {}),
           },
         });
 
-        return { advance: advanceDoc };
+        return { advance: advanceDoc, idempotentReplay: false };
       });
 
-      return sendJson(res, 200, { success: true, advance: outcome.advance });
+      return sendJson(res, 200, {
+        success: true,
+        advance: outcome.advance,
+        ...(outcome.idempotentReplay ? { idempotentReplay: true } : {}),
+      });
     } catch (err: any) {
       return sendJson(res, err?.statusCode || 500, {
         error: err?.message || 'Failed to issue advance.',
@@ -347,22 +411,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             )
           : null;
 
-      const issuedPaise = toPaise(Number(adv.issuedAmount || 0));
+      const mismatchDiagnostics: MoneyMismatchDiagnostic[] = [];
+      const advCtx = `advance:${advanceId}`;
+      const issuedPaise = readClaimFieldPaise(adv, 'issuedPaise', 'issuedAmount', mismatchDiagnostics, advCtx);
       const existingAdjustments: any[] = Array.isArray(adv.adjustments) ? [...adv.adjustments] : [];
       const existingCashReturns: any[] = Array.isArray(adv.cashReturns) ? [...adv.cashReturns] : [];
       const existingReimbursements: any[] = Array.isArray(adv.shortfallReimbursements)
         ? [...adv.shortfallReimbursements]
         : [];
       let adjustedPaise = existingAdjustments.reduce(
-        (sum, a) => sum + toPaise(Number(a?.amount || 0)),
+        (sum, a, idx) =>
+          sum + readClaimFieldPaise(a, 'amountPaise', 'amount', mismatchDiagnostics, `${advCtx}:adj:${a?.id || idx}`),
         0
       );
       let cashReturnedPaise = existingCashReturns.reduce(
-        (sum, r) => sum + toPaise(Number(r?.amount || 0)),
+        (sum, r, idx) =>
+          sum + readClaimFieldPaise(r, 'amountPaise', 'amount', mismatchDiagnostics, `${advCtx}:ret:${r?.id || idx}`),
         0
       );
       let excessReimbursedPaise = existingReimbursements.reduce(
-        (sum, r) => sum + toPaise(Number(r?.amount || 0)),
+        (sum, r, idx) =>
+          sum + readClaimFieldPaise(r, 'amountPaise', 'amount', mismatchDiagnostics, `${advCtx}:reimb:${r?.id || idx}`),
         0
       );
 
@@ -446,8 +515,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               return exp;
             }
 
+            const claimPaidPaise = readClaimFieldPaise(
+              claim,
+              'totalPaidPaise',
+              'totalPaid',
+              mismatchDiagnostics,
+              `claim:${claimId}`
+            );
             if (eligibleLocalExpense) {
-              if (toPaise(Number(claim.totalPaid || 0)) > 0 || claim.status === 'Paid' || claim.status === 'Partially Paid') {
+              if (claimPaidPaise > 0 || claim.status === 'Paid' || claim.status === 'Partially Paid') {
                 const err: any = new Error(
                   `Cannot settle personal local expense "${exp.id}" against advance after cash payment has started on claim "${claimId}" (double-settlement prevented).`
                 );
@@ -457,13 +533,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               settledAnyPersonalLocal = true;
             }
 
-            const expPaise = toPaise(
-              Number(
-                exp.approvedAmount !== undefined && exp.approvedAmount !== null
-                  ? exp.approvedAmount
-                  : exp.claimedAmount || 0
-              )
+            const expCtx = `claim:${claimId}:exp:${String(exp?.id || '')}`;
+            const expAppOpt = readOptionalClaimFieldPaise(
+              exp,
+              'approvedPaise',
+              'approvedAmount',
+              mismatchDiagnostics,
+              expCtx
             );
+            const expPaise =
+              expAppOpt !== undefined
+                ? expAppOpt
+                : readClaimFieldPaise(exp, 'claimedPaise', 'claimedAmount', mismatchDiagnostics, expCtx);
             if (expPaise <= 0) return exp;
 
             newlyAddedPaise += expPaise;
@@ -477,6 +558,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               siteLocation: visit.siteLocation,
               category: exp.category,
               amount: fromPaise(expPaise),
+              amountPaise: expPaise,
               description: exp.description || `${visit.customerName} (${exp.category})`,
             });
 
@@ -504,16 +586,29 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         }
 
         if (settledAnyPersonalLocal) {
-          const recomputed = recomputeClaimTotalsPaise(updatedVisits, claim.siteAllowance);
+          const recomputed = recomputeClaimTotalsPaise(
+            updatedVisits,
+            claim.siteAllowance,
+            mismatchDiagnostics
+          );
+          const existingClaimPaidPaise = readClaimFieldPaise(
+            claim,
+            'totalPaidPaise',
+            'totalPaid',
+            mismatchDiagnostics,
+            `claim:${claimId}`
+          );
           const isApprovedState = ['Awaiting Payment', 'Approved', 'Partially Approved'].includes(
             String(claim.status || '')
           );
-          const nextCashApproved = isApprovedState ? fromPaise(recomputed.totalApprovedPaise) : 0;
-          const nextOutstanding = isApprovedState
-            ? fromPaise(Math.max(0, recomputed.totalApprovedPaise - toPaise(Number(claim.totalPaid || 0))))
+          const nextCashApprovedPaise = isApprovedState ? recomputed.totalApprovedPaise : 0;
+          const nextAdvanceApprovedPaise = isApprovedState ? recomputed.advanceApprovedPaise : 0;
+          const nextGrossApprovedPaise = isApprovedState ? recomputed.grossApprovedPaise : 0;
+          const nextOutstandingPaise = isApprovedState
+            ? Math.max(0, recomputed.totalApprovedPaise - existingClaimPaidPaise)
             : 0;
           const nextClaimStatus =
-            claim.status === 'Awaiting Payment' && nextOutstanding === 0
+            claim.status === 'Awaiting Payment' && nextOutstandingPaise === 0
               ? 'Approved'
               : claim.status;
 
@@ -523,11 +618,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               ...claim,
               visits: updatedVisits,
               personalClaimed: fromPaise(recomputed.personalClaimedPaise),
+              personalClaimedPaise: recomputed.personalClaimedPaise,
               advanceClaimed: fromPaise(recomputed.advanceClaimedPaise),
-              totalApproved: nextCashApproved,
-              advanceApproved: fromPaise(recomputed.advanceApprovedPaise),
-              grossApproved: fromPaise(recomputed.grossApprovedPaise),
-              outstandingPayable: nextOutstanding,
+              advanceClaimedPaise: recomputed.advanceClaimedPaise,
+              totalApproved: fromPaise(nextCashApprovedPaise),
+              totalApprovedPaise: nextCashApprovedPaise,
+              advanceApproved: fromPaise(nextAdvanceApprovedPaise),
+              advanceApprovedPaise: nextAdvanceApprovedPaise,
+              grossApproved: fromPaise(nextGrossApprovedPaise),
+              grossApprovedPaise: nextGrossApprovedPaise,
+              totalPaid: fromPaise(existingClaimPaidPaise),
+              totalPaidPaise: existingClaimPaidPaise,
+              outstandingPayable: fromPaise(nextOutstandingPaise),
+              outstandingPayablePaise: nextOutstandingPaise,
+              moneyPrecisionVersion: MONEY_PRECISION_VERSION,
               status: nextClaimStatus,
               updatedAt: nowIso,
             }),
@@ -541,7 +645,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           claimId,
           entriesCount: addedEntries.length,
           adjustedDelta: fromPaise(newlyAddedPaise),
+          adjustedDeltaPaise: newlyAddedPaise,
           totalExpensesAdjusted: fromPaise(adjustedPaise),
+          totalExpensesAdjustedPaise: adjustedPaise,
         };
         claimAuditTarget = {
           claimId,
@@ -553,7 +659,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         const customerName = String(body.customerName || adv.customerName || '').trim().slice(0, 160);
         const siteLocation = String(body.siteLocation || adv.siteLocation || '').trim().slice(0, 160);
         const description = String(body.description || '').trim().slice(0, 300);
-        const amtPaise = toPaise(Number(body.amount));
+        const amtCheck = validateDualMoneyInput(body.amountPaise, body.amount, {
+          allowNegative: false,
+          allowZero: false,
+          maxPaise: MAX_SINGLE_EXPENSE_PAISE,
+          maxDecimalPlaces: 2,
+          fieldName: 'amount',
+          paiseFieldName: 'amountPaise',
+        });
+        if (!amtCheck.ok || !amtCheck.provided || amtCheck.paise === undefined) {
+          const err: any = new Error(
+            !amtCheck.ok ? amtCheck.error : 'Valid positive amount or amountPaise is required.'
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+        const amtPaise = amtCheck.paise;
         const requestKey = body.requestId ? String(body.requestId).trim() : '';
 
         if (!MANUAL_CATEGORY_KEYS.has(category) || category === 'site_allowance') {
@@ -561,7 +682,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           err.statusCode = 400;
           throw err;
         }
-        if (!parseIsoDateParts(date) || amtPaise <= 0 || amtPaise > MAX_SINGLE_EXPENSE_PAISE || description.length < 3) {
+        if (!parseIsoDateParts(date) || description.length < 3) {
           const err: any = new Error('Valid date, positive amount, and description (>= 3 chars) are required.');
           err.statusCode = 400;
           throw err;
@@ -581,6 +702,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           siteLocation,
           category,
           amount: fromPaise(amtPaise),
+          amountPaise: amtPaise,
           description,
         });
         auditAction = 'ADVANCE_MANUAL_EXPENSE_ADJUSTED';
@@ -589,15 +711,37 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           category,
           date,
           amount: fromPaise(amtPaise),
+          amountPaise: amtPaise,
           description,
         };
       } else if (action === 'record_cash_return') {
-        const retPaise = toPaise(Number(body.amount));
+        const retCheck = validateDualMoneyInput(body.amountPaise, body.amount, {
+          allowNegative: false,
+          allowZero: false,
+          maxPaise: MAX_SINGLE_EXPENSE_PAISE,
+          maxDecimalPlaces: 2,
+          fieldName: 'amount',
+          paiseFieldName: 'amountPaise',
+        });
+        if (!retCheck.ok || !retCheck.provided || retCheck.paise === undefined) {
+          const err: any = new Error(
+            !retCheck.ok ? retCheck.error : 'Cash return amount must be greater than ₹0.'
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+        const retPaise = retCheck.paise;
         const returnedDate = String(body.returnedDate || ist.dateStr).trim();
         const mode = String(body.mode || 'Cash').trim() as PaymentMode;
         const referenceNo = String(body.referenceNo || '').trim().slice(0, 80);
         const remarks = String(body.remarks || '').trim().slice(0, 300);
-        const idempotencyKey = body.idempotencyKey ? String(body.idempotencyKey).trim() : '';
+        const idempCheck = extractIdempotencyKey(req, body);
+        if (!idempCheck.ok) {
+          const err: any = new Error(idempCheck.error);
+          err.statusCode = 400;
+          throw err;
+        }
+        const idempotencyKey = idempCheck.key || '';
 
         if (!parseIsoDateParts(returnedDate) || returnedDate > ist.dateStr) {
           const err: any = new Error('Valid returnedDate (YYYY-MM-DD, not in future) is required.');
@@ -622,11 +766,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           err.statusCode = 409;
           throw err;
         }
-        if (retPaise <= 0) {
-          const err: any = new Error('Cash return amount must be greater than ₹0.');
-          err.statusCode = 400;
-          throw err;
-        }
         if (retPaise > beforeBal.outstandingPaise) {
           const err: any = new Error(
             `Over-settlement rejected: cash return ₹${fromPaise(retPaise).toFixed(2)} exceeds remaining advance balance ₹${fromPaise(beforeBal.outstandingPaise).toFixed(2)}.`
@@ -641,6 +780,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           stripUndefinedDeep({
             id: retId,
             amount: fromPaise(retPaise),
+            amountPaise: retPaise,
             returnedDate,
             mode,
             referenceNo: referenceNo || undefined,
@@ -653,17 +793,39 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         auditDetails = {
           retId,
           amount: fromPaise(retPaise),
+          amountPaise: retPaise,
           returnedDate,
           mode,
           referenceNo: referenceNo || null,
         };
       } else if (action === 'reimburse_shortfall') {
-        const payPaise = toPaise(Number(body.amount));
+        const payCheck = validateDualMoneyInput(body.amountPaise, body.amount, {
+          allowNegative: false,
+          allowZero: false,
+          maxPaise: MAX_SINGLE_EXPENSE_PAISE,
+          maxDecimalPlaces: 2,
+          fieldName: 'amount',
+          paiseFieldName: 'amountPaise',
+        });
+        if (!payCheck.ok || !payCheck.provided || payCheck.paise === undefined) {
+          const err: any = new Error(
+            !payCheck.ok ? payCheck.error : 'Reimbursement amount must be greater than ₹0.'
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+        const payPaise = payCheck.paise;
         const reimbursedDate = String(body.reimbursedDate || ist.dateStr).trim();
         const mode = String(body.mode || 'Bank Transfer').trim() as PaymentMode;
         const referenceNo = String(body.referenceNo || '').trim().slice(0, 80);
         const remarks = String(body.remarks || '').trim().slice(0, 300);
-        const idempotencyKey = body.idempotencyKey ? String(body.idempotencyKey).trim() : '';
+        const idempCheck = extractIdempotencyKey(req, body);
+        if (!idempCheck.ok) {
+          const err: any = new Error(idempCheck.error);
+          err.statusCode = 400;
+          throw err;
+        }
+        const idempotencyKey = idempCheck.key || '';
 
         if (!parseIsoDateParts(reimbursedDate) || reimbursedDate > ist.dateStr) {
           const err: any = new Error('Valid reimbursedDate (YYYY-MM-DD, not in future) is required.');
@@ -685,7 +847,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           err.statusCode = 409;
           throw err;
         }
-        if (payPaise <= 0 || payPaise > beforeBal.shortfallDuePaise) {
+        if (payPaise > beforeBal.shortfallDuePaise) {
           const err: any = new Error(
             `Reimbursement amount must be > ₹0 and cannot exceed pending shortfall ₹${fromPaise(beforeBal.shortfallDuePaise).toFixed(2)}.`
           );
@@ -699,6 +861,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           stripUndefinedDeep({
             id: rId,
             amount: fromPaise(payPaise),
+            amountPaise: payPaise,
             reimbursedDate,
             mode,
             referenceNo: referenceNo || undefined,
@@ -711,6 +874,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         auditDetails = {
           rId,
           amount: fromPaise(payPaise),
+          amountPaise: payPaise,
           reimbursedDate,
           mode,
           referenceNo: referenceNo || null,
@@ -779,11 +943,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       const updatedAdvance = stripUndefinedDeep({
         ...adv,
+        issuedAmount: fromPaise(issuedPaise),
+        issuedPaise,
         expensesAdjustedAmount: fromPaise(adjustedPaise),
+        expensesAdjustedPaise: adjustedPaise,
         cashReturnedAmount: fromPaise(cashReturnedPaise),
+        cashReturnedPaise,
         excessReimbursedAmount: fromPaise(excessReimbursedPaise),
+        excessReimbursedPaise,
         shortfallDueAmount: fromPaise(afterBal.shortfallDuePaise),
+        shortfallDuePaise: afterBal.shortfallDuePaise,
         outstandingBalance: fromPaise(afterBal.outstandingPaise),
+        outstandingPaise: afterBal.outstandingPaise,
+        moneyPrecisionVersion: MONEY_PRECISION_VERSION,
         settlementStatus: finalStatus,
         adjustments: existingAdjustments,
         cashReturns: existingCashReturns,
@@ -826,20 +998,29 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         ipAddress: getClientIp(req),
         before: {
           outstandingBalance: fromPaise(beforeBal.outstandingPaise),
+          outstandingPaise: beforeBal.outstandingPaise,
           shortfallDueAmount: fromPaise(beforeBal.shortfallDuePaise),
+          shortfallDuePaise: beforeBal.shortfallDuePaise,
           settlementStatus: adv.settlementStatus,
         },
         after: {
           outstandingBalance: fromPaise(afterBal.outstandingPaise),
+          outstandingPaise: afterBal.outstandingPaise,
           shortfallDueAmount: fromPaise(afterBal.shortfallDuePaise),
+          shortfallDuePaise: afterBal.shortfallDuePaise,
           settlementStatus: finalStatus,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
         },
         details: {
           employeeId: adv.employeeId,
           previousOutstanding: fromPaise(beforeBal.outstandingPaise),
+          previousOutstandingPaise: beforeBal.outstandingPaise,
           newOutstanding: fromPaise(afterBal.outstandingPaise),
+          newOutstandingPaise: afterBal.outstandingPaise,
           newStatus: finalStatus,
+          moneyPrecisionVersion: MONEY_PRECISION_VERSION,
           ...auditDetails,
+          ...(mismatchDiagnostics.length > 0 ? { moneyMismatchDiagnostics: mismatchDiagnostics } : {}),
         },
       });
 
