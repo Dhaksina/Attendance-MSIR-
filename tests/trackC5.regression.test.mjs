@@ -496,11 +496,13 @@ test('Track C5 Unit 2: Role-based isolation, filters & accurate dashboard KPIs',
 });
 
 test('Track C5 Unit 3: Manager mobile navigation exposes Team Claims & My Claims and temporary checklist removed', () => {
+  const navConfigSrc = fs.readFileSync('src/config/navigation.ts', 'utf8');
   const mobileNavSrc = fs.readFileSync('src/components/navigation/MobileNav.tsx', 'utf8');
-  assert.equal(mobileNavSrc.includes("'manager-claims'"), true);
-  assert.equal(mobileNavSrc.includes("'claims'"), true);
-  assert.equal(mobileNavSrc.includes('Team Claims'), true);
-  assert.equal(mobileNavSrc.includes('My Claims'), true);
+  assert.equal(mobileNavSrc.includes('getRoleMobileBarItems'), true);
+  assert.equal(navConfigSrc.includes("'manager-claims'"), true);
+  assert.equal(navConfigSrc.includes("'claims'"), true);
+  assert.equal(navConfigSrc.includes('Team Claims'), true);
+  assert.equal(navConfigSrc.includes('My Claims'), true);
 
   const portalSrc = fs.readFileSync('src/pages/ClaimsPortalPage.tsx', 'utf8');
   assert.equal(portalSrc.includes('Claims Module Integration Status'), false);

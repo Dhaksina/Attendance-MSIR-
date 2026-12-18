@@ -32,6 +32,7 @@ import { downloadSubscriptionInvoicePdf } from '../utils/invoicePdf';
 import { readFileAsBase64 } from '../utils/brandingValidation';
 import { useAuth } from '../context/AuthContext';
 import { BrandLogo } from '../components/common/BrandLogo';
+import { StateBanner, StatusBadge } from '../components/ui';
 
 interface CompanyBillingPageProps {
   restrictedMode?: boolean;
@@ -263,24 +264,129 @@ export const CompanyBillingPage: React.FC<CompanyBillingPageProps> = ({ restrict
         </div>
       </div>
 
-      {overview?.restrictedBillingOnly && (
-        <div className="p-4 rounded-2xl border border-amber-300 bg-amber-50 text-amber-900 flex items-start gap-3">
-          <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-amber-700" />
-          <div className="text-xs space-y-1">
-            <p className="font-black text-sm">
-              {overview.companyStatus === 'Expired'
-                ? 'Onboarding Payment Deadline Expired — Restricted Billing Access'
-                : 'Account Pending Initial Payment Verification — Restricted Billing Access'}
-            </p>
-            <p>
-              Operational HRMS features and employee/manager logins remain disabled until your onboarding invoice is paid and verified by AtomSI Super Admin.
-              {overview.companyStatus === 'Expired'
-                ? ' Please contact AtomSI support to reissue your onboarding invoice.'
-                : ' Download your invoice below and submit full payment proof.'}
-            </p>
+      {overview?.restrictedBillingOnly && (() => {
+        const initialInv =
+          overview.invoices.find((i) => i.invoiceType === 'Initial' && i.status !== 'Superseded') ||
+          overview.invoices[0] ||
+          null;
+        const isExpired = overview.companyStatus === 'Expired' || sub?.status === 'Expired';
+        const isVerifying =
+          sub?.status === 'Payment Verification Pending' ||
+          initialInv?.status === 'Payment Verification Pending';
+        const rejection = initialInv?.paymentRejection || null;
+        const step1Done = Boolean(initialInv);
+        const step2Done = isVerifying;
+        const step3Done = overview.companyStatus === 'Active';
+
+        const steps = [
+          {
+            num: 1,
+            title: 'Invoice Issued',
+            detail: initialInv ? `${initialInv.invoiceNumber} • Due ${initialInv.dueDate}` : 'Awaiting onboarding invoice',
+            done: step1Done,
+            active: !step1Done,
+          },
+          {
+            num: 2,
+            title: 'Payment Proof Submitted',
+            detail: isVerifying
+              ? 'Submitted — under Super Admin verification'
+              : rejection
+              ? `Rejected — resubmit by ${rejection.resubmitDeadline}`
+              : isExpired
+              ? 'Onboarding deadline expired'
+              : 'Submit full payment proof below',
+            done: step2Done,
+            active: step1Done && !step2Done,
+          },
+          {
+            num: 3,
+            title: 'Verified & Active',
+            detail: step3Done ? 'Full HRMS access unlocked' : 'Activates automatically on approval',
+            done: step3Done,
+            active: step2Done && !step3Done,
+          },
+        ];
+
+        return (
+          <div className="space-y-4">
+            {/* Onboarding Progress Stepper */}
+            <section
+              aria-label="Onboarding activation progress"
+              className="bg-white rounded-[12px] border border-[#E2E8F0] p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                <div>
+                  <h3 className="text-[15px] font-semibold text-[#0F172A]">Account Activation Progress</h3>
+                  <p className="text-xs text-[#5B6B7F] mt-0.5">
+                    Complete full invoice payment verification to unlock employee &amp; manager HRMS access.
+                  </p>
+                </div>
+                <StatusBadge
+                  label={isExpired ? 'Expired' : isVerifying ? 'Payment Verification Pending' : 'Pending Payment'}
+                  tone={isExpired ? 'danger' : isVerifying ? 'info' : 'warning'}
+                />
+              </div>
+              <ol className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {steps.map((st) => (
+                  <li
+                    key={st.num}
+                    className={`rounded-[10px] border p-3.5 flex items-start gap-3 ${
+                      st.done
+                        ? 'bg-[#ECFDF5] border-[#A7F3D0]'
+                        : st.active
+                        ? 'bg-[#EFF6FF] border-[#BFDBFE]'
+                        : 'bg-[#F6F8FB] border-[#E2E8F0]'
+                    }`}
+                  >
+                    <span
+                      className={`w-6 h-6 rounded-full text-xs font-bold flex items-center justify-center shrink-0 mt-0.5 ${
+                        st.done
+                          ? 'bg-[#047857] text-white'
+                          : st.active
+                          ? 'bg-[#0F2D52] text-white'
+                          : 'bg-[#CBD5E1] text-[#334155]'
+                      }`}
+                    >
+                      {st.done ? '✓' : st.num}
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-[13px] font-semibold text-[#0F172A]">{st.title}</p>
+                      <p className="text-xs text-[#475569] mt-0.5 leading-snug">{st.detail}</p>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </section>
+
+            <StateBanner
+              variant={isExpired ? 'error' : isVerifying ? 'info' : 'warning'}
+              title={
+                isExpired
+                  ? 'Onboarding Payment Deadline Expired — Restricted Billing Access'
+                  : isVerifying
+                  ? 'Payment Proof Under Verification — Restricted Billing Access'
+                  : 'Account Pending Initial Payment Verification — Restricted Billing Access'
+              }
+              message={
+                isExpired
+                  ? 'Operational HRMS features and employee/manager logins remain disabled because the 7-day onboarding deadline passed. Contact your AtomSI platform billing administrator to reissue your onboarding invoice.'
+                  : isVerifying
+                  ? 'Your payment proof has been received and is awaiting Super Admin verification. Full operational HRMS access will activate automatically once approved.'
+                  : 'Operational HRMS features and employee/manager logins remain disabled until your onboarding invoice is paid in full and verified by AtomSI Super Admin. Download your invoice below and submit payment proof.'
+              }
+            />
+
+            {rejection && !isVerifying && (
+              <StateBanner
+                variant="error"
+                title="Previous Payment Proof Rejected — Action Required"
+                message={`Reason: ${rejection.reason}. Please submit a valid full payment proof by ${rejection.resubmitDeadline}.`}
+              />
+            )}
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {sub?.manualOverride?.active && (
         <div className="p-3.5 rounded-2xl border border-blue-200 bg-blue-50 text-blue-900 text-xs font-medium flex items-center gap-2">
@@ -329,31 +435,36 @@ export const CompanyBillingPage: React.FC<CompanyBillingPageProps> = ({ restrict
               </div>
               {sub ? (
                 <>
-                  <p className="text-lg font-black text-[#123B66]">
-                    {TIER_LABELS[sub.packageTier] || sub.packageTier}
+                  <p className="text-lg font-black text-[#0F2D52]">
+                    {TIER_LABELS[sub.planTier || sub.packageTier] || sub.planTier || sub.packageTier}
                   </p>
-                  <p className="text-xs font-bold text-[#1E88E5]">
+                  <p className="text-xs font-semibold text-[#1D4ED8]">
                     {sub.edition === 'standard_plus_claims' ? 'Standard + Claims' : 'Standard'} •{' '}
                     {sub.billingCycle === 'annual' ? 'Annual (10% off)' : 'Monthly'}
                   </p>
-                  <div className="pt-2 border-t border-slate-100 text-xs text-[#475467] space-y-0.5">
+                  <div className="pt-2 border-t border-[#E2E8F0] text-xs text-[#475569] space-y-0.5">
                     <p>
                       Contracted Base:{' '}
-                      <strong className="text-[#123B66]">
-                        {formatPaiseAsINR(Number(sub.monthlyPricePaise || 0))}/mo
+                      <strong className="text-[#0F172A] tabular-nums">
+                        {formatPaiseAsINR(Number(sub.contractedMonthlyPricePaise ?? sub.monthlyPricePaise ?? 0))}/mo
                       </strong>
                     </p>
                     {sub.currentPeriodEnd && (
                       <p>
                         Next Renewal / Period End:{' '}
-                        <strong className="text-[#123B66]">{sub.currentPeriodEnd}</strong>
+                        <strong className="text-[#0F172A] tabular-nums">{sub.currentPeriodEnd}</strong>
                       </p>
                     )}
-                    {sub.pendingRenewalChange && (
-                      <p className="text-amber-700 font-bold">
-                        Scheduled Next Renewal: {TIER_LABELS[sub.pendingRenewalChange.packageTier] || sub.pendingRenewalChange.packageTier} ({formatPaiseAsINR(Number(sub.pendingRenewalChange.monthlyPricePaise || 0))}/mo)
-                      </p>
-                    )}
+                    {(sub.pendingDowngrade || sub.pendingRenewalChange) && (() => {
+                      const pending = sub.pendingDowngrade || sub.pendingRenewalChange;
+                      const pTier = pending.targetTier || pending.packageTier;
+                      const pPrice = pending.targetMonthlyPricePaise ?? pending.monthlyPricePaise ?? 0;
+                      return (
+                        <p className="text-[#92400E] font-semibold">
+                          Scheduled Next Renewal: {TIER_LABELS[pTier] || pTier} ({formatPaiseAsINR(Number(pPrice))}/mo)
+                        </p>
+                      );
+                    })()}
                   </div>
                 </>
               ) : (
@@ -435,21 +546,34 @@ export const CompanyBillingPage: React.FC<CompanyBillingPageProps> = ({ restrict
             </div>
           </div>
 
-          {/* Supplier Payment Instructions */}
-          {overview.supplierSummary && (overview.supplierSummary.bankDetails || overview.supplierSummary.upiId) && (
-            <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 text-xs text-[#344054] space-y-1">
-              <p className="font-black text-[#123B66] uppercase tracking-wider text-[11px]">
-                Payment Instructions ({overview.supplierSummary.brandName || 'AtomSI'} — Full Invoice Payment Only)
-              </p>
-              {overview.supplierSummary.bankDetails && <p><strong>Bank:</strong> {overview.supplierSummary.bankDetails}</p>}
-              {overview.supplierSummary.upiId && <p><strong>UPI ID:</strong> {overview.supplierSummary.upiId}</p>}
-              {(overview.supplierSummary.email || overview.supplierSummary.phone) && (
-                <p>
-                  <strong>Billing Support:</strong> {overview.supplierSummary.email} {overview.supplierSummary.phone ? `• ${overview.supplierSummary.phone}` : ''}
+          {/* Supplier Payment Instructions & Verified Support Contact (only when configured) */}
+          {overview.supplierSummary &&
+            (overview.supplierSummary.bankDetails ||
+              overview.supplierSummary.upiId ||
+              overview.supplierSummary.email ||
+              overview.supplierSummary.phone) && (
+              <div className="bg-white border border-[#E2E8F0] rounded-[12px] p-4 text-xs text-[#475569] space-y-1.5">
+                <p className="font-semibold text-[#0F2D52] uppercase tracking-[0.04em] text-[11px]">
+                  Payment Instructions &amp; Billing Support ({overview.supplierSummary.brandName || 'AtomSI'} — Full Invoice Payment Only)
                 </p>
-              )}
-            </div>
-          )}
+                {overview.supplierSummary.bankDetails && (
+                  <p>
+                    <strong className="text-[#0F172A]">Bank:</strong> {overview.supplierSummary.bankDetails}
+                  </p>
+                )}
+                {overview.supplierSummary.upiId && (
+                  <p>
+                    <strong className="text-[#0F172A]">UPI ID:</strong> {overview.supplierSummary.upiId}
+                  </p>
+                )}
+                {(overview.supplierSummary.email || overview.supplierSummary.phone) && (
+                  <p>
+                    <strong className="text-[#0F172A]">Billing Support:</strong>{' '}
+                    {[overview.supplierSummary.email, overview.supplierSummary.phone].filter(Boolean).join(' • ')}
+                  </p>
+                )}
+              </div>
+            )}
 
           {/* Invoices & Payment History */}
           <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
@@ -823,22 +947,31 @@ export const CompanyBillingPage: React.FC<CompanyBillingPageProps> = ({ restrict
 
   if (restrictedMode) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC]">
-        <header className="bg-white border-b border-slate-200 px-6 py-3 flex items-center justify-between">
-          <BrandLogo
-            logoUrl={companyBranding?.logoUrl}
-            companyName={companyBranding?.displayName || overview?.companyName || 'AtomSI'}
-            variant="compact"
-          />
+      <div className="min-h-screen bg-[#F6F8FB]">
+        <header className="sticky top-0 z-20 h-14 bg-white/95 backdrop-blur-md border-b border-[#E2E8F0] px-4 sm:px-6 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <BrandLogo
+              logoUrl={companyBranding?.logoUrl}
+              companyName={companyBranding?.displayName || overview?.companyName || 'AtomSI'}
+              variant="compact"
+            />
+            <span className="hidden sm:inline-flex">
+              <StatusBadge
+                label={overview?.companyStatus === 'Expired' ? 'Onboarding Expired' : 'Restricted Billing Access'}
+                tone={overview?.companyStatus === 'Expired' ? 'danger' : 'warning'}
+              />
+            </span>
+          </div>
           <button
             type="button"
             onClick={() => void logout()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-[#475467] hover:bg-slate-50"
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[8px] border border-[#CBD5E1] bg-white text-xs font-semibold text-[#0F172A] hover:bg-[#F1F5F9] transition-colors shrink-0"
           >
-            <LogOut className="w-3.5 h-3.5" /> Sign Out
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Sign Out</span>
           </button>
         </header>
-        <main className="max-w-5xl mx-auto p-6">{content}</main>
+        <main className="max-w-5xl mx-auto px-4 sm:px-6 py-6">{content}</main>
       </div>
     );
   }

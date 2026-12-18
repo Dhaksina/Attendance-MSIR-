@@ -28,6 +28,7 @@ import {
   getCompOffCreditPaidPaise,
   getCompOffPayoutAmountsPaise,
 } from '../utils/compOffHelpers';
+import { PageHeader, StateBanner } from '../components/ui';
 import { formatPaiseAsINR } from '../utils/moneyEngine';
 
 const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -214,55 +215,40 @@ export const LeaveManagementPage: React.FC = () => {
   );
 
   return (
-    <div className="space-y-6 sm:space-y-8 animate-fade-in pb-12">
+    <div className="space-y-5 animate-fade-in pb-12">
       {/* Top Header */}
-      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <span className="text-xs font-bold uppercase tracking-wider text-[#3D78C5] bg-[#EAF2FB] px-2.5 py-0.5 rounded-full">
-            Time-Off Portal
-          </span>
-          <h2 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight mt-1.5">
-            Leave Management
-          </h2>
-          <p className="text-xs sm:text-sm text-[#667085] mt-1 leading-relaxed">
-            Monitor accrued paid leave balances, apply for time off, and track managerial approvals.
-          </p>
-        </div>
-
-        <button
-          onClick={() => {
-            setSubmitError(null);
-            setIsModalOpen(true);
-          }}
-          className="px-5 py-3 rounded-2xl font-extrabold text-xs sm:text-sm text-white bg-[#3D78C5] hover:bg-[#2c65af] shadow-soft-md hover:shadow-soft-lg transition-all flex items-center justify-center gap-2"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Apply Leave</span>
-        </button>
-      </div>
-
-      {pageError && (
-        <div className="p-3.5 bg-red-50 border border-red-200 rounded-2xl flex items-center justify-between gap-3 text-xs text-red-700">
-          <div className="flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-            <span className="font-semibold">{pageError}</span>
-          </div>
+      <PageHeader
+        title="Leave Management"
+        subtitle="Monitor accrued paid leave balances, apply for time off, and track managerial approvals."
+        actions={
           <button
             type="button"
-            onClick={() => setPageError(null)}
-            className="p-1 rounded-lg hover:bg-red-100 text-red-700"
+            onClick={() => {
+              setSubmitError(null);
+              setIsModalOpen(true);
+            }}
+            className="min-h-[44px] px-4 py-2 rounded-[8px] font-semibold text-xs text-white bg-[#0F2D52] hover:bg-[#163F73] transition-colors inline-flex items-center justify-center gap-2"
           >
-            <X className="w-4 h-4" />
+            <Plus className="w-4 h-4" />
+            <span>Apply Leave</span>
           </button>
-        </div>
+        }
+      />
+
+      {pageError && (
+        <StateBanner
+          variant="error"
+          message={pageError}
+          onDismiss={() => setPageError(null)}
+        />
       )}
 
-      {/* Leave Balance Cards (Casual 8, Sick 5, Earned 12) */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-6">
+      {/* Leave Balance Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         {leaveBalances.map((bal) => (
           <div
             key={bal.type}
-            className="bg-white rounded-3xl p-6 border border-[#E4EAF1] shadow-soft-xs relative overflow-hidden flex flex-col justify-between"
+            className="bg-white rounded-[12px] p-5 border border-[#E2E8F0] relative overflow-hidden flex flex-col justify-between"
           >
             {/* Ambient accent stripe */}
             <div

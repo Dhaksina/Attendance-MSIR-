@@ -27,7 +27,9 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { PageHeader, StatCard, StateBanner, UserAvatar } from '../components/ui';
 import { useAttendance } from '../context/AttendanceContext';
+import { useClaims } from '../context/ClaimsContext';
 import { PageId, LeaveRequest, RegularizationRequest, EmployeeDirectoryItem } from '../types';
 import {
   isEmployeeAssignedToManager,
@@ -41,9 +43,12 @@ import { computeEmployeeMonthCalendar } from '../utils/employeeCalendarData';
 import { DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
 import {
   DEFAULT_WEEKLY_OFF_DAYS,
+  formatIstDisplayDate,
+  getCompanyDateString,
   getIstDateString,
   getIstNow,
   getWeekdayFromIso,
+  IST_TIMEZONE,
   normalizeToIsoDateString,
 } from '../utils/dateUtils';
 import {
@@ -83,16 +88,21 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
     rejectSundayCompOff,
     getEmployeeLeaveBalances,
   } = useAttendance();
+  const { claimsEnabled, claims } = useClaims();
 
   // Active Manager ID (immutable)
   const currentManagerId = user?.employeeId || '';
   const currentManagerName = user?.name || 'Manager';
+  const companyTz = attendanceCalendarPolicy?.timezone || IST_TIMEZONE;
+  const todayDisplayDate = formatIstDisplayDate(getCompanyDateString(companyTz));
 
   // Navigation tab within Manager Dashboard
   const [activeTab, setActiveTab] = useState<'overview' | 'approvals' | 'attendance'>(initialTab || 'overview');
+  const didAutoSelectTabRef = React.useRef(Boolean(initialTab));
 
   React.useEffect(() => {
     if (initialTab) {
+      didAutoSelectTabRef.current = true;
       setActiveTab(initialTab);
     }
   }, [initialTab]);
@@ -201,6 +211,8 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
     return st === 'Present' || st === 'Half Day';
   }).length;
   const absentTodayCount = assignedEmployees.filter((e) => getTodayStatusForEmp(e) === 'Absent').length;
+  const unmarkedTodayCount = assignedEmployees.filter((e) => getTodayStatusForEmp(e) === 'Not Marked').length;
+  const absentOrUnmarkedCount = absentTodayCount + unmarkedTodayCount;
   const lateArrivalsCount = assignedEmployees.filter((e) => {
     const st = getTodayStatusForEmp(e);
     return st === 'Half Day';
@@ -288,8 +300,44 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   }, [sundayApprovalHistory, requestTypeFilter, statusFilter, searchQuery]);
 
   const pendingSundaysCount = pendingSundayApprovals.length;
+  const pendingClaimsCount = useMemo(() => {
+    if (!claimsEnabled) return 0;
+    return claims.filter(
+      (c) =>
+        c.status === 'Submitted' &&
+        c.employeeId &&
+        assignedEmployeeIds.has(c.employeeId.toLowerCase())
+    ).length;
+  }, [claimsEnabled, claims, assignedEmployeeIds]);
   const totalPendingActionCount =
     pendingLeavesCount + pendingPermissionsCount + pendingRegularizationsCount + pendingSundaysCount;
+  const totalPendingWithClaims = totalPendingActionCount + pendingClaimsCount;
+
+  // Smart default: if pending approvals exist and no explicit initialTab was requested, open Approvals first
+  React.useEffect(() => {
+    if (didAutoSelectTabRef.current) return;
+    if (totalPendingActionCount > 0) {
+      didAutoSelectTabRef.current = true;
+      setActiveTab('approvals');
+    }
+  }, [totalPendingActionCount]);
+
+  const pendingBreakdownText = useMemo(() => {
+    const parts: string[] = [];
+    if (pendingLeavesCount > 0) parts.push(`${pendingLeavesCount} Leave`);
+    if (pendingPermissionsCount > 0) parts.push(`${pendingPermissionsCount} Perm`);
+    if (pendingRegularizationsCount > 0) parts.push(`${pendingRegularizationsCount} Reg`);
+    if (pendingSundaysCount > 0) parts.push(`${pendingSundaysCount} Comp-Off`);
+    if (claimsEnabled && pendingClaimsCount > 0) parts.push(`${pendingClaimsCount} Claims`);
+    return parts.length > 0 ? parts.join(' · ') : 'All caught up';
+  }, [
+    pendingLeavesCount,
+    pendingPermissionsCount,
+    pendingRegularizationsCount,
+    pendingSundaysCount,
+    claimsEnabled,
+    pendingClaimsCount,
+  ]);
 
   // Unified Request Processing List
   const unifiedRequests = useMemo(() => {
@@ -506,227 +554,171 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   };
 
   return (
-    <div className="space-y-6 sm:space-y-8 animate-fade-in pb-16">
+    <div className="space-y-5 animate-fade-in pb-16">
       {feedbackBanner && (
-        <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 p-3.5 rounded-2xl flex items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span className="font-bold">{feedbackBanner}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setFeedbackBanner(null)}
-            className="p-1 rounded-lg hover:bg-emerald-100 text-emerald-700"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+        <StateBanner
+          variant="success"
+          message={feedbackBanner}
+          onDismiss={() => setFeedbackBanner(null)}
+        />
       )}
 
-      {/* 1. Header & Manager Role Identity */}
-      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-white bg-[#123B66] px-2.5 py-0.5 rounded-full flex items-center gap-1">
-              <Shield className="w-3.5 h-3.5 text-[#F5C542]" />
-              Reporting Manager Portal
-            </span>
-            <span className="text-xs font-bold text-[#3D78C5] bg-[#EAF2FB] px-2.5 py-0.5 rounded-full border border-[#3D78C5]/20">
-              Department Oversight
-            </span>
+      {/* 1. Compact Enterprise PageHeader */}
+      <PageHeader
+        title="Manager Overview"
+        subtitle={`${todayDisplayDate} · ${currentManagerName} · ${totalAssignedCount} assigned team member${
+          totalAssignedCount === 1 ? '' : 's'
+        }`}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                didAutoSelectTabRef.current = true;
+                setActiveTab('approvals');
+              }}
+              className="min-h-[44px] px-4 py-2 rounded-[8px] bg-[#0F2D52] hover:bg-[#163F73] text-white text-xs font-semibold inline-flex items-center gap-2 transition-colors"
+            >
+              <FileCheck2 className="w-4 h-4" />
+              <span>Approvals Hub</span>
+              {totalPendingActionCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-[#EF4444] text-white font-bold tabular-nums">
+                  {totalPendingActionCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                didAutoSelectTabRef.current = true;
+                setSelectedCalendarEmployee(null);
+                setActiveTab('attendance');
+              }}
+              className="min-h-[44px] px-3.5 py-2 rounded-[8px] border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] text-[#0F172A] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Calendar className="w-4 h-4 text-[#0F2D52]" />
+              <span>Team Attendance</span>
+            </button>
+            {claimsEnabled && onNavigate && (
+              <button
+                type="button"
+                onClick={() => onNavigate('claims')}
+                className="min-h-[44px] px-3.5 py-2 rounded-[8px] border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] text-[#0F172A] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+              >
+                <span>Team Claims</span>
+                {pendingClaimsCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-[#1D4ED8] text-white font-bold tabular-nums">
+                    {pendingClaimsCount}
+                  </span>
+                )}
+              </button>
+            )}
           </div>
-          <h1 className="text-2xl sm:text-3xl font-black text-[#172033] tracking-tight mt-1.5 flex items-center gap-2">
-            <span>Welcome, {currentManagerName}</span>
-          </h1>
-          <p className="text-xs sm:text-sm text-[#667085] mt-1 max-w-2xl">
-            Monitor real-time attendance, review time-off applications, and process regularization claims for your{' '}
-            <strong className="text-[#123B66] font-bold">{totalAssignedCount} assigned team members</strong>.
-          </p>
-        </div>
+        }
+      />
 
-        {/* Manager Action Strip */}
+      {/* 2. Compact Personal Attendance Punch Bar (~72-100px desktop height) */}
+      <AttendanceCard variant="compact" />
+
+      {/* 3. Four Balanced KPI Cards (2-col mobile/tablet, 4-col desktop) */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <StatCard
+          label="Assigned Team"
+          value={totalAssignedCount}
+          meta="Direct reports"
+          icon={<Users className="w-4 h-4" />}
+          tone="info"
+        />
+        <StatCard
+          label="Present Today"
+          value={presentTodayCount}
+          meta={lateArrivalsCount > 0 ? `${lateArrivalsCount} half-day / late` : 'Active on shift'}
+          icon={<CheckCircle2 className="w-4 h-4" />}
+          tone="success"
+        />
+        <StatCard
+          label="Absent / Unmarked"
+          value={absentOrUnmarkedCount}
+          meta={`${absentTodayCount} absent · ${unmarkedTodayCount} unmarked`}
+          icon={<XCircle className="w-4 h-4" />}
+          tone={absentTodayCount > 0 ? 'danger' : unmarkedTodayCount > 0 ? 'warning' : 'neutral'}
+        />
+        <StatCard
+          label="Pending Approvals"
+          value={totalPendingWithClaims}
+          meta={pendingBreakdownText}
+          icon={<FileCheck2 className="w-4 h-4" />}
+          tone={totalPendingWithClaims > 0 ? 'warning' : 'neutral'}
+        />
+      </div>
+
+      {/* 4. Primary Workspace Tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-3">
         <div className="flex flex-wrap items-center gap-2">
           <button
-            onClick={() => setActiveTab('approvals')}
-            className={`px-4 py-2 rounded-2xl text-xs font-bold flex items-center gap-2 shadow-soft-xs transition-colors ${
+            type="button"
+            onClick={() => {
+              didAutoSelectTabRef.current = true;
+              setActiveTab('approvals');
+            }}
+            className={`min-h-[44px] px-4 py-2 rounded-[8px] text-xs font-semibold transition-colors inline-flex items-center gap-2 ${
               activeTab === 'approvals'
-                ? 'bg-[#123B66] text-white'
-                : 'bg-[#F8FAFC] text-[#123B66] hover:bg-[#EAF2FB] border border-[#E4EAF1]'
+                ? 'bg-[#0F2D52] text-white'
+                : 'bg-white border border-[#E2E8F0] text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
             }`}
           >
-            <FileCheck2 className="w-4 h-4 text-[#3D78C5]" />
-            <span>Approvals Hub</span>
+            <FileCheck2 className="w-4 h-4" />
+            <span>Pending Approvals</span>
             {totalPendingActionCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-[#EF4444] text-white font-black animate-pulse">
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums bg-[#EF4444] text-white">
                 {totalPendingActionCount}
               </span>
             )}
           </button>
 
           <button
+            type="button"
             onClick={() => {
-              setSelectedCalendarEmployee(null);
+              didAutoSelectTabRef.current = true;
               setActiveTab('attendance');
             }}
-            className={`px-3.5 py-2 rounded-2xl text-xs font-bold flex items-center gap-1.5 transition-colors ${
+            className={`min-h-[44px] px-4 py-2 rounded-[8px] text-xs font-semibold transition-colors inline-flex items-center gap-2 ${
               activeTab === 'attendance'
-                ? 'bg-[#123B66] text-white shadow-soft-xs'
-                : 'bg-[#F8FAFC] border border-[#E4EAF1] hover:bg-[#EAF2FB] text-[#123B66]'
+                ? 'bg-[#0F2D52] text-white'
+                : 'bg-white border border-[#E2E8F0] text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
             }`}
           >
-            <Calendar className={`w-4 h-4 ${activeTab === 'attendance' ? 'text-[#F5C542]' : 'text-[#3D78C5]'}`} />
-            <span>Team Attendance View</span>
+            <Clock className="w-4 h-4" />
+            <span>Team Attendance</span>
           </button>
 
-          <div className="px-3 py-2 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs font-medium text-[#172033] flex items-center gap-1.5">
-            <UserCheck className="w-4 h-4 text-[#3D78C5]" />
-            <span>Assigned Team: <strong>{totalAssignedCount} Staff</strong></span>
-          </div>
-        </div>
-      </div>
-
-      {/* 2. Manager Self Attendance Punch Card (Requirement: Manager will also put attendance) */}
-      <div className="space-y-2">
-        <div className="flex items-center justify-between px-1">
-          <div className="flex items-center gap-2">
-            <Clock className="w-4 h-4 text-[#3D78C5]" />
-            <h3 className="text-xs font-extrabold text-[#172033] uppercase tracking-wider">
-              My Manager Attendance & Daily Shift Punch
-            </h3>
-            <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-              Self Service
-            </span>
-          </div>
-          {onNavigate && (
-            <button
-              onClick={() => onNavigate('attendance')}
-              className="text-xs font-bold text-[#3D78C5] hover:underline flex items-center gap-1"
-            >
-              Detailed Attendance & History
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-        <AttendanceCard />
-      </div>
-
-      {/* 3. Seven Summary Cards (Requirement 1) */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
-        {/* Card 1: Total Assigned */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-[#3D78C5] transition-all">
-          <div className="flex items-center justify-between text-[#667085]">
-            <span className="text-[10px] uppercase font-bold tracking-wider">Assigned Team</span>
-            <Users className="w-4 h-4 text-[#3D78C5]" />
-          </div>
-          <p className="text-2xl font-black text-[#172033] mt-2 font-mono">{totalAssignedCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">Direct Reports</span>
-        </div>
-
-        {/* Card 2: Present Today */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-emerald-400 transition-all">
-          <div className="flex items-center justify-between text-emerald-600">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#667085]">Present Today</span>
-            <CheckCircle2 className="w-4 h-4" />
-          </div>
-          <p className="text-2xl font-black text-emerald-600 mt-2 font-mono">{presentTodayCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">Active on Shift</span>
-        </div>
-
-        {/* Card 3: Absent Today */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-red-400 transition-all">
-          <div className="flex items-center justify-between text-red-500">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#667085]">Absent Today</span>
-            <XCircle className="w-4 h-4" />
-          </div>
-          <p className="text-2xl font-black text-red-600 mt-2 font-mono">{absentTodayCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">Unchecked / Absent</span>
-        </div>
-
-        {/* Card 4: Late Arrivals */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-orange-400 transition-all">
-          <div className="flex items-center justify-between text-orange-500">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#667085]">Late Arrivals</span>
-            <Clock className="w-4 h-4" />
-          </div>
-          <p className="text-2xl font-black text-orange-600 mt-2 font-mono">{lateArrivalsCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">Post-Shift Window</span>
-        </div>
-
-        {/* Card 5: Pending Leaves */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-[#3D78C5] transition-all">
-          <div className="flex items-center justify-between text-[#3D78C5]">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#667085]">Pending Leaves</span>
-            <CalendarDays className="w-4 h-4" />
-          </div>
-          <p className="text-2xl font-black text-[#123B66] mt-2 font-mono">{pendingLeavesCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">Time-off Claims</span>
-        </div>
-
-        {/* Card 6: Pending Permissions */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-amber-400 transition-all">
-          <div className="flex items-center justify-between text-amber-600">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#667085]">Permissions</span>
-            <Timer className="w-4 h-4" />
-          </div>
-          <p className="text-2xl font-black text-amber-700 mt-2 font-mono">{pendingPermissionsCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">1-2 Hr Short Exits</span>
-        </div>
-
-        {/* Card 7: Pending Regularizations */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-purple-400 transition-all">
-          <div className="flex items-center justify-between text-purple-600">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#667085]">Regularizations</span>
-            <FileCheck2 className="w-4 h-4" />
-          </div>
-          <p className="text-2xl font-black text-purple-700 mt-2 font-mono">{pendingRegularizationsCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">Missed / Late Punches</span>
-        </div>
-      </div>
-
-      {/* 3. Navigation View Switcher */}
-      <div className="flex items-center justify-between border-b border-[#E4EAF1] pb-3">
-        <div className="flex items-center gap-2">
           <button
-            onClick={() => setActiveTab('overview')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
+            type="button"
+            onClick={() => {
+              didAutoSelectTabRef.current = true;
+              setActiveTab('overview');
+            }}
+            className={`min-h-[44px] px-4 py-2 rounded-[8px] text-xs font-semibold transition-colors inline-flex items-center gap-2 ${
               activeTab === 'overview'
-                ? 'bg-[#123B66] text-white shadow-soft-xs'
-                : 'text-[#667085] hover:bg-[#EAF2FB] hover:text-[#123B66]'
+                ? 'bg-[#0F2D52] text-white'
+                : 'bg-white border border-[#E2E8F0] text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
             }`}
           >
             <Layers className="w-4 h-4" />
-            <span>Dashboard Overview</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('approvals')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
-              activeTab === 'approvals'
-                ? 'bg-[#123B66] text-white shadow-soft-xs'
-                : 'text-[#667085] hover:bg-[#EAF2FB] hover:text-[#123B66]'
-            }`}
-          >
-            <FileCheck2 className="w-4 h-4" />
-            <span>Team Requests & Approvals</span>
-            {totalPendingActionCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-[#EF4444] text-white font-black animate-pulse">
-                {totalPendingActionCount}
-              </span>
-            )}
-          </button>
-
-          <button
-            onClick={() => setActiveTab('attendance')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
-              activeTab === 'attendance'
-                ? 'bg-[#123B66] text-white shadow-soft-xs'
-                : 'text-[#667085] hover:bg-[#EAF2FB] hover:text-[#123B66]'
-            }`}
-          >
-            <Clock className="w-4 h-4" />
-            <span>Attendance Monitoring</span>
+            <span>Team Overview</span>
           </button>
         </div>
+
+        {onNavigate && (
+          <button
+            type="button"
+            onClick={() => onNavigate('reports')}
+            className="min-h-[44px] px-3 py-2 rounded-[8px] text-xs font-semibold text-[#0F2D52] hover:bg-[#F1F5F9] inline-flex items-center gap-1.5 transition-colors"
+          >
+            <span>Team Reports</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        )}
       </div>
 
       {/* VIEW A: OVERVIEW TAB */}
@@ -846,11 +838,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                     >
                       <td className="py-3 px-3">
                         <div className="flex items-center gap-2.5">
-                          <img
-                            src={emp.avatarUrl}
-                            alt={emp.fullName}
-                            className="w-9 h-9 rounded-xl object-cover border border-[#E4EAF1]"
-                          />
+                          <UserAvatar name={emp.fullName} src={emp.avatarUrl} size="sm" />
                           <div>
                             <span className="font-extrabold text-[#172033] block">{emp.fullName}</span>
                             <span className="text-[10px] text-[#3D78C5] font-mono font-bold">
@@ -1130,14 +1118,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                     {/* Top Row: Employee Profile + Status Badge + Actions */}
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#E4EAF1]">
                       <div className="flex items-center gap-3.5">
-                        <img
-                          src={
-                            item.avatarUrl ||
-                            'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80'
-                          }
-                          alt={item.employeeName}
-                          className="w-12 h-12 rounded-2xl object-cover border border-[#E4EAF1]"
-                        />
+                        <UserAvatar name={item.employeeName} src={item.avatarUrl} size="lg" />
                         <div>
                           <div className="flex items-center gap-2">
                             <h4 className="font-extrabold text-sm sm:text-base text-[#172033]">
@@ -1361,11 +1342,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2.5 min-w-0">
-                            <img
-                              src={emp.avatarUrl}
-                              alt={emp.fullName}
-                              className="w-10 h-10 rounded-xl object-cover border border-[#E4EAF1]"
-                            />
+                            <UserAvatar name={emp.fullName} src={emp.avatarUrl} size="md" />
                             <div className="min-w-0">
                               <p className="font-extrabold text-sm text-[#172033] truncate">
                                 {emp.fullName}
@@ -1423,11 +1400,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                           >
                             <td className="py-3.5 px-3">
                               <div className="flex items-center gap-2.5">
-                                <img
-                                  src={emp.avatarUrl}
-                                  alt={emp.fullName}
-                                  className="w-10 h-10 rounded-xl object-cover border border-[#E4EAF1]"
-                                />
+                                <UserAvatar name={emp.fullName} src={emp.avatarUrl} size="md" />
                                 <div>
                                   <span className="font-extrabold text-[#172033] block group-hover:text-[#123B66]">
                                     {emp.fullName}
@@ -1568,11 +1541,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
 
             {/* Employee Particulars Strip */}
             <div className="mt-4 p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center gap-3">
-              <img
-                src={actionModal.item.avatarUrl || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80'}
-                alt={actionModal.item.employeeName}
-                className="w-11 h-11 rounded-2xl object-cover border border-[#E4EAF1]"
-              />
+              <UserAvatar name={actionModal.item.employeeName} src={actionModal.item.avatarUrl} size="md" />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <h4 className="font-extrabold text-sm text-[#172033] truncate">

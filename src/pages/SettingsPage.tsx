@@ -22,6 +22,7 @@ import {
   CreditCard,
 } from 'lucide-react';
 import { CompanyBillingPage } from './CompanyBillingPage';
+import { SETTINGS_TAB_EVENT, SettingsTabTarget } from '../config/navigation';
 import { useAuth } from '../context/AuthContext';
 import { useAttendance } from '../context/AttendanceContext';
 import { useClaims } from '../context/ClaimsContext';
@@ -57,11 +58,19 @@ export const SettingsPage: React.FC = () => {
   useEffect(() => {
     try {
       const saved = typeof window !== 'undefined' ? sessionStorage.getItem('aten_settings_tab') : null;
-      if (saved === 'storage' || saved === 'billing') {
+      if (saved === 'storage' || saved === 'billing' || saved === 'profile') {
         sessionStorage.removeItem('aten_settings_tab');
         setActiveTab(saved);
       }
     } catch {}
+    const onTab = (e: Event) => {
+      const next = (e as CustomEvent<SettingsTabTarget>).detail;
+      if (next === 'storage' || next === 'billing' || next === 'profile') {
+        setActiveTab(next);
+      }
+    };
+    window.addEventListener(SETTINGS_TAB_EVENT, onTab);
+    return () => window.removeEventListener(SETTINGS_TAB_EVENT, onTab);
   }, []);
   const [storageStatus, setStorageStatus] = useState<CompanyStorageStatusResponse | null>(null);
   const [storageLoading, setStorageLoading] = useState(false);

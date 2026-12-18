@@ -36,6 +36,8 @@ import {
   getCompanyBillingOverviewApi,
 } from '../services/authApi';
 import { formatStorageBytes, getStorageWarningMeta } from '../utils/storageFormat';
+import { PageHeader, StatCard, StatusBadge, UserAvatar } from '../components/ui';
+import { dispatchSettingsTab } from '../config/navigation';
 
 interface AdminDashboardPageProps {
   onNavigate: (page: PageId) => void;
@@ -212,270 +214,290 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
   const momDelta = Number((currentMonthRate - previousMonthRate).toFixed(1));
   const pendingRegsOnly = regularizationRequests.filter((r) => r.status === 'Pending');
 
+  const sub = billingOverview?.subscription || null;
+  const remainingStorageBytes =
+    storageStatus?.storageQuotaBytes && storageStatus.storageQuotaBytes > 0
+      ? Math.max(0, storageStatus.storageQuotaBytes - storageStatus.storageUsedBytes)
+      : null;
+
   return (
-    <div className="space-y-6 sm:space-y-8 animate-fade-in pb-12">
-      {/* Top Admin Executive Header */}
-      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-white bg-[#123B66] px-2.5 py-0.5 rounded-full flex items-center gap-1">
-              <ShieldCheck className="w-3.5 h-3.5 text-[#F5C542]" />
-              Executive Suite
-            </span>
-            <span className="text-xs text-[#667085]">HQ Workforce Intelligence</span>
-          </div>
-
-          <h2 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight mt-1.5">
-            Admin & HR Command Center
-          </h2>
-          <p className="text-xs sm:text-sm text-[#667085] mt-1">
-            Real-time campus headcount, department punctuality metrics, and workforce distribution.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <button
-            onClick={() => onNavigate('admin-approvals')}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#1a4a7f] shadow-soft-xs transition-colors flex items-center gap-1.5"
-          >
-            <Clock className="w-4 h-4 text-[#F5C542]" />
-            <span>Approvals Hub</span>
-            {pendingRegularizationCount > 0 && (
-              <span className="text-[10px] font-bold bg-[#EF4444] text-white px-1.5 py-0.2 rounded-full">
-                {pendingRegularizationCount}
-              </span>
-            )}
-          </button>
-          <button
-            onClick={() => onNavigate('employee-management')}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] transition-colors flex items-center gap-1.5"
-          >
-            <Plus className="w-4 h-4 text-[#3D78C5]" />
-            <span>Manage Employees</span>
-          </button>
-          <button
-            onClick={() => onNavigate('monthly-reports')}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-white bg-gradient-to-r from-[#123B66] to-[#1E4E8C] hover:from-[#0E2E50] hover:to-[#173F73] shadow-soft-xs transition-all flex items-center gap-1.5"
-          >
-            <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
-            <span>Monthly Attendance Reports</span>
-          </button>
-          <button
-            onClick={() => onNavigate('reports')}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] transition-colors flex items-center gap-1.5"
-          >
-            <BarChart3 className="w-4 h-4 text-[#3D78C5]" />
-            <span>Analytics Reports</span>
-          </button>
-        </div>
-      </div>
-
-      {/* 5 Headcount Metric Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5 sm:gap-4">
-        {/* Total Employees */}
-        <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#E4EAF1] shadow-soft-xs">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-[#667085] uppercase tracking-wider">
-              Total Staff
-            </span>
-            <div className="w-8 h-8 rounded-xl bg-[#123B66]/10 text-[#123B66] flex items-center justify-center">
-              <Users className="w-4 h-4" />
-            </div>
-          </div>
-          <h3 className="text-2xl sm:text-3xl font-extrabold text-[#172033] mt-2 font-mono">
-            {totalStaff}
-          </h3>
-          <span className="text-[11px] text-emerald-600 font-semibold mt-1 block">
-            {totalStaff > 0 ? `${totalStaff} Active Staff` : 'No staff uploaded yet'}
-          </span>
-        </div>
-
-        {/* Present */}
-        <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#E4EAF1] shadow-soft-xs">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-[#667085] uppercase tracking-wider">
-              Present Today
-            </span>
-            <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
-              <UserCheck className="w-4 h-4" />
-            </div>
-          </div>
-          <h3 className="text-2xl sm:text-3xl font-extrabold text-[#172033] mt-2 font-mono">
-            {presentToday}
-          </h3>
-          <span className="text-[11px] text-emerald-600 font-semibold mt-1 block">
-            {turnoutRate}% Turnout rate
-          </span>
-        </div>
-
-        {/* Absent */}
-        <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#E4EAF1] shadow-soft-xs">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-[#667085] uppercase tracking-wider">
-              Absent Today
-            </span>
-            <div className="w-8 h-8 rounded-xl bg-red-50 text-red-500 flex items-center justify-center">
-              <UserX className="w-4 h-4" />
-            </div>
-          </div>
-          <h3 className="text-2xl sm:text-3xl font-extrabold text-[#172033] mt-2 font-mono">
-            {absentToday}
-          </h3>
-          <span className="text-[11px] text-red-500 font-semibold mt-1 block">
-            {absentRate}% of workforce
-          </span>
-        </div>
-
-        {/* On Leave */}
-        <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#E4EAF1] shadow-soft-xs">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-[#667085] uppercase tracking-wider">
-              On Leave
-            </span>
-            <div className="w-8 h-8 rounded-xl bg-[#FEF9C3] text-yellow-800 flex items-center justify-center">
-              <CalendarDays className="w-4 h-4" />
-            </div>
-          </div>
-          <h3 className="text-2xl sm:text-3xl font-extrabold text-[#172033] mt-2 font-mono">
-            {onLeaveToday}
-          </h3>
-          <span className="text-[11px] text-yellow-800 font-semibold mt-1 block">
-            Approved leaves
-          </span>
-        </div>
-
-        {/* Late Employees */}
-        <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#E4EAF1] shadow-soft-xs col-span-2 sm:col-span-1">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-[#667085] uppercase tracking-wider">
-              Late Arrivals
-            </span>
-            <div className="w-8 h-8 rounded-xl bg-amber-50 text-amber-500 flex items-center justify-center">
-              <ClockAlert className="w-4 h-4" />
-            </div>
-          </div>
-          <h3 className="text-2xl sm:text-3xl font-extrabold text-[#172033] mt-2 font-mono">
-            {lateToday}
-          </h3>
-          <span className="text-[11px] text-amber-600 font-semibold mt-1 block">
-            Past 09:10 AM (Half Day Leave)
-          </span>
-        </div>
-      </div>
-
-      {/* Company Employee Allowance & Subscription Card */}
-      {billingOverview && (
-        <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#E4EAF1] shadow-soft-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div className="flex-1 space-y-2">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <div className="w-8 h-8 rounded-xl bg-[#EAF2FB] text-[#123B66] flex items-center justify-center">
-                <Users className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 className="text-sm font-extrabold text-[#172033]">Employee Allowance &amp; Subscription</h3>
-                <p className="text-xs text-[#667085]">
-                  {billingOverview.employeeUsage.activeCount} active employee(s)
-                  {billingOverview.employeeUsage.maxLimit
-                    ? ` of ${billingOverview.employeeUsage.maxLimit} (${billingOverview.employeeUsage.usagePercent}%) • ${billingOverview.employeeUsage.remainingSlots} remaining`
-                    : ' (Unrestricted / Legacy Tenant)'}
-                </p>
-              </div>
-              {billingOverview.employeeUsage.warningLevel === 'blocked_100' && (
-                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full border bg-red-50 text-red-700 border-red-200">
-                  Limit Reached (100%)
+    <div className="space-y-6 pb-10">
+      {/* Compact Enterprise PageHeader */}
+      <PageHeader
+        title="Admin & HR Command Center"
+        subtitle="Real-time workforce headcount, attendance turnout, subscription allowance, and storage health."
+        actions={
+          <>
+            <button
+              type="button"
+              onClick={() => onNavigate('admin-approvals')}
+              className="min-h-[44px] px-4 py-2 rounded-[8px] font-semibold text-xs text-white bg-[#0F2D52] hover:bg-[#163F73] transition-colors inline-flex items-center gap-1.5"
+            >
+              <Clock className="w-4 h-4 text-[#F5C542]" />
+              <span>Approvals Hub</span>
+              {pendingRegularizationCount > 0 && (
+                <span className="text-[10px] font-bold bg-[#B91C1C] text-white px-1.5 py-0.5 rounded-full tabular-nums">
+                  {pendingRegularizationCount}
                 </span>
               )}
-              {billingOverview.employeeUsage.warningLevel === 'warning_80' && (
-                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full border bg-amber-50 text-amber-800 border-amber-200">
-                  Approaching Limit (&ge;80%)
-                </span>
-              )}
-            </div>
-            {billingOverview.employeeUsage.maxLimit ? (
-              <div className="w-full max-w-xl h-2 bg-[#E4EAF1] rounded-full overflow-hidden">
-                <div
-                  className={`h-full transition-all ${
-                    billingOverview.employeeUsage.warningLevel === 'blocked_100'
-                      ? 'bg-red-500'
-                      : billingOverview.employeeUsage.warningLevel === 'warning_80'
-                      ? 'bg-amber-500'
-                      : 'bg-emerald-500'
-                  }`}
-                  style={{ width: `${Math.min(100, billingOverview.employeeUsage.usagePercent)}%` }}
-                />
-              </div>
-            ) : null}
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              try {
-                sessionStorage.setItem('aten_settings_tab', 'billing');
-              } catch {}
-              onNavigate('settings');
-            }}
-            className="px-4 py-2 rounded-xl border border-[#E4EAF1] bg-[#F8FAFC] hover:bg-[#EAF2FB] text-xs font-bold text-[#123B66] shrink-0"
-          >
-            Billing &amp; Subscription
-          </button>
-        </div>
-      )}
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('employee-management')}
+              className="min-h-[44px] px-3.5 py-2 rounded-[8px] font-semibold text-xs text-[#0F2D52] bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] transition-colors inline-flex items-center gap-1.5"
+            >
+              <Plus className="w-4 h-4 text-[#2563EB]" />
+              <span>Manage Employees</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('monthly-reports')}
+              className="min-h-[44px] px-3.5 py-2 rounded-[8px] font-semibold text-xs text-[#0F2D52] bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] transition-colors inline-flex items-center gap-1.5"
+            >
+              <FileSpreadsheet className="w-4 h-4 text-[#047857]" />
+              <span>Monthly Reports</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('reports')}
+              className="min-h-[44px] px-3.5 py-2 rounded-[8px] font-semibold text-xs text-[#0F2D52] bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] transition-colors inline-flex items-center gap-1.5"
+            >
+              <BarChart3 className="w-4 h-4 text-[#2563EB]" />
+              <span>Analytics</span>
+            </button>
+          </>
+        }
+      />
 
-      {/* Company Storage Usage Card */}
-      {storageStatus && (
-        <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#E4EAF1] shadow-soft-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div className="flex-1 space-y-2">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <div className="w-8 h-8 rounded-xl bg-[#EAF2FB] text-[#123B66] flex items-center justify-center">
-                <HardDrive className="w-4 h-4" />
+      {/* Balanced 5-Card KPI Row */}
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
+        <StatCard
+          label="Total Staff"
+          value={totalStaff}
+          meta={totalStaff > 0 ? `${totalStaff} Active Staff` : 'No staff uploaded yet'}
+          tone="info"
+          icon={<Users className="w-4 h-4" />}
+        />
+        <StatCard
+          label="Present Today"
+          value={presentToday}
+          meta={`${turnoutRate}% turnout rate`}
+          tone="success"
+          icon={<UserCheck className="w-4 h-4" />}
+        />
+        <StatCard
+          label="Absent Today"
+          value={absentToday}
+          meta={`${absentRate}% of workforce`}
+          tone="danger"
+          icon={<UserX className="w-4 h-4" />}
+        />
+        <StatCard
+          label="On Leave"
+          value={onLeaveToday}
+          meta="Approved leaves"
+          tone="warning"
+          icon={<CalendarDays className="w-4 h-4" />}
+        />
+        <StatCard
+          label="Late Arrivals"
+          value={lateToday}
+          meta="After grace cutoff"
+          tone="warning"
+          icon={<ClockAlert className="w-4 h-4" />}
+          className="col-span-2 md:col-span-1"
+        />
+      </div>
+
+      {/* Side-by-Side Subscription / Employee Allowance & Company Storage Usage Strip */}
+      {(billingOverview || storageStatus) && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Panel 1: Employee Allowance & Subscription */}
+          {billingOverview && (
+            <section className="bg-white rounded-[12px] p-5 border border-[#E2E8F0] flex flex-col justify-between gap-4">
+              <div className="space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-[8px] bg-[#EFF6FF] text-[#1D4ED8] flex items-center justify-center shrink-0">
+                      <Users className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-[15px] font-semibold text-[#0F172A] truncate">
+                        Employee Allowance &amp; Subscription
+                      </h3>
+                      <p className="text-xs text-[#475569] truncate">
+                        {sub
+                          ? `${String(sub.planTier || sub.packageTier || 'Plan').replace('_', ' ').toUpperCase()} • ${
+                              sub.edition === 'standard_plus_claims' ? 'Standard + Claims' : 'Standard'
+                            }`
+                          : 'Legacy Tenant Agreement'}
+                      </p>
+                    </div>
+                  </div>
+                  <StatusBadge
+                    label={
+                      billingOverview.employeeUsage.warningLevel === 'blocked_100'
+                        ? 'Limit Reached (100%)'
+                        : billingOverview.employeeUsage.warningLevel === 'warning_80'
+                        ? 'Approaching Limit'
+                        : String(sub?.status || billingOverview.companyStatus || 'Active')
+                    }
+                    tone={
+                      billingOverview.employeeUsage.warningLevel === 'blocked_100'
+                        ? 'danger'
+                        : billingOverview.employeeUsage.warningLevel === 'warning_80'
+                        ? 'warning'
+                        : 'success'
+                    }
+                  />
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 pt-1 text-xs">
+                  <div className="bg-[#F6F8FB] rounded-[8px] px-3 py-2 border border-[#E2E8F0]">
+                    <span className="text-[11px] text-[#5B6B7F] block">Active Count</span>
+                    <span className="text-sm font-bold text-[#0F172A] tabular-nums">
+                      {billingOverview.employeeUsage.activeCount}
+                    </span>
+                  </div>
+                  <div className="bg-[#F6F8FB] rounded-[8px] px-3 py-2 border border-[#E2E8F0]">
+                    <span className="text-[11px] text-[#5B6B7F] block">Contract Limit</span>
+                    <span className="text-sm font-bold text-[#0F172A] tabular-nums">
+                      {billingOverview.employeeUsage.maxLimit ?? 'Unrestricted'}
+                    </span>
+                  </div>
+                  <div className="bg-[#F6F8FB] rounded-[8px] px-3 py-2 border border-[#E2E8F0]">
+                    <span className="text-[11px] text-[#5B6B7F] block">Remaining</span>
+                    <span className="text-sm font-bold text-[#0F172A] tabular-nums">
+                      {billingOverview.employeeUsage.remainingSlots ?? '—'}
+                    </span>
+                  </div>
+                </div>
+
+                {billingOverview.employeeUsage.maxLimit ? (
+                  <div className="space-y-1">
+                    <div className="w-full h-1.5 bg-[#E2E8F0] rounded-full overflow-hidden">
+                      <div
+                        className={`h-full transition-all ${
+                          billingOverview.employeeUsage.warningLevel === 'blocked_100'
+                            ? 'bg-[#B91C1C]'
+                            : billingOverview.employeeUsage.warningLevel === 'warning_80'
+                            ? 'bg-[#B45309]'
+                            : 'bg-[#047857]'
+                        }`}
+                        style={{ width: `${Math.min(100, billingOverview.employeeUsage.usagePercent)}%` }}
+                      />
+                    </div>
+                    <p className="text-[11px] text-[#5B6B7F] tabular-nums">
+                      {billingOverview.employeeUsage.usagePercent}% utilized (active employees &amp; managers; Company Admin excluded)
+                    </p>
+                  </div>
+                ) : null}
               </div>
-              <div>
-                <h3 className="text-sm font-extrabold text-[#172033]">Company Storage Usage</h3>
-                <p className="text-xs text-[#667085]">
-                  {formatStorageBytes(storageStatus.storageUsedBytes)} used
-                  {storageStatus.storageQuotaBytes
-                    ? ` of ${formatStorageBytes(storageStatus.storageQuotaBytes)} (${storageStatus.usagePercent}%)`
-                    : ' (Quota not configured)'}
-                  {' • '}
-                  {storageStatus.storageFileCount} files
-                </p>
-              </div>
-              {storageStatus.storageQuotaBytes ? (
-                <span
-                  className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
-                    getStorageWarningMeta(storageStatus.warningLevel).badgeClass
-                  }`}
+
+              <div className="flex items-center justify-end pt-2 border-t border-[#E2E8F0]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    dispatchSettingsTab('billing');
+                    onNavigate('settings');
+                  }}
+                  className="min-h-[44px] px-3.5 py-2 rounded-[8px] border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] text-xs font-semibold text-[#0F2D52] inline-flex items-center gap-1.5"
                 >
-                  {getStorageWarningMeta(storageStatus.warningLevel).label}
-                </span>
-              ) : null}
-            </div>
-            {storageStatus.storageQuotaBytes ? (
-              <div className="w-full max-w-xl h-2 bg-[#E4EAF1] rounded-full overflow-hidden">
-                <div
-                  className={`h-full transition-all ${getStorageWarningMeta(storageStatus.warningLevel).barClass}`}
-                  style={{ width: `${Math.min(100, storageStatus.usagePercent)}%` }}
-                />
+                  <span>Billing &amp; Subscription</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
               </div>
-            ) : null}
-            {getStorageWarningMeta(storageStatus.warningLevel).message && (
-              <p className="text-xs font-semibold text-red-700">
-                {getStorageWarningMeta(storageStatus.warningLevel).message}
-              </p>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              try {
-                sessionStorage.setItem('aten_settings_tab', 'storage');
-              } catch {}
-              onNavigate('settings');
-            }}
-            className="px-4 py-2 rounded-xl border border-[#E4EAF1] bg-[#F8FAFC] hover:bg-[#EAF2FB] text-xs font-bold text-[#123B66] shrink-0"
-          >
-            Manage Storage & Usage
-          </button>
+            </section>
+          )}
+
+          {/* Panel 2: Company Storage Usage */}
+          {storageStatus && (
+            <section className="bg-white rounded-[12px] p-5 border border-[#E2E8F0] flex flex-col justify-between gap-4">
+              <div className="space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-[8px] bg-[#EFF6FF] text-[#1D4ED8] flex items-center justify-center shrink-0">
+                      <HardDrive className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-[15px] font-semibold text-[#0F172A] truncate">
+                        Company Storage Usage
+                      </h3>
+                      <p className="text-xs text-[#475569] tabular-nums">
+                        {storageStatus.storageFileCount} stored file(s)
+                      </p>
+                    </div>
+                  </div>
+                  {storageStatus.storageQuotaBytes ? (
+                    <StatusBadge
+                      label={getStorageWarningMeta(storageStatus.warningLevel).label}
+                      tone={
+                        storageStatus.warningLevel === 'blocked_100'
+                          ? 'danger'
+                          : storageStatus.warningLevel === 'warning_90' || storageStatus.warningLevel === 'warning_80'
+                          ? 'warning'
+                          : 'success'
+                      }
+                    />
+                  ) : (
+                    <StatusBadge label="Not Configured" tone="neutral" />
+                  )}
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 pt-1 text-xs">
+                  <div className="bg-[#F6F8FB] rounded-[8px] px-3 py-2 border border-[#E2E8F0]">
+                    <span className="text-[11px] text-[#5B6B7F] block">Used</span>
+                    <span className="text-sm font-bold text-[#0F172A] tabular-nums">
+                      {formatStorageBytes(storageStatus.storageUsedBytes)}
+                    </span>
+                  </div>
+                  <div className="bg-[#F6F8FB] rounded-[8px] px-3 py-2 border border-[#E2E8F0]">
+                    <span className="text-[11px] text-[#5B6B7F] block">Quota</span>
+                    <span className="text-sm font-bold text-[#0F172A] tabular-nums">
+                      {storageStatus.storageQuotaBytes ? formatStorageBytes(storageStatus.storageQuotaBytes) : 'Not set'}
+                    </span>
+                  </div>
+                  <div className="bg-[#F6F8FB] rounded-[8px] px-3 py-2 border border-[#E2E8F0]">
+                    <span className="text-[11px] text-[#5B6B7F] block">Remaining</span>
+                    <span className="text-sm font-bold text-[#0F172A] tabular-nums">
+                      {remainingStorageBytes !== null ? formatStorageBytes(remainingStorageBytes) : '—'}
+                    </span>
+                  </div>
+                </div>
+
+                {storageStatus.storageQuotaBytes ? (
+                  <div className="space-y-1">
+                    <div className="w-full h-1.5 bg-[#E2E8F0] rounded-full overflow-hidden">
+                      <div
+                        className={`h-full transition-all ${getStorageWarningMeta(storageStatus.warningLevel).barClass}`}
+                        style={{ width: `${Math.min(100, storageStatus.usagePercent)}%` }}
+                      />
+                    </div>
+                    <p className="text-[11px] text-[#5B6B7F] tabular-nums">
+                      {storageStatus.usagePercent}% utilized
+                      {getStorageWarningMeta(storageStatus.warningLevel).message
+                        ? ` — ${getStorageWarningMeta(storageStatus.warningLevel).message}`
+                        : ''}
+                    </p>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="flex items-center justify-end pt-2 border-t border-[#E2E8F0]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    dispatchSettingsTab('storage');
+                    onNavigate('settings');
+                  }}
+                  className="min-h-[44px] px-3.5 py-2 rounded-[8px] border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] text-xs font-semibold text-[#0F2D52] inline-flex items-center gap-1.5"
+                >
+                  <span>Manage Storage &amp; Request More</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </section>
+          )}
         </div>
       )}
 
@@ -667,11 +689,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
                   } flex flex-col md:flex-row md:items-center justify-between gap-4`}
               >
                 <div className="flex items-start gap-3.5">
-                  <img
-                    src={item.avatarUrl}
-                    alt={item.employeeName}
-                    className="w-10 h-10 rounded-xl object-cover border border-[#E4EAF1]"
-                  />
+                  <UserAvatar name={item.employeeName} src={item.avatarUrl} size="md" />
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="font-bold text-sm text-[#172033]">{item.employeeName}</span>
@@ -751,11 +769,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
                 key={emp.id}
                 className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center gap-3 group relative hover:border-[#CBD5E1] transition-all"
               >
-                <img
-                  src={emp.avatarUrl}
-                  alt={emp.fullName}
-                  className="w-10 h-10 rounded-xl object-cover border border-[#E4EAF1]"
-                />
+                <UserAvatar name={emp.fullName} src={emp.avatarUrl} size="md" />
                 <div className="min-w-0 flex-1">
                   <p className="text-xs font-bold text-[#172033] truncate">{emp.fullName}</p>
                   <p className="text-[10px] text-[#667085] truncate">{emp.designation}</p>

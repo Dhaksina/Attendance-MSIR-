@@ -30,6 +30,7 @@ import {
   syncClaimsSettingsMoneyFields,
 } from '../utils/claimsMoneyHelpers';
 import { addDaysIso, getIstDateString, getIstNowParts } from '../utils/dateUtils';
+import { PageHeader, StateBanner } from '../components/ui';
 
 export const ClaimsSettingsPage: React.FC = () => {
   const { user } = useAuth();
@@ -203,54 +204,29 @@ export const ClaimsSettingsPage: React.FC = () => {
   );
 
   return (
-    <div className="space-y-6 sm:space-y-8 animate-fade-in pb-12">
+    <div className="space-y-5 animate-fade-in pb-12">
       {/* Header */}
-      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-white bg-[#123B66] px-2.5 py-0.5 rounded-full flex items-center gap-1">
-              <ShieldCheck className="w-3.5 h-3.5 text-[#F5C542]" />
-              Company Policy & Entitlement
-            </span>
-            <span className="text-xs font-bold text-[#3D78C5] bg-[#EAF2FB] px-2.5 py-0.5 rounded-full">
-              Company ID: {companyId}
-            </span>
-          </div>
-          <h2 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight mt-2">
-            Claims & Reimbursement Settings
-          </h2>
-          <p className="text-xs sm:text-sm text-[#667085] mt-1 max-w-2xl">
-            Configure package entitlement, expense caps, mileage & meal rules, monthly deadlines, and employee site allowance rates.
-          </p>
-        </div>
+      <PageHeader
+        title="Claims & Reimbursement Settings"
+        subtitle={`Configure package entitlement, expense caps, mileage & meal rules, monthly deadlines, and employee site allowance rates · Company ${companyId}`}
+        actions={
+          <button
+            type="button"
+            onClick={handleSaveSettings}
+            disabled={isSaving}
+            className="min-h-[44px] px-4 py-2 rounded-[8px] font-semibold text-xs text-white bg-[#0F2D52] hover:bg-[#163F73] transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-60"
+          >
+            <Save className="w-4 h-4" />
+            <span>{isSaving ? 'Saving...' : 'Save Claims Configuration'}</span>
+          </button>
+        }
+      />
 
-        <button
-          type="button"
-          onClick={handleSaveSettings}
-          disabled={isSaving}
-          className="px-5 py-3 rounded-2xl font-extrabold text-xs sm:text-sm text-white bg-[#123B66] hover:bg-[#1a4a7f] shadow-soft-xs transition-colors flex items-center justify-center gap-2 self-start lg:self-auto disabled:opacity-60"
-        >
-          <Save className="w-4 h-4 text-[#F5C542]" />
-          <span>{isSaving ? 'Saving to Firestore...' : 'Save Claims Configuration'}</span>
-        </button>
-      </div>
-
-      {saveBanner && (
-        <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 p-4 rounded-2xl flex items-center gap-3 text-xs font-semibold animate-fade-in">
-          <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-          <span>{saveBanner}</span>
-        </div>
-      )}
-
-      {saveError && (
-        <div className="bg-red-50 border border-red-200 text-red-900 p-4 rounded-2xl flex items-center gap-3 text-xs font-semibold animate-fade-in">
-          <AlertCircle className="w-5 h-5 text-red-600 shrink-0" />
-          <span>{saveError}</span>
-        </div>
-      )}
+      {saveBanner && <StateBanner variant="success" message={saveBanner} />}
+      {saveError && <StateBanner variant="error" message={saveError} />}
 
       {/* Company Package Entitlement Card (Read-Only; Platform Provisioned) */}
-      <div className="bg-gradient-to-r from-[#123B66] via-[#174679] to-[#245C99] rounded-3xl p-6 text-white shadow-soft-sm flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+      <div className="bg-[#0F2D52] rounded-[12px] p-5 text-white border border-[#163F73] flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1.5">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-[#F5C542]" />

@@ -28,6 +28,7 @@ import {
 } from '../utils/monthlyAttendanceReport';
 import { escapeXml } from '../utils/xlsxBuilder';
 import { useHistoricalReportData } from '../utils/useHistoricalReportData';
+import { PageHeader, StateBanner } from '../components/ui';
 
 interface ReportsPageProps {
   onNavigate?: (page: PageId) => void;
@@ -198,6 +199,35 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
     [selectedYear, selectedMonth, attendanceCalendarPolicy]
   );
 
+  const activePeriodShiftLabel = useMemo(() => {
+    if (!attendanceCalendarPolicy) return 'Shift: Not configured';
+    const hasConfiguredShift = Boolean(
+      (attendanceCalendarPolicy.shiftStart && attendanceCalendarPolicy.shiftEnd) ||
+        (Array.isArray(attendanceCalendarPolicy.policyVersions) &&
+          attendanceCalendarPolicy.policyVersions.some((v) => v.shiftStart && v.shiftEnd))
+    );
+    if (!hasConfiguredShift) return 'Shift: Not configured';
+
+    const formatHhmm12 = (hhmm: string) => {
+      const [hStr, mStr] = String(hhmm || '').split(':');
+      const h = Number(hStr);
+      const m = Number(mStr ?? 0);
+      if (!Number.isFinite(h) || !Number.isFinite(m)) return hhmm;
+      const suffix = h >= 12 ? 'PM' : 'AM';
+      const hour12 = h % 12 === 0 ? 12 : h % 12;
+      return `${String(hour12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${suffix}`;
+    };
+
+    const endPolicy = resolvePolicyForDate(
+      attendanceCalendarPolicy,
+      activeCycleRange.endDate || formatIsoDate(selectedYear, selectedMonth - 1, 15)
+    );
+    if (!endPolicy.shiftStart || !endPolicy.shiftEnd) return 'Shift: Not configured';
+    const startLabel = formatHhmm12(endPolicy.shiftStart);
+    const endLabel = formatHhmm12(endPolicy.shiftEnd);
+    return `Shift: ${startLabel} – ${endLabel}`;
+  }, [attendanceCalendarPolicy, activeCycleRange.endDate, selectedYear, selectedMonth]);
+
   const handleExportExcel = () => {
     if (blockHistoricalReport) return;
     if (filteredSummaries.length === 0) {
@@ -284,7 +314,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
 </style>
 </head>
 <body>
-  <h1>MSIR HRMS — ${escapeXml(reportType)} (${escapeXml(selectedMonthName)} ${selectedYear})</h1>
+  <h1>AtomSI HRMS — ${escapeXml(reportType)} (${escapeXml(selectedMonthName)} ${selectedYear})</h1>
   <p>Generated ${escapeXml(getCompanyNowParts(attendanceCalendarPolicy?.timezone).dateStr)} (${escapeXml(attendanceCalendarPolicy?.timezone || 'Asia/Kolkata')}) | Period: ${escapeXml(activeCycleRange.startDate)} to ${escapeXml(activeCycleRange.endDate)} | Scope: ${filteredSummaries.length} Employee(s) | Avg Attendance: ${kpiStats.avgRate}%</p>
   <table>
     <thead>
@@ -309,90 +339,85 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
   };
 
   return (
-    <div className="space-y-6 sm:space-y-8 animate-fade-in pb-12">
+    <div className="space-y-5 animate-fade-in pb-12">
       {isLoadingHistorical && (
-        <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 text-xs font-semibold text-blue-800">
-          Loading historical attendance, leave, and regularization records for {selectedMonthName} {selectedYear}...
-        </div>
+        <StateBanner
+          variant="info"
+          message={`Loading historical attendance, leave, and regularization records for ${selectedMonthName} ${selectedYear}...`}
+        />
       )}
       {historicalError && (
-        <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-3">
-          <span className="text-xs font-semibold text-red-800">{historicalError}</span>
-          <button
-            type="button"
-            onClick={retryHistoricalLoad}
-            className="px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700"
-          >
-            Retry
-          </button>
-        </div>
+        <StateBanner
+          variant="error"
+          message={historicalError}
+          onRetry={retryHistoricalLoad}
+        />
       )}
-      {/* Header Banner */}
-      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <span className="text-xs font-bold uppercase tracking-wider text-[#3D78C5] bg-[#EAF2FB] px-2.5 py-0.5 rounded-full">
-            {role === 'manager' ? 'Team Attendance Analytics' : 'Analytics & Compliance'}
-          </span>
-          <h2 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight mt-1.5">
-            Attendance Reports
-          </h2>
-          <p className="text-xs sm:text-sm text-[#667085] mt-1">
-            {role === 'manager'
-              ? 'Generate attendance & leave summaries scoped to your assigned team members.'
-              : 'Generate, filter, and export company-wide attendance, leave, and hours reports.'}
-          </p>
-        </div>
 
-        <div className="flex items-center gap-2.5 flex-wrap self-start sm:self-auto">
-          {onNavigate && (role === 'admin' || role === 'manager') && (
+      {/* Header Banner */}
+      <PageHeader
+        title="Attendance Reports"
+        subtitle={
+          role === 'manager'
+            ? 'Generate attendance & leave summaries scoped to your assigned team members.'
+            : 'Generate, filter, and export company-wide attendance, leave, and hours reports.'
+        }
+        actions={
+          <div className="flex items-center gap-2 flex-wrap">
+            {onNavigate && (role === 'admin' || role === 'manager') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('monthly-reports')}
+                className="min-h-[44px] px-3.5 py-2 rounded-[8px] font-semibold text-xs text-[#0F2D52] bg-[#EFF6FF] hover:bg-[#DBEAFE] border border-[#BFDBFE] transition-colors inline-flex items-center gap-1.5"
+              >
+                <Calendar className="w-4 h-4" />
+                <span>Detailed Salary Audit</span>
+              </button>
+            )}
             <button
-              onClick={() => onNavigate('monthly-reports')}
-              className="px-4 py-2.5 rounded-xl font-bold text-xs text-[#123B66] bg-[#EAF2FB] hover:bg-[#d8e8fa] border border-[#CBE0F7] transition-colors flex items-center gap-1.5 shadow-soft-xs"
+              type="button"
+              onClick={handleExportPDF}
+              disabled={blockHistoricalReport}
+              className="min-h-[44px] px-3.5 py-2 rounded-[8px] font-semibold text-xs text-[#0F172A] bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] transition-colors inline-flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              <Calendar className="w-4 h-4 text-[#3D78C5]" />
-              <span>Detailed Salary Audit</span>
+              <Printer className="w-4 h-4 text-[#0F2D52]" />
+              <span>Export PDF</span>
             </button>
-          )}
-          <button
-            onClick={handleExportPDF}
-            disabled={blockHistoricalReport}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] transition-colors flex items-center gap-1.5 shadow-soft-xs disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <Printer className="w-4 h-4 text-[#3D78C5]" />
-            <span>Export PDF</span>
-          </button>
-          <button
-            onClick={handleExportCSV}
-            disabled={blockHistoricalReport}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] transition-colors flex items-center gap-1.5 shadow-soft-xs disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <Download className="w-4 h-4 text-[#3D78C5]" />
-            <span>Export CSV</span>
-          </button>
-          <button
-            onClick={handleExportExcel}
-            disabled={blockHistoricalReport}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#194b7d] shadow-soft-xs transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <FileSpreadsheet className="w-4 h-4 text-[#F5C542]" />
-            <span>Export Excel (.xlsx)</span>
-          </button>
-        </div>
-      </div>
+            <button
+              type="button"
+              onClick={handleExportCSV}
+              disabled={blockHistoricalReport}
+              className="min-h-[44px] px-3.5 py-2 rounded-[8px] font-semibold text-xs text-[#0F172A] bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] transition-colors inline-flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <Download className="w-4 h-4 text-[#0F2D52]" />
+              <span>Export CSV</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportExcel}
+              disabled={blockHistoricalReport}
+              className="min-h-[44px] px-4 py-2 rounded-[8px] font-semibold text-xs text-white bg-[#0F2D52] hover:bg-[#163F73] transition-colors inline-flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>Export Excel (.xlsx)</span>
+            </button>
+          </div>
+        }
+      />
 
       {/* Filters Panel */}
-      <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#E4EAF1] shadow-soft-xs space-y-4">
-        <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#E4EAF1]/70">
+      <div className="bg-white rounded-[12px] p-5 border border-[#E2E8F0] space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E2E8F0]">
           <div className="flex items-center gap-2">
-            <Filter className="w-4 h-4 text-[#3D78C5]" />
-            <h3 className="font-bold text-sm text-[#172033]">Report Parameters & Criteria</h3>
+            <Filter className="w-4 h-4 text-[#0F2D52]" />
+            <h3 className="font-semibold text-sm text-[#0F172A]">Report Parameters &amp; Criteria</h3>
           </div>
-          <span className="text-[11px] font-semibold text-[#3D78C5] bg-[#EAF2FB] px-2.5 py-0.5 rounded-full">
-            IST Calendar: {selectedMonthName} {selectedYear}
+          <span className="text-[11px] font-semibold text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] px-2.5 py-0.5 rounded-full">
+            {selectedMonthName} {selectedYear}
           </span>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           <div>
             <label className="text-[11px] font-bold text-[#667085] uppercase tracking-wider block mb-1.5">
               Report Category
@@ -539,7 +564,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
             {kpiStats.avgHoursText}
           </h4>
           <span className="text-xs text-[#667085] font-medium block mt-1 flex items-center gap-1">
-            <Clock className="w-3.5 h-3.5" /> Shift: 09:00 AM - 05:30 PM
+            <Clock className="w-3.5 h-3.5" /> {activePeriodShiftLabel}
           </span>
         </div>
 

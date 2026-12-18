@@ -105,7 +105,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           department: 'Platform',
           email: '',
           phone: '',
-          avatarUrl: '/avatar-placeholder.svg',
+          avatarUrl: '',
           joiningDate: '',
           manager: '',
           shift: '',
@@ -188,14 +188,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           : null,
         joiningDate: empData.joiningDate || '',
         relievingDate: empData.relievingDate || null,
-        avatarUrl:
-          empData.avatarUrl ||
-          `https://ui-avatars.com/api/?name=${encodeURIComponent(
-            empData.fullName || claimEmployeeId
-          )}&background=123B66&color=fff`,
+        avatarUrl: typeof empData.avatarUrl === 'string' && !empData.avatarUrl.includes('ui-avatars.com/api')
+          ? empData.avatarUrl
+          : '',
         role: verifiedRole,
         shift: empData.shift || 'General Shift (09:00 AM - 05:30 PM)',
-        workLocation: empData.assignedGeofence || 'Science & Industrial Resources HQ',
+        workLocation: empData.workLocation || empData.assignedGeofence || 'Assigned Work Location',
         geofenceEnabled: empData.geofenceEnabled !== false,
         fieldWorkAuthorized: Boolean(empData.fieldWorkAuthorized),
         assignedGeofence: empData.assignedGeofence,

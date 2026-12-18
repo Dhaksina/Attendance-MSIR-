@@ -4,13 +4,10 @@ import {
   Lock,
   User,
   ArrowRight,
-  Sparkles,
   Clock,
   Users,
   Eye,
   EyeOff,
-  AlertCircle,
-  CheckCircle2,
   Building2,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -18,6 +15,7 @@ import { isFirebaseConfigured } from '../lib/firebase';
 import { fetchPublicCompanyBrandingApi } from '../services/authApi';
 import { CompanyBrandingInfo, resolveCompanyLogoDownloadUrl } from '../utils/brandingValidation';
 import { BrandLogo } from '../components/common/BrandLogo';
+import { StateBanner } from '../components/ui';
 import { UserRole } from '../types';
 
 interface LoginPageProps {
@@ -145,74 +143,85 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
   };
 
   return (
-    <div className="min-h-screen w-full bg-[#F8FAFC] flex items-center justify-center p-4 sm:p-6 lg:p-8">
-      <div className="w-full max-w-5xl bg-white rounded-3xl shadow-soft-xl border border-[#E4EAF1] overflow-hidden grid grid-cols-1 lg:grid-cols-12 min-h-[640px]">
-        {/* Left Column */}
-        <div className="lg:col-span-5 bg-gradient-to-br from-[#123B66] via-[#164577] to-[#2561A0] p-8 sm:p-10 flex flex-col justify-between text-white relative overflow-hidden">
-          <div className="absolute top-0 right-0 -mr-16 -mt-16 w-64 h-64 bg-[#3D78C5]/30 rounded-full blur-3xl pointer-events-none" />
-          <div className="absolute bottom-0 left-0 -ml-16 -mb-16 w-64 h-64 bg-[#F5C542]/15 rounded-full blur-2xl pointer-events-none" />
-
-          <div className="relative z-10">
-            <div className="flex items-center gap-3">
+    <div className="min-h-screen w-full bg-[#F6F8FB] flex items-center justify-center p-4 sm:p-6 lg:p-8">
+      <div className="w-full max-w-5xl bg-white rounded-[16px] shadow-soft-lg border border-[#E2E8F0] overflow-hidden grid grid-cols-1 lg:grid-cols-12">
+        {/* Left Column: AtomSI / Tenant Brand Identity */}
+        <div className="lg:col-span-5 bg-[#0F2D52] p-6 sm:p-8 lg:p-10 flex flex-col justify-between text-white">
+          <div>
+            <div className="flex items-center justify-between gap-3">
               <BrandLogo
                 logoUrl={isSuperAdminRoute ? null : publicBranding?.logoUrl}
                 companyName={isSuperAdminRoute ? 'AtomSI' : publicBranding?.displayName}
                 variant="dark"
               />
+              {isSuperAdminRoute && (
+                <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-white/10 border border-white/20 text-[#F5C542] whitespace-nowrap">
+                  Platform Admin
+                </span>
+              )}
             </div>
 
-            <div className="mt-12 space-y-3">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-white/10 backdrop-blur-sm border border-white/15 text-[#F5C542]">
-                <Sparkles className="w-3.5 h-3.5" />
-                Next-Gen Workforce Hub
-              </span>
-              <h2 className="text-2xl sm:text-3xl font-extrabold text-white leading-tight">
-                Empowering teams with precision attendance & unified workflows.
-              </h2>
-              <p className="text-sm text-white/80 leading-relaxed pt-1">
-                Verified ID authentication, geofenced check-ins, and company-isolated workforce analytics.
+            <div className="mt-6 lg:mt-10 space-y-2.5">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#93C5FD]">
+                {isSuperAdminRoute ? 'AtomSI Platform Administration' : 'Enterprise Workforce Suite'}
+              </p>
+              <h1 className="text-xl sm:text-2xl lg:text-[26px] font-bold text-white leading-snug tracking-[-0.02em]">
+                {isSuperAdminRoute
+                  ? 'Centralized tenant governance, subscriptions, and billing.'
+                  : 'Precision attendance, leave, and claims in one secure workspace.'}
+              </h1>
+              <p className="hidden sm:block text-[13px] text-white/80 leading-relaxed">
+                {isSuperAdminRoute
+                  ? 'Manage company onboarding, branding, storage allocations, and commercial agreements across all AtomSI tenants.'
+                  : 'Role-tailored portals for employees, managers, and HR administrators with verified attendance and transparent approvals.'}
               </p>
             </div>
           </div>
 
-          <div className="relative z-10 my-8 bg-white/10 backdrop-blur-md rounded-2xl p-4 border border-white/15 space-y-3">
-            <div className="flex items-center justify-between text-xs">
-              <div className="flex items-center gap-2">
-                <Clock className="w-4 h-4 text-[#F5C542]" />
-                <span className="font-semibold text-white">Verified Shift & GPS</span>
+          <div className="hidden lg:block my-8 bg-white/[0.07] rounded-[12px] p-4 border border-white/15 space-y-3">
+            <div className="flex items-center gap-3 text-[13px]">
+              <div className="w-8 h-8 rounded-[8px] bg-white/10 flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-4 h-4 text-[#F5C542]" />
               </div>
-              <span className="text-emerald-300 font-bold text-[11px]">Server Enforced</span>
+              <div>
+                <p className="font-semibold text-white leading-tight">Secure Role-Based Access</p>
+                <p className="text-xs text-white/70">Dedicated permissions for every role</p>
+              </div>
             </div>
-            <div className="flex items-center justify-between text-xs">
-              <div className="flex items-center gap-2">
-                <Users className="w-4 h-4 text-sky-300" />
-                <span className="font-semibold text-white">Multi-Tenant Isolation</span>
+            <div className="flex items-center gap-3 text-[13px]">
+              <div className="w-8 h-8 rounded-[8px] bg-white/10 flex items-center justify-center shrink-0">
+                <Users className="w-4 h-4 text-[#93C5FD]" />
               </div>
-              <span className="text-white/80 font-mono text-[11px]">Firebase Auth</span>
+              <div>
+                <p className="font-semibold text-white leading-tight">Isolated Company Workspaces</p>
+                <p className="text-xs text-white/70">Independent tenant data and branding</p>
+              </div>
             </div>
-            <div className="flex items-center justify-between text-xs">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                <span className="font-semibold text-white">Zero Client Secrets</span>
+            <div className="flex items-center gap-3 text-[13px]">
+              <div className="w-8 h-8 rounded-[8px] bg-white/10 flex items-center justify-center shrink-0">
+                <Clock className="w-4 h-4 text-[#6EE7B7]" />
               </div>
-              <span className="text-white/80 text-[11px]">Custom Claims</span>
+              <div>
+                <p className="font-semibold text-white leading-tight">Verified Attendance &amp; Workflows</p>
+                <p className="text-xs text-white/70">Policy-enforced shifts, leave, and reports</p>
+              </div>
             </div>
           </div>
 
-          <div className="relative z-10 text-xs text-white/60 flex items-center justify-between">
+          <div className="hidden lg:flex text-xs text-white/65 items-center justify-between pt-4 border-t border-white/10">
             <span>© 2026 AtomSI</span>
-            <span>Secured Auth v5.0</span>
+            <span>Enterprise Workforce Suite</span>
           </div>
         </div>
 
-        {/* Right Column: ID + Password Login Form (No email required) */}
-        <div className="lg:col-span-7 p-8 sm:p-12 lg:p-14 flex flex-col justify-center bg-white">
+        {/* Right Column: ID + Password Login Form */}
+        <div className="lg:col-span-7 p-6 sm:p-10 lg:p-12 flex flex-col justify-center bg-white">
           <div className="max-w-md w-full mx-auto space-y-6">
             <div>
-              <h3 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight">
+              <h2 className="text-[22px] sm:text-2xl font-bold text-[#0F172A] tracking-[-0.02em]">
                 {isSuperAdminRoute ? 'Platform Super Admin Sign-In' : 'Sign In to Your Portal'}
-              </h3>
-              <p className="text-sm text-[#667085] mt-1.5 leading-relaxed">
+              </h2>
+              <p className="text-[13px] text-[#475569] mt-1.5 leading-relaxed">
                 {isSuperAdminRoute ? (
                   <>
                     Enter your <strong>Super Admin ID</strong> and password to access the platform console.
@@ -220,21 +229,23 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
                 ) : (
                   <>
                     Enter your <strong>Company Code</strong>, <strong>Employee ID</strong> (or{' '}
-                    <code className="text-[#123B66] font-mono">admin</code> for Company Admin), and password.
+                    <code className="text-[#0F2D52] font-semibold bg-[#F1F5F9] px-1.5 py-0.5 rounded">admin</code>{' '}
+                    for Company Admin), and password.
                   </>
                 )}
               </p>
             </div>
 
-            <form onSubmit={handleSubmit} className="space-y-4 pt-1">
+            <form onSubmit={handleSubmit} className="space-y-4">
               {!isSuperAdminRoute && (
                 <div>
-                  <label className="text-xs font-bold text-[#172033] block mb-1.5">
+                  <label htmlFor="login-company-code" className="text-xs font-semibold text-[#0F172A] block mb-1.5">
                     Company Code
                   </label>
                   <div className="relative">
-                    <Building2 className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#667085]" />
+                    <Building2 className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#5B6B7F]" />
                     <input
+                      id="login-company-code"
                       type="text"
                       value={companyCode}
                       onChange={(e) => {
@@ -244,49 +255,57 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
                       placeholder="e.g. REVA or MSIR"
                       required
                       autoComplete="organization"
-                      className="w-full pl-10 pr-4 py-3 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-sm font-mono font-semibold text-[#172033] placeholder-[#94A3B8] focus:outline-none focus:border-[#3D78C5] focus:bg-white transition-all uppercase"
+                      className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[#F6F8FB] border border-[#CBD5E1] rounded-[8px] text-sm font-semibold text-[#0F172A] placeholder-[#5B6B7F]/70 focus:outline-none focus:border-[#2563EB] focus:bg-white transition-colors uppercase"
                     />
                   </div>
                 </div>
               )}
 
               <div>
-                <label className="text-xs font-bold text-[#172033] block mb-1.5">
+                <label htmlFor="login-user-id" className="text-xs font-semibold text-[#0F172A] block mb-1.5">
                   {isSuperAdminRoute ? 'Super Admin ID' : 'Employee ID / Admin ID'}
                 </label>
                 <div className="relative">
-                  <User className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#667085]" />
+                  <User className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#5B6B7F]" />
                   <input
+                    id="login-user-id"
                     type="text"
                     value={loginId}
                     onChange={(e) => {
                       setLoginId(e.target.value);
                       if (errorMessage) setErrorMessage(null);
                     }}
-                    placeholder={isSuperAdminRoute ? 'Enter Super Admin ID (e.g. SA_ROOT)' : "Enter Employee ID or 'admin'"}
+                    placeholder={isSuperAdminRoute ? 'Enter Super Admin ID' : "Enter Employee ID or 'admin'"}
                     required
                     autoComplete="username"
-                    className="w-full pl-10 pr-4 py-3 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-sm font-semibold text-[#172033] placeholder-[#94A3B8] focus:outline-none focus:border-[#3D78C5] focus:bg-white transition-all"
+                    className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[#F6F8FB] border border-[#CBD5E1] rounded-[8px] text-sm font-medium text-[#0F172A] placeholder-[#5B6B7F]/70 focus:outline-none focus:border-[#2563EB] focus:bg-white transition-colors"
                   />
                 </div>
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-bold text-[#172033]">Password</label>
+                  <label htmlFor="login-password" className="text-xs font-semibold text-[#0F172A]">
+                    Password
+                  </label>
                   <button
                     type="button"
                     onClick={() =>
-                      alert('Please contact your Company Administrator to issue a temporary password reset.')
+                      alert(
+                        isSuperAdminRoute
+                          ? 'Contact your platform security administrator for Super Admin credential recovery.'
+                          : 'Please contact your Company Administrator to issue a temporary password reset.'
+                      )
                     }
-                    className="text-xs font-semibold text-[#3D78C5] hover:underline"
+                    className="text-xs font-semibold text-[#1D4ED8] hover:underline py-1"
                   >
                     Forgot password?
                   </button>
                 </div>
                 <div className="relative">
-                  <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#667085]" />
+                  <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#5B6B7F]" />
                   <input
+                    id="login-password"
                     type={showPassword ? 'text' : 'password'}
                     value={password}
                     onChange={(e) => {
@@ -296,17 +315,17 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
                     placeholder="Enter your password"
                     required
                     autoComplete="current-password"
-                    className={`w-full pl-10 pr-10 py-3 bg-[#F8FAFC] border rounded-xl text-sm font-mono text-[#172033] placeholder-[#94A3B8] focus:outline-none focus:bg-white transition-all ${
+                    className={`w-full min-h-[44px] pl-10 pr-12 py-2.5 bg-[#F6F8FB] border rounded-[8px] text-sm text-[#0F172A] placeholder-[#5B6B7F]/70 focus:outline-none focus:bg-white transition-colors ${
                       errorMessage
-                        ? 'border-red-400 focus:border-red-500 ring-1 ring-red-300'
-                        : 'border-[#E4EAF1] focus:border-[#3D78C5]'
+                        ? 'border-[#B91C1C] focus:border-[#B91C1C]'
+                        : 'border-[#CBD5E1] focus:border-[#2563EB]'
                     }`}
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword(!showPassword)}
-                    className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[#667085] hover:text-[#172033] transition-colors p-1"
-                    title={showPassword ? 'Hide password' : 'Show password'}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-[8px] text-[#475569] hover:text-[#0F172A] transition-colors"
                   >
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
@@ -314,42 +333,38 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
               </div>
 
               {(!firebaseReady || errorMessage) && (
-                <div className="p-3 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2.5 text-xs text-red-700 animate-fade-in">
-                  <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
-                  <p className="font-semibold flex-1">
-                    {!firebaseReady
-                      ? 'Firebase environment configuration is missing. Contact your administrator to configure VITE_FIREBASE_* variables.'
-                      : errorMessage}
-                  </p>
-                </div>
+                <StateBanner
+                  variant="error"
+                  message={
+                    !firebaseReady
+                      ? 'Application authentication service is not configured. Please contact your system administrator.'
+                      : errorMessage || ''
+                  }
+                />
               )}
 
-              <div className="flex items-center justify-between pt-1">
-                <label className="flex items-center gap-2 cursor-pointer text-xs text-[#667085] font-medium">
+              <div className="flex items-center justify-between pt-0.5">
+                <label className="min-h-[44px] flex items-center gap-2 cursor-pointer text-xs text-[#475569] font-medium">
                   <input
                     type="checkbox"
                     checked={rememberMe}
                     onChange={(e) => setRememberMe(e.target.checked)}
-                    className="w-4 h-4 rounded text-[#3D78C5] focus:ring-[#3D78C5] border-[#E4EAF1]"
+                    className="w-4 h-4 rounded border-[#CBD5E1] text-[#0F2D52] focus:ring-[#2563EB]"
                   />
-                  <span>Remember this browser</span>
+                  <span>Keep me signed in on this browser</span>
                 </label>
-                <span className="text-[11px] text-emerald-700 font-medium flex items-center gap-1">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                  Token Auth Enforced
-                </span>
               </div>
 
               <button
                 type="submit"
                 disabled={isLoading || !firebaseReady}
-                className="w-full py-3.5 px-6 rounded-xl font-bold text-sm text-white bg-[#123B66] hover:bg-[#1b4e84] shadow-soft-md transition-all flex items-center justify-center gap-2 disabled:opacity-75"
+                className="w-full min-h-[44px] py-3 px-6 rounded-[8px] font-semibold text-sm text-white bg-[#0F2D52] hover:bg-[#163F73] transition-colors flex items-center justify-center gap-2 disabled:opacity-65"
               >
                 {isLoading ? (
                   <span>Verifying Credentials...</span>
                 ) : (
                   <>
-                    <span>Sign In Securely</span>
+                    <span>Sign In</span>
                     <ArrowRight className="w-4 h-4" />
                   </>
                 )}

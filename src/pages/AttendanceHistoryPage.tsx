@@ -22,6 +22,7 @@ import { RegularizationModal } from '../components/attendance/RegularizationModa
 import { getIstDateString, normalizeToIsoDateString } from '../utils/dateUtils';
 import { MONTH_NAMES, downloadFileBlob } from '../utils/monthlyAttendanceReport';
 import { sanitizeCsvCell } from '../utils/xlsxBuilder';
+import { PageHeader } from '../components/ui';
 
 export const AttendanceHistoryPage: React.FC = () => {
   const { user } = useAuth();
@@ -171,42 +172,36 @@ export const AttendanceHistoryPage: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6 animate-fade-in pb-12">
+    <div className="space-y-5 animate-fade-in pb-12">
       {/* Header with Title and Export Button */}
-      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <span className="text-xs font-bold uppercase tracking-wider text-[#3D78C5] bg-[#EAF2FB] px-2.5 py-0.5 rounded-full">
-            Logs & Records
-          </span>
-          <h2 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight mt-1.5">
-            Attendance History
-          </h2>
-          <p className="text-xs sm:text-sm text-[#667085] mt-1">
-            Complete audited logs with biometric timestamps, daily duration, and statuses.
-          </p>
-        </div>
+      <PageHeader
+        title="Attendance History"
+        subtitle="Complete audited logs with punch timestamps, daily working duration, and verified attendance statuses."
+        actions={
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setIsRegModalOpen(true)}
+              className="min-h-[44px] px-4 py-2 rounded-[8px] font-semibold text-xs text-[#0F172A] bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] transition-colors inline-flex items-center justify-center gap-1.5"
+            >
+              <Plus className="w-4 h-4 text-[#0F2D52]" />
+              <span>Apply Regularization</span>
+            </button>
 
-        <div className="flex items-center gap-2.5 flex-wrap self-start sm:self-auto">
-          <button
-            onClick={() => setIsRegModalOpen(true)}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] transition-colors flex items-center justify-center gap-1.5 shadow-soft-xs"
-          >
-            <Plus className="w-4 h-4 text-[#3D78C5]" />
-            <span>Apply Regularization</span>
-          </button>
-
-          <button
-            onClick={handleExport}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#194d82] shadow-soft-xs transition-colors flex items-center justify-center gap-2"
-          >
-            <Download className="w-4 h-4 text-[#F5C542]" />
-            <span>Export History (CSV)</span>
-          </button>
-        </div>
-      </div>
+            <button
+              type="button"
+              onClick={handleExport}
+              className="min-h-[44px] px-4 py-2 rounded-[8px] font-semibold text-xs text-white bg-[#0F2D52] hover:bg-[#163F73] transition-colors inline-flex items-center justify-center gap-2"
+            >
+              <Download className="w-4 h-4" />
+              <span>Export History (CSV)</span>
+            </button>
+          </div>
+        }
+      />
 
       {/* Filter and Search Bar */}
-      <div className="bg-white rounded-3xl p-5 border border-[#E4EAF1] shadow-soft-xs space-y-4">
+      <div className="bg-white rounded-[12px] p-4 border border-[#E2E8F0] space-y-4">
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
           {/* Search */}
           <div className="sm:col-span-6 relative">

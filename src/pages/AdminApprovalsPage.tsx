@@ -34,6 +34,7 @@ import {
   getEmployeeGrossSalaryPaise,
 } from '../utils/compOffHelpers';
 import { formatPaiseAsINR } from '../utils/moneyEngine';
+import { PageHeader, StatCard, StateBanner } from '../components/ui';
 
 const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 function getDayLabelFromIso(iso?: string): string {
@@ -197,118 +198,108 @@ export const AdminApprovalsPage: React.FC = () => {
     }
   };
 
+  const availableCompOffCount = compOffCredits.filter((c) => c.status === 'Available').length;
+
   return (
-    <div className="space-y-6 sm:space-y-8 animate-fade-in pb-12">
+    <div className="space-y-5 animate-fade-in pb-12">
       {/* Header */}
-      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-white bg-[#123B66] px-2.5 py-0.5 rounded-full flex items-center gap-1">
-              <ShieldCheck className="w-3.5 h-3.5 text-[#F5C542]" />
-              HR Decision Hub
-            </span>
-            <span className="text-xs text-[#667085]">
-              Administrative Approvals Workflow
-            </span>
-          </div>
+      <PageHeader
+        title="Approvals Hub"
+        subtitle="Review and process employee leave applications, short-duration permissions, attendance regularizations, and Comp Off credits with audit remarks."
+      />
 
-          <h2 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight mt-1.5">
-            Leave, Permission & Regularization Management
-          </h2>
-          <p className="text-xs sm:text-sm text-[#667085] mt-1">
-            Review and track employee leave applications and official short-duration permissions. Provide official approvals or rejections with audit remarks.
-          </p>
-        </div>
-
-        {/* Counter Badges (Requirement 6) */}
-        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-          <div className="p-3 rounded-2xl bg-blue-50 border border-blue-200 text-center min-w-[110px]">
-            <span className="text-[10px] font-bold uppercase text-[#123B66] block">Pending Leaves</span>
-            <span className="text-xl font-extrabold text-[#3D78C5] font-mono">{pendingLeaveCount}</span>
-          </div>
-          <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-center min-w-[110px]">
-            <span className="text-[10px] font-bold uppercase text-amber-800 block">Pending Permissions</span>
-            <span className="text-xl font-extrabold text-amber-700 font-mono">{pendingPermCount}</span>
-          </div>
-          <div className="p-3 rounded-2xl bg-purple-50 border border-purple-200 text-center min-w-[110px]">
-            <span className="text-[10px] font-bold uppercase text-purple-800 block">Regularizations</span>
-            <span className="text-xl font-extrabold text-purple-700 font-mono">{pendingRegCount}</span>
-          </div>
-        </div>
+      {/* 4 Balanced KPI Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <StatCard
+          label="Pending Leaves"
+          value={pendingLeaveCount}
+          meta="Awaiting HR decision"
+          icon={<CalendarDays className="w-4 h-4" />}
+          tone={pendingLeaveCount > 0 ? 'info' : 'neutral'}
+        />
+        <StatCard
+          label="Pending Permissions"
+          value={pendingPermCount}
+          meta="Short-duration exits"
+          icon={<Timer className="w-4 h-4" />}
+          tone={pendingPermCount > 0 ? 'warning' : 'neutral'}
+        />
+        <StatCard
+          label="Regularizations"
+          value={pendingRegCount}
+          meta="Missed / late punches"
+          icon={<Clock className="w-4 h-4" />}
+          tone={pendingRegCount > 0 ? 'danger' : 'neutral'}
+        />
+        <StatCard
+          label="Available Comp Off"
+          value={availableCompOffCount}
+          meta="Active ledger credits"
+          icon={<Sparkles className="w-4 h-4" />}
+          tone="success"
+        />
       </div>
 
       {actionBanner && (
-        <div
-          className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-xs ${
-            actionBanner.type === 'error'
-              ? 'bg-red-50 border-red-200 text-red-700'
-              : 'bg-emerald-50 border-emerald-200 text-emerald-800'
-          }`}
-        >
-          <div className="flex items-center gap-2">
-            {actionBanner.type === 'error' ? (
-              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            )}
-            <span className="font-semibold">{actionBanner.message}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setActionBanner(null)}
-            className="p-1 rounded-lg hover:bg-black/5"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+        <StateBanner
+          variant={actionBanner.type === 'error' ? 'error' : 'success'}
+          message={actionBanner.message}
+          onDismiss={() => setActionBanner(null)}
+        />
       )}
 
       {/* Main Switcher Tabs & Filter */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 p-1.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-2xl w-fit">
+      <div className="flex flex-col gap-3 border-b border-[#E2E8F0] pb-3">
+        <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
           <button
+            type="button"
             onClick={() => setActiveTab('leaves_permissions')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${activeTab === 'leaves_permissions'
-              ? 'bg-[#123B66] text-white shadow-soft-xs'
-              : 'text-[#667085] hover:text-[#172033]'
-              }`}
+            className={`min-h-[44px] px-4 py-2 rounded-[8px] text-xs font-semibold whitespace-nowrap shrink-0 transition-colors inline-flex items-center gap-2 ${
+              activeTab === 'leaves_permissions'
+                ? 'bg-[#0F2D52] text-white'
+                : 'bg-white border border-[#E2E8F0] text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
+            }`}
           >
-            <CalendarDays className="w-4 h-4 text-[#F5C542]" />
-            <span>Leave & Permission Requests</span>
+            <CalendarDays className="w-4 h-4" />
+            <span>Leave &amp; Permission Requests</span>
             {pendingLeaveCount + pendingPermCount > 0 && (
-              <span className="text-[10px] font-bold bg-[#3D78C5] text-white px-1.5 py-0.2 rounded-full">
+              <span className="text-[10px] font-bold bg-[#2563EB] text-white px-1.5 py-0.5 rounded-full tabular-nums">
                 {pendingLeaveCount + pendingPermCount}
               </span>
             )}
           </button>
 
           <button
+            type="button"
             onClick={() => setActiveTab('regularization')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${activeTab === 'regularization'
-              ? 'bg-[#123B66] text-white shadow-soft-xs'
-              : 'text-[#667085] hover:text-[#172033]'
-              }`}
+            className={`min-h-[44px] px-4 py-2 rounded-[8px] text-xs font-semibold whitespace-nowrap shrink-0 transition-colors inline-flex items-center gap-2 ${
+              activeTab === 'regularization'
+                ? 'bg-[#0F2D52] text-white'
+                : 'bg-white border border-[#E2E8F0] text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
+            }`}
           >
-            <Clock className="w-4 h-4 text-[#3D78C5]" />
+            <Clock className="w-4 h-4" />
             <span>Attendance Regularizations</span>
             {pendingRegCount > 0 && (
-              <span className="text-[10px] font-bold bg-[#EF4444] text-white px-1.5 py-0.2 rounded-full">
+              <span className="text-[10px] font-bold bg-[#B91C1C] text-white px-1.5 py-0.5 rounded-full tabular-nums">
                 {pendingRegCount}
               </span>
             )}
           </button>
 
           <button
+            type="button"
             onClick={() => setActiveTab('comp_off')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${activeTab === 'comp_off'
-              ? 'bg-[#123B66] text-white shadow-soft-xs'
-              : 'text-[#667085] hover:text-[#172033]'
-              }`}
+            className={`min-h-[44px] px-4 py-2 rounded-[8px] text-xs font-semibold whitespace-nowrap shrink-0 transition-colors inline-flex items-center gap-2 ${
+              activeTab === 'comp_off'
+                ? 'bg-[#0F2D52] text-white'
+                : 'bg-white border border-[#E2E8F0] text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
+            }`}
           >
-            <Sparkles className="w-4 h-4 text-[#F5C542]" />
-            <span>Comp Off Ledger & Payouts</span>
-            <span className="text-[10px] font-bold bg-emerald-600 text-white px-1.5 py-0.2 rounded-full">
-              {compOffCredits.filter((c) => c.status === 'Available').length}
+            <Sparkles className="w-4 h-4" />
+            <span>Comp Off Ledger &amp; Payouts</span>
+            <span className="text-[10px] font-bold bg-[#047857] text-white px-1.5 py-0.5 rounded-full tabular-nums">
+              {availableCompOffCount}
             </span>
           </button>
         </div>

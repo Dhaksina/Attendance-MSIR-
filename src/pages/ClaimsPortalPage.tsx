@@ -36,6 +36,7 @@ import { ClaimBuilderModal } from '../components/claims/ClaimBuilderModal';
 import { ClaimReviewAndHistoryModal } from '../components/claims/ClaimReviewAndHistoryModal';
 import { AdvanceManagementSection } from '../components/claims/AdvanceManagementSection';
 import { ClaimPaymentModal } from '../components/claims/ClaimPaymentModal';
+import { PageHeader } from '../components/ui';
 import {
   CLAIMS_REPORT_CATALOG,
   ClaimsFilterCriteria,
@@ -305,83 +306,68 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
   };
 
   return (
-    <div className="space-y-6 sm:space-y-8 animate-fade-in pb-12">
+    <div className="space-y-5 animate-fade-in pb-12">
       {/* Header Banner */}
-      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div>
+      <PageHeader
+        title={
+          portalMode === 'admin'
+            ? 'Claims, Advances & Reimbursements'
+            : portalMode === 'manager'
+              ? 'Team Expense Claim Approvals'
+              : 'My Monthly Expense Claims & Advances'
+        }
+        subtitle={
+          portalMode === 'admin'
+            ? `Company-wide claims review, site-wise advance ledgers, automatic site allowance, payments, and Excel reporting · ${entitlement.packageType}`
+            : portalMode === 'manager'
+              ? `Review, approve, reject, or return monthly expense claims for your ${assignedTeam.length} assigned team member(s).`
+              : 'Submit consolidated monthly customer/site visit claims, upload bills/tickets, track manager/admin comments, and monitor advances.'
+        }
+        actions={
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-white bg-[#123B66] px-2.5 py-0.5 rounded-full flex items-center gap-1">
-              <Receipt className="w-3.5 h-3.5 text-[#F5C542]" />
-              {portalMode === 'admin'
-                ? 'Admin Claims Hub'
-                : portalMode === 'manager'
-                  ? 'Manager Team Claims'
-                  : 'Employee Claims & Advances'}
-            </span>
-            <span className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
-              {entitlement.packageType} • {companyId}
-            </span>
+            {portalMode === 'employee' && (
+              <button
+                type="button"
+                onClick={handleOpenNewClaim}
+                className="min-h-[44px] px-4 py-2 rounded-[8px] font-semibold text-xs text-white bg-[#0F2D52] hover:bg-[#163F73] transition-colors inline-flex items-center gap-2"
+              >
+                <Plus className="w-4 h-4" />
+                <span>
+                  {currentMonthClaim
+                    ? currentMonthClaim.status === 'Draft'
+                      ? `Continue ${activeClaimMonth} Draft`
+                      : currentMonthClaim.status === 'Returned'
+                        ? `Fix & Resubmit ${activeClaimMonth}`
+                        : `Apply Claim (New Month)`
+                    : `Apply Monthly Claim`}
+                </span>
+              </button>
+            )}
+
+            {role === 'admin' && (
+              <button
+                type="button"
+                onClick={() => onNavigate('claims-settings')}
+                className="min-h-[44px] px-4 py-2 rounded-[8px] font-semibold text-xs text-white bg-[#0F2D52] hover:bg-[#163F73] transition-colors inline-flex items-center gap-1.5"
+              >
+                <Sliders className="w-4 h-4" />
+                <span>Claims Settings &amp; Rules</span>
+              </button>
+            )}
+
+            {portalMode === 'manager' && (
+              <button
+                type="button"
+                onClick={() => onNavigate('claims')}
+                className="min-h-[44px] px-4 py-2 rounded-[8px] font-semibold text-xs text-white bg-[#0F2D52] hover:bg-[#163F73] transition-colors inline-flex items-center gap-1.5"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Apply / View My Own Claims</span>
+              </button>
+            )}
           </div>
-
-          <h2 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight mt-2">
-            {portalMode === 'admin'
-              ? 'Claims, Advances & Reimbursements'
-              : portalMode === 'manager'
-                ? 'Team Expense Claim Approvals'
-                : 'My Monthly Expense Claims & Advances'}
-          </h2>
-          <p className="text-xs sm:text-sm text-[#667085] mt-1 max-w-2xl">
-            {portalMode === 'admin'
-              ? 'Company-wide claims review, site-wise advance ledgers, automatic site allowance, payments, and Excel reporting.'
-              : portalMode === 'manager'
-                ? `Review, approve, reject, or return monthly expense claims for your ${assignedTeam.length} assigned team member(s).`
-                : 'Submit consolidated monthly customer/site visit claims, upload bills/tickets, track manager/admin comments, and monitor advances.'}
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          {portalMode === 'employee' && (
-            <button
-              type="button"
-              onClick={handleOpenNewClaim}
-              className="px-5 py-3 rounded-2xl font-extrabold text-xs sm:text-sm text-white bg-[#123B66] hover:bg-[#194c80] shadow-soft-md transition-colors flex items-center gap-2"
-            >
-              <Plus className="w-4 h-4 text-[#F5C542]" />
-              <span>
-                {currentMonthClaim
-                  ? currentMonthClaim.status === 'Draft'
-                    ? `Continue ${activeClaimMonth} Draft`
-                    : currentMonthClaim.status === 'Returned'
-                      ? `Fix & Resubmit ${activeClaimMonth}`
-                      : `Apply Claim (New Month)`
-                  : `Apply Monthly Claim`}
-              </span>
-            </button>
-          )}
-
-          {role === 'admin' && (
-            <button
-              type="button"
-              onClick={() => onNavigate('claims-settings')}
-              className="px-4 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#1a4a7f] shadow-soft-xs transition-colors flex items-center gap-1.5"
-            >
-              <Sliders className="w-4 h-4 text-[#F5C542]" />
-              <span>Claims Settings & Rules</span>
-            </button>
-          )}
-
-          {portalMode === 'manager' && (
-            <button
-              type="button"
-              onClick={() => onNavigate('claims')}
-              className="px-4 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#194c80] shadow-soft-xs transition-colors flex items-center gap-1.5"
-            >
-              <Plus className="w-4 h-4 text-[#F5C542]" />
-              <span>Apply / View My Own Claims</span>
-            </button>
-          )}
-        </div>
-      </div>
+        }
+      />
 
       {moneyIntegrityWarnings.length > 0 && (
         <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-900 space-y-1">
@@ -772,7 +758,7 @@ export const ClaimsPortalPage: React.FC<ClaimsPortalPageProps> = ({ portalMode, 
                   : 'All Company Monthly Claims'}
             </h3>
             <p className="text-xs text-[#667085] mt-0.5">
-              Synced live across devices via Cloud Firestore ({companyId}).
+              Live company-wide expense claim records, automatically updated across devices.
             </p>
           </div>
 

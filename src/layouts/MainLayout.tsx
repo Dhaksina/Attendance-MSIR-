@@ -1,13 +1,20 @@
 import React, { useState } from 'react';
-import { Sidebar } from '../components/navigation/Sidebar';
+import { LogOut } from 'lucide-react';
+import {
+  activateNavItem,
+  Sidebar,
+  useActiveSubTabs,
+  useNavigationBadges,
+} from '../components/navigation/Sidebar';
 import { TopHeader } from '../components/navigation/TopHeader';
 import { MobileNav } from '../components/navigation/MobileNav';
 import { PageId } from '../types';
-import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useAttendance } from '../context/AttendanceContext';
 import { useClaims } from '../context/ClaimsContext';
 import { BrandLogo } from '../components/common/BrandLogo';
+import { SlideOverDrawer, StateBanner, UserAvatar } from '../components/ui';
+import { getNavigationGroupsForRole, isNavItemActive } from '../config/navigation';
 
 interface MainLayoutProps {
   currentPage: PageId;
@@ -25,102 +32,116 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
   const { policyLoadError, retryAttendancePolicyLoad } = useAttendance();
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
 
+  const navGroups = getNavigationGroupsForRole(role, claimsEnabled);
+  const badges = useNavigationBadges();
+  const { activeSaasTab, activeSettingsTab } = useActiveSubTabs();
+
   return (
-    <div className="min-h-screen bg-[#F8FAFC] flex">
-      {/* Desktop Sidebar */}
+    <div className="min-h-screen bg-[#F6F8FB] flex">
+      {/* Desktop Sidebar (lg+) */}
       <Sidebar currentPage={currentPage} onNavigate={onNavigate} />
 
-      {/* Mobile Drawer Overlay */}
-      {mobileDrawerOpen && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm lg:hidden flex">
-          <div className="w-72 bg-white h-full shadow-soft-xl flex flex-col justify-between animate-fade-in">
-            <div className="p-5 border-b border-[#E4EAF1] flex items-center justify-between">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <BrandLogo
-                  logoUrl={role === 'super_admin' ? null : companyBranding?.logoUrl}
-                  companyName={role === 'super_admin' ? 'AtomSI' : companyBranding?.displayName}
-                  variant="light"
-                />
-              </div>
-              <button
-                onClick={() => setMobileDrawerOpen(false)}
-                className="p-1.5 rounded-lg text-[#667085] hover:bg-[#F8FAFC]"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-4 space-y-4">
-              <div className="space-y-1">
-                {[
-                  { id: 'dashboard' as PageId, label: 'Dashboard', employeeOnly: true },
-                  { id: 'manager-dashboard' as PageId, label: 'Manager Dashboard', managerOnly: true },
-                  { id: 'manager-team' as PageId, label: 'Team Attendance View', managerOnly: true },
-                  { id: 'admin-dashboard' as PageId, label: 'Admin Overview', adminOnly: true },
-                  { id: 'admin-approvals' as PageId, label: 'Approvals Hub', approverOnly: true },
-                  { id: 'employee-management' as PageId, label: 'Employees', adminOnly: true },
-                  { id: 'monthly-reports' as PageId, label: 'Monthly Reports', adminOnly: true },
-                  { id: 'claims' as PageId, label: role === 'manager' ? 'My Claims & Advances' : 'Claims & Reimbursements', requiresClaims: true, nonAdminOnly: true },
-                  { id: 'manager-claims' as PageId, label: 'Team Claims Approvals', managerOnly: true, requiresClaims: true },
-                  { id: 'admin-claims' as PageId, label: 'Claims & Advances', adminOnly: true, requiresClaims: true },
-                  { id: 'claims-settings' as PageId, label: 'Claims Settings', adminOnly: true, requiresClaims: true },
-                  { id: 'attendance' as PageId, label: 'Attendance' },
-                  { id: 'attendance-history' as PageId, label: 'Attendance History' },
-                  { id: 'leave' as PageId, label: 'Leave Management' },
-                  { id: 'profile' as PageId, label: 'Employee Profile' },
-                  { id: 'reports' as PageId, label: 'Reports & Analytics' },
-                  { id: 'settings' as PageId, label: 'Settings' },
-                ]
-                  .filter((item) => {
-                    if (item.requiresClaims && !claimsEnabled) return false;
-                    if (role === 'admin') {
-                      return !item.employeeOnly && !item.managerOnly && !item.nonAdminOnly;
-                    }
-                    if (role === 'manager') {
-                      return !item.employeeOnly && !item.adminOnly;
-                    }
-                    return !item.adminOnly && !item.managerOnly && !item.approverOnly;
-                  })
-                  .map((item) => (
-                  <button
-                    key={item.id}
-                    onClick={() => {
-                      onNavigate(item.id);
-                      setMobileDrawerOpen(false);
-                    }}
-                    className={`w-full text-left px-3.5 py-2.5 rounded-xl font-bold text-xs transition-colors ${
-                      currentPage === item.id
-                        ? 'bg-[#123B66] text-white'
-                        : 'text-[#172033] hover:bg-[#EAF2FB] hover:text-[#3D78C5]'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
+      {/* Mobile & Tablet Slide-Over Navigation Drawer (<1024px) */}
+      <SlideOverDrawer
+        open={mobileDrawerOpen}
+        onClose={() => setMobileDrawerOpen(false)}
+        title="Navigation"
+        header={
+          <BrandLogo
+            logoUrl={role === 'super_admin' ? null : companyBranding?.logoUrl}
+            companyName={role === 'super_admin' ? 'AtomSI' : companyBranding?.displayName}
+            variant="light"
+          />
+        }
+        footer={
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <UserAvatar name={user?.name || user?.employeeId} src={user?.avatarUrl} size="sm" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-[#0F172A] truncate">
+                  {user?.name || user?.employeeId}
+                </p>
+                <p className="text-[11px] text-[#5B6B7F] truncate">{user?.employeeId}</p>
               </div>
             </div>
-
-            <div className="p-4 border-t border-[#E4EAF1] bg-[#F8FAFC]">
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-xs font-bold text-[#172033]">{user?.name}</p>
-                  <p className="text-[10px] text-[#667085]">{user?.employeeId}</p>
-                </div>
-                <button
-                  onClick={logout}
-                  className="text-xs text-red-600 font-bold hover:underline"
-                >
-                  Log out
-                </button>
-              </div>
-            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileDrawerOpen(false);
+                void logout();
+              }}
+              className="min-h-[44px] px-3 rounded-[8px] text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] inline-flex items-center gap-1.5 shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
           </div>
-          <div className="flex-1" onClick={() => setMobileDrawerOpen(false)} />
+        }
+      >
+        <div className="space-y-5">
+          {navGroups.map((group) => (
+            <div key={group.id}>
+              <div className="px-2.5 mb-1.5 flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-[0.05em] text-[#5B6B7F]">
+                  {group.label}
+                </span>
+                {group.roleTag && (
+                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE]">
+                    {group.roleTag}
+                  </span>
+                )}
+              </div>
+              <nav className="space-y-1">
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const isActive = isNavItemActive(item, currentPage, activeSaasTab, activeSettingsTab);
+                  const badgeCount = item.badgeKey ? Number(badges[item.badgeKey] || 0) : 0;
+
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-current={isActive ? 'page' : undefined}
+                      onClick={() => {
+                        activateNavItem(item, onNavigate);
+                        setMobileDrawerOpen(false);
+                      }}
+                      className={`w-full min-h-[44px] flex items-center justify-between px-3 py-2 rounded-[8px] text-[13px] font-medium transition-colors ${
+                        isActive
+                          ? 'bg-[#0F2D52] text-white font-semibold'
+                          : 'text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Icon
+                          className={`w-4 h-4 shrink-0 ${
+                            isActive ? 'text-[#F5C542]' : 'text-[#5B6B7F]'
+                          }`}
+                        />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {badgeCount > 0 && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold tabular-nums ${
+                            isActive
+                              ? 'bg-white/20 text-white'
+                              : 'bg-[#FEF2F2] text-[#B91C1C] border border-[#FECACA]'
+                          }`}
+                        >
+                          {badgeCount}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
+          ))}
         </div>
-      )}
+      </SlideOverDrawer>
 
       {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0 pb-16 lg:pb-0">
+      <div className="flex-1 flex flex-col min-w-0 pb-20 md:pb-0">
         <TopHeader
           currentPage={currentPage}
           onNavigate={onNavigate}
@@ -129,27 +150,24 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
 
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-7xl w-full mx-auto">
           {policyLoadError && (
-            <div className="mb-4 p-3.5 rounded-2xl bg-red-50 border border-red-200 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2 text-xs font-semibold text-red-800">
-                <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
-                <span>{policyLoadError}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => void retryAttendancePolicyLoad()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Retry Policy Load
-              </button>
-            </div>
+            <StateBanner
+              variant="error"
+              message={policyLoadError}
+              onRetry={() => void retryAttendancePolicyLoad()}
+              retryLabel="Retry Policy Load"
+              className="mb-4"
+            />
           )}
           {children}
         </main>
       </div>
 
-      {/* Mobile Bottom Navigation */}
-      <MobileNav currentPage={currentPage} onNavigate={onNavigate} />
+      {/* Role-Specific Mobile Bottom Navigation (<768px) */}
+      <MobileNav
+        currentPage={currentPage}
+        onNavigate={onNavigate}
+        onOpenMoreMenu={() => setMobileDrawerOpen(true)}
+      />
     </div>
   );
 };

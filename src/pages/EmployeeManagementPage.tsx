@@ -50,6 +50,7 @@ import {
   ALL_CALIBRATION_DEPARTMENT_NAMES,
   getRolesForDepartment,
 } from '../data/calibrationRoles';
+import { PageHeader, StatCard, StateBanner } from '../components/ui';
 
 export const EmployeeManagementPage: React.FC = () => {
   const {
@@ -92,7 +93,7 @@ export const EmployeeManagementPage: React.FC = () => {
     relievingDate: '',
     grossSalary: '',
     geofenceEnabled: true,
-    assignedGeofence: 'Science & Industrial Resources (Chromepet, Tambaram • 2km)',
+    assignedGeofence: 'Primary Office Geofence',
   });
   const [editSelectedSubordinateIds, setEditSelectedSubordinateIds] = useState<string[]>([]);
   const [editSubordinateSearchQuery, setEditSubordinateSearchQuery] = useState('');
@@ -206,7 +207,7 @@ export const EmployeeManagementPage: React.FC = () => {
     grossSalary: '',
     status: 'Active' as EmployeeDirectoryItem['status'],
     geofenceEnabled: true,
-    assignedGeofence: 'Science & Industrial Resources (Chromepet, Tambaram • 2km)',
+    assignedGeofence: 'Primary Office Geofence',
   }));
   const [selectedSubordinateIds, setSelectedSubordinateIds] = useState<string[]>([]);
   const [subordinateSearchQuery, setSubordinateSearchQuery] = useState('');
@@ -273,7 +274,7 @@ export const EmployeeManagementPage: React.FC = () => {
 
   // Permitted Geofence location perimeters
   const geofencePerimeterOptions = [
-    'Science & Industrial Resources (Chromepet, Tambaram • 2km)',
+    'Primary Office Geofence',
   ];
 
   const filteredEmployees = useMemo(() => {
@@ -374,7 +375,7 @@ export const EmployeeManagementPage: React.FC = () => {
         grossSalary: '',
         status: 'Active',
         geofenceEnabled: true,
-        assignedGeofence: 'Science & Industrial Resources (Chromepet, Tambaram • 2km)',
+        assignedGeofence: 'Primary Office Geofence',
       });
     } catch (err: any) {
       setErrorBanner(`Error creating employee: ${err?.message || 'Request failed.'}`);
@@ -407,7 +408,7 @@ export const EmployeeManagementPage: React.FC = () => {
       relievingDate: emp.relievingDate || '',
       grossSalary: existingGrossPaise !== undefined ? String(fromPaise(existingGrossPaise)) : '',
       geofenceEnabled: emp.geofenceEnabled !== false,
-      assignedGeofence: emp.assignedGeofence || 'Science & Industrial Resources (Chromepet, Tambaram • 2km)',
+      assignedGeofence: emp.assignedGeofence || 'Primary Office Geofence',
     });
   };
 
@@ -489,7 +490,7 @@ export const EmployeeManagementPage: React.FC = () => {
           await updateEmployee(target.employeeId, {
             geofenceEnabled: enable,
             assignedGeofence: enable
-              ? 'Science & Industrial Resources (Chromepet, Tambaram • 2km)'
+              ? 'Primary Office Geofence'
               : 'Exempted / Flexible',
           });
         }
@@ -567,98 +568,85 @@ export const EmployeeManagementPage: React.FC = () => {
   const geofenceExemptedCount = employees.filter((e) => e.geofenceEnabled === false).length;
 
   return (
-    <div className="space-y-6 sm:space-y-8 animate-fade-in pb-12">
+    <div className="space-y-5 animate-fade-in pb-12">
       {/* Toast Banners */}
       {errorBanner && (
-        <div className="bg-red-50 border border-red-200 text-red-900 p-4 rounded-2xl flex items-center justify-between shadow-soft-xs animate-fade-in">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-red-100 text-red-600 flex items-center justify-center flex-shrink-0">
-              <AlertTriangle className="w-5 h-5" />
-            </div>
-            <div>
-              <p className="text-xs font-bold text-red-900">Action Failed</p>
-              <p className="text-xs text-red-700 mt-0.5">{errorBanner}</p>
-            </div>
-          </div>
-          <button
-            onClick={() => setErrorBanner(null)}
-            className="p-1 rounded-lg text-red-600 hover:bg-red-100"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+        <StateBanner
+          variant="error"
+          title="Action Failed"
+          message={errorBanner}
+          onDismiss={() => setErrorBanner(null)}
+        />
       )}
 
       {successBanner && (
-        <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 p-4 rounded-2xl flex items-center justify-between shadow-soft-xs animate-fade-in">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-600 flex items-center justify-center flex-shrink-0">
-              <CheckCircle2 className="w-5 h-5" />
-            </div>
-            <div>
-              <p className="text-xs font-bold text-emerald-900">Success</p>
-              <p className="text-xs text-emerald-700 mt-0.5">{successBanner}</p>
-            </div>
-          </div>
-          <button
-            onClick={() => setSuccessBanner(null)}
-            className="p-1 rounded-lg text-emerald-600 hover:bg-emerald-100"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+        <StateBanner
+          variant="success"
+          title="Success"
+          message={successBanner}
+          onDismiss={() => setSuccessBanner(null)}
+        />
       )}
 
       {/* Header */}
-      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-[#3D78C5] bg-[#EAF2FB] px-2.5 py-0.5 rounded-full">
-              Admin Control Center
-            </span>
-            <span className="text-xs text-[#667085]">
-              Full Employee Lifecycle & Geofence Access
-            </span>
+      <PageHeader
+        title="Employee Directory & Geofence Settings"
+        subtitle="Create employee accounts, assign reporting managers, configure geofence verification policies, and manage active logins."
+        actions={
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => {
+                setForm((prev) => ({
+                  ...prev,
+                  employeeId: getNextEmployeeId(employees),
+                  manager: allManagerOptions.includes(prev.manager) ? prev.manager : (allManagerOptions[0] || ''),
+                }));
+                setIsAddModalOpen(true);
+              }}
+              className="min-h-[44px] px-4 py-2 rounded-[8px] font-semibold text-xs text-white bg-[#0F2D52] hover:bg-[#163F73] transition-colors inline-flex items-center justify-center gap-2"
+            >
+              <UserPlus className="w-4 h-4" />
+              <span>Add Employee</span>
+            </button>
           </div>
-          <h2 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight mt-1.5">
-            Employee Directory & Geofence Settings
-          </h2>
-          <p className="text-xs sm:text-sm text-[#667085] mt-1">
-            Create employee accounts, assign reporting managers, configure geofence verification policies, and manage active logins.
-          </p>
-        </div>
+        }
+      />
 
-        <div className="flex items-center gap-2.5 self-start sm:self-auto flex-wrap">
-          <button
-            onClick={() => {
-              const el = document.getElementById('employee-directory-table');
-              if (el) el.scrollIntoView({ behavior: 'smooth' });
-            }}
-            className="px-5 py-3 rounded-2xl font-extrabold text-xs sm:text-sm text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] shadow-soft-xs transition-colors flex items-center justify-center gap-2"
-          >
-            <Users className="w-4 h-4 text-[#3D78C5]" />
-            <span>Manage Employees</span>
-          </button>
-
-          <button
-            onClick={() => {
-              setForm((prev) => ({
-                ...prev,
-                employeeId: getNextEmployeeId(employees),
-                manager: allManagerOptions.includes(prev.manager) ? prev.manager : (allManagerOptions[0] || ''),
-              }));
-              setIsAddModalOpen(true);
-            }}
-            className="px-5 py-3 rounded-2xl font-extrabold text-xs sm:text-sm text-white bg-[#123B66] hover:bg-[#194c80] shadow-soft-md transition-colors flex items-center justify-center gap-2"
-          >
-            <UserPlus className="w-4 h-4 text-[#F5C542]" />
-            <span>Add Employee</span>
-          </button>
-        </div>
+      {/* Workforce Summary KPIs */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <StatCard
+          label="Total Staff"
+          value={employees.length}
+          meta={`${activeCount} active · ${inactiveCount} inactive`}
+          icon={<Users className="w-4 h-4" />}
+          tone="info"
+        />
+        <StatCard
+          label="Active Employees"
+          value={activeCount}
+          meta="Currently enabled logins"
+          icon={<UserCheck className="w-4 h-4" />}
+          tone="success"
+        />
+        <StatCard
+          label="Geofence Mandatory"
+          value={geofenceMandatoryCount}
+          meta="Verified office boundary"
+          icon={<ShieldCheck className="w-4 h-4" />}
+          tone="neutral"
+        />
+        <StatCard
+          label="Field / Exempted"
+          value={geofenceExemptedCount}
+          meta="Location pinning permitted"
+          icon={<MapPin className="w-4 h-4" />}
+          tone="warning"
+        />
       </div>
 
       {/* Filter and Search Bar */}
-      <div id="employee-directory-table" className="bg-white rounded-3xl p-5 border border-[#E4EAF1] shadow-soft-xs flex flex-col xl:flex-row gap-3 items-center justify-between">
+      <div id="employee-directory-table" className="bg-white rounded-[12px] p-4 border border-[#E2E8F0] shadow-soft-xs flex flex-col xl:flex-row gap-3 items-center justify-between">
         <div className="relative w-full xl:max-w-md">
           <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#667085]" />
           <input
@@ -741,7 +729,7 @@ export const EmployeeManagementPage: React.FC = () => {
             onChange={(e) => setDepartmentFilter(e.target.value)}
             className="px-3.5 py-2.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium text-[#172033] focus:outline-none focus:border-[#3D78C5]"
           >
-            <option value="All">All Calibration Departments</option>
+            <option value="All">All Departments</option>
             {ALL_CALIBRATION_DEPARTMENT_NAMES.map((name) => (
               <option key={name} value={name}>
                 {name}
@@ -2116,7 +2104,7 @@ export const EmployeeManagementPage: React.FC = () => {
                   }`}
                 >
                   {viewEmployee.geofenceEnabled !== false
-                    ? `Mandatory (${viewEmployee.assignedGeofence || 'MSIR HQ 2km'})`
+                    ? `Mandatory (${viewEmployee.assignedGeofence || 'Configured Office Geofence'})`
                     : 'Exempted / Flexible Remote'}
                 </span>
               </div>
