@@ -457,6 +457,10 @@ export function getPageMeta(
   activeSaasTab?: SaasPortalTab,
   activeSettingsTab?: SettingsTabTarget
 ): { title: string; group: string } {
+  if (page === 'notifications') {
+    return { title: 'Notifications', group: role === 'super_admin' ? 'Platform' : 'Workspace' };
+  }
+
   if (role === 'super_admin' || page === 'super-admin-dashboard') {
     switch (activeSaasTab) {
       case 'billing-dashboard':
@@ -491,8 +495,6 @@ export function getPageMeta(
       return { title: 'Leave Management', group: role === 'manager' ? 'My Workspace' : 'Employee Portal' };
     case 'profile':
       return { title: 'Profile', group: role === 'manager' ? 'My Workspace' : 'Employee Portal' };
-    case 'notifications':
-      return { title: 'Notifications', group: 'Workspace' };
     case 'manager-dashboard':
       return { title: 'Manager Dashboard', group: 'My Team' };
     case 'manager-team':

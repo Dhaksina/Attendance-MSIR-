@@ -27,6 +27,7 @@ import {
 import { useAttendance } from '../context/AttendanceContext';
 import { PageId, EmployeeDirectoryItem } from '../types';
 import { EmployeeLocationModal } from '../components/attendance/EmployeeLocationModal';
+import { EmployeeMonthlyCalendarView } from '../components/attendance/EmployeeMonthlyCalendarView';
 import { getIstDateString, getIstNow, getIstNowParts } from '../utils/dateUtils';
 import { calculateAllEmployeesMonthlyAttendance, MONTH_NAMES } from '../utils/monthlyAttendanceReport';
 import {
@@ -38,6 +39,10 @@ import {
 import { formatStorageBytes, getStorageWarningMeta } from '../utils/storageFormat';
 import { PageHeader, StatCard, StatusBadge, UserAvatar } from '../components/ui';
 import { dispatchSettingsTab } from '../config/navigation';
+import { useAuth } from '../context/AuthContext';
+import { dbService } from '../services/dbService';
+import { getRollingStartDate, mergeQueryBucketsById } from '../utils/queryHelpers';
+import type { DailyAttendanceRecord } from '../types';
 
 interface AdminDashboardPageProps {
   onNavigate: (page: PageId) => void;
@@ -57,12 +62,42 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
     deleteEmployee,
   } = useAttendance();
 
+  const { user, companyId, role } = useAuth();
   const [selectedDept, setSelectedDept] = useState('All');
+  const [selectedWorkforceEmployee, setSelectedWorkforceEmployee] = useState<EmployeeDirectoryItem | null>(null);
   const [locationModalEmployee, setLocationModalEmployee] = useState<EmployeeDirectoryItem | null>(null);
   const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [storageStatus, setStorageStatus] = useState<CompanyStorageStatusResponse | null>(null);
   const [billingOverview, setBillingOverview] = useState<CompanyBillingOverviewResponse | null>(null);
+  const [recentAttendanceSnap, setRecentAttendanceSnap] = useState<DailyAttendanceRecord[]>([]);
+
+  React.useEffect(() => {
+    if (!companyId || !user?.employeeId || role !== 'admin') return;
+    const controller = new AbortController();
+    const startDate = getRollingStartDate(attendanceCalendarPolicy?.timezone, 62);
+    dbService
+      .getAttendanceRecords(
+        { companyId, role, employeeId: user.employeeId },
+        { startDate, signal: controller.signal }
+      )
+      .then((rows) => {
+        if (!controller.signal.aborted) setRecentAttendanceSnap(rows);
+      })
+      .catch(() => {});
+    return () => {
+      controller.abort();
+    };
+  }, [companyId, role, user?.employeeId, attendanceCalendarPolicy?.timezone]);
+
+  const mergedTrendAttendance = React.useMemo(
+    () =>
+      mergeQueryBucketsById<DailyAttendanceRecord>(
+        { recent: recentAttendanceSnap, live: attendanceHistory },
+        { companyId: companyId || undefined }
+      ),
+    [recentAttendanceSnap, attendanceHistory, companyId]
+  );
 
   React.useEffect(() => {
     let active = true;
@@ -186,7 +221,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
         month: mo,
         leaves: leaveRequests,
         regularizations: regularizationRequests,
-        historicalRecords: attendanceHistory,
+        historicalRecords: mergedTrendAttendance,
         systemDate: istNow,
         calendarPolicy: attendanceCalendarPolicy,
       });
@@ -206,7 +241,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
       });
     }
     return points;
-  }, [activeEmployees, leaveRequests, regularizationRequests, attendanceHistory, istParts.year, istParts.month0, attendanceCalendarPolicy]);
+  }, [activeEmployees, leaveRequests, regularizationRequests, mergedTrendAttendance, istParts.year, istParts.month0, attendanceCalendarPolicy]);
 
   const peakTrendRate = monthlyTrendData.reduce((mx, d) => Math.max(mx, d.rate), 0);
   const previousMonthRate = monthlyTrendData.length >= 2 ? monthlyTrendData[monthlyTrendData.length - 2].rate : 0;
@@ -219,6 +254,18 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
     storageStatus?.storageQuotaBytes && storageStatus.storageQuotaBytes > 0
       ? Math.max(0, storageStatus.storageQuotaBytes - storageStatus.storageUsedBytes)
       : null;
+
+  if (selectedWorkforceEmployee) {
+    return (
+      <div className="pb-10">
+        <EmployeeMonthlyCalendarView
+          employee={selectedWorkforceEmployee}
+          onBack={() => setSelectedWorkforceEmployee(null)}
+          backLabel="Back to Admin Dashboard"
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6 pb-10">
@@ -767,7 +814,9 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
             return (
               <div
                 key={emp.id}
-                className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center gap-3 group relative hover:border-[#CBD5E1] transition-all"
+                onClick={() => setSelectedWorkforceEmployee(emp)}
+                className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center gap-3 group relative hover:border-[#3D78C5] hover:bg-[#EAF2FB]/40 transition-all cursor-pointer"
+                title={`Open full attendance, leave & comp-off view for ${emp.fullName}`}
               >
                 <UserAvatar name={emp.fullName} src={emp.avatarUrl} size="md" />
                 <div className="min-w-0 flex-1">
@@ -794,7 +843,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
                   {/* Where the employee is - Location indicator */}
                   {todayRes.checkIn && emp.todayLocation && (
                     <button
-                      onClick={() => setLocationModalEmployee(emp)}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setLocationModalEmployee(emp);
+                      }}
                       className="text-[10px] text-[#123B66] bg-[#EAF2FB] hover:bg-[#d5e7fa] px-2 py-0.5 rounded-lg flex items-center gap-1 mt-1.5 transition-colors max-w-full text-left font-medium"
                       title={`View ${emp.fullName}'s exact punch location`}
                     >

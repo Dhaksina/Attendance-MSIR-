@@ -27,16 +27,36 @@ const jiti = jitiFactory(import.meta.url, { interopDefault: true });
 
 const unwrapDefault = (m) => (m && typeof m === 'object' && 'default' in m ? m.default : m);
 
-function getFutureWeekdayIst(offsetDays = 1) {
-  const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
-  const d = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate() + offsetDays));
-  while (d.getUTCDay() === 0) {
+// Matches DEFAULT_WEEKLY_OFFS ([0, 6]) and DEFAULT_HOLIDAYS_SET in api/approvals/action.ts
+const DEFAULT_TEST_HOLIDAYS = new Set([
+  '2026-01-01', '2026-01-15', '2026-01-26', '2026-03-04', '2026-04-03',
+  '2026-04-14', '2026-05-01', '2026-08-15', '2026-09-17', '2026-10-02',
+  '2026-10-20', '2026-11-08', '2026-12-25',
+  '2027-01-01', '2027-01-15', '2027-01-26', '2027-03-22', '2027-03-26',
+  '2027-04-14', '2027-05-01', '2027-08-15', '2027-10-02', '2027-10-10',
+  '2027-10-29', '2027-12-25',
+]);
+
+function getFutureWorkingDayIst(startIso, minOffsetDays = 1) {
+  let d;
+  if (startIso) {
+    const [y, m, day] = startIso.split('-').map(Number);
+    d = new Date(Date.UTC(y, m - 1, day + minOffsetDays));
+  } else {
+    const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+    d = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate() + minOffsetDays));
+  }
+  while (true) {
+    const dow = d.getUTCDay();
+    const iso = d.toISOString().slice(0, 10);
+    if (dow !== 0 && dow !== 6 && !DEFAULT_TEST_HOLIDAYS.has(iso)) {
+      return iso;
+    }
     d.setUTCDate(d.getUTCDate() + 1);
   }
-  return d.toISOString().slice(0, 10);
 }
-const FUTURE_LEAVE_DATE_1 = getFutureWeekdayIst(1);
-const FUTURE_LEAVE_DATE_2 = getFutureWeekdayIst(2);
+const FUTURE_LEAVE_DATE_1 = getFutureWorkingDayIst(null, 1);
+const FUTURE_LEAVE_DATE_2 = getFutureWorkingDayIst(FUTURE_LEAVE_DATE_1, 1);
 const loginHandler = unwrapDefault(jiti('../api/auth/login.ts'));
 const adminEmpHandler = unwrapDefault(jiti('../api/admin/employees.ts'));
 const adminSettingsHandler = unwrapDefault(jiti('../api/admin/settings.ts'));

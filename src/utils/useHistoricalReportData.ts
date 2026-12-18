@@ -138,7 +138,7 @@ export function useHistoricalReportData({
     [calendarPolicy?.timezone]
   );
 
-  const requiresHistoricalFetch = periodRange.startDate < rollingStartDate;
+  const requiresHistoricalFetch = role === 'admin' || periodRange.startDate < rollingStartDate;
   const rangeKey = `${companyId || ''}:${role}:${employeeId || ''}:${periodRange.startDate}:${periodRange.endDate}`;
 
   const [fetchedState, setFetchedState] = useState<FetchedHistoricalDataset | null>(null);

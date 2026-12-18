@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { NotificationProvider } from './context/NotificationContext';
 import { AttendanceProvider } from './context/AttendanceContext';
 import { ClaimsProvider, useClaims } from './context/ClaimsContext';
 import { MainLayout } from './layouts/MainLayout';
@@ -84,7 +85,7 @@ const AppContent: React.FC = () => {
     }
 
     if (role === 'super_admin') {
-      if (currentPage !== 'super-admin-dashboard') {
+      if (currentPage !== 'super-admin-dashboard' && currentPage !== 'notifications') {
         setCurrentPage('super-admin-dashboard');
       }
       return;
@@ -145,6 +146,9 @@ const AppContent: React.FC = () => {
 
   const renderPage = () => {
     if (role === 'super_admin') {
+      if (currentPage === 'notifications') {
+        return <NotificationsPage onNavigate={setCurrentPage} />;
+      }
       return <SuperAdminDashboardPage />;
     }
 
@@ -160,7 +164,7 @@ const AppContent: React.FC = () => {
       case 'profile':
         return <ProfilePage onNavigate={setCurrentPage} />;
       case 'notifications':
-        return <NotificationsPage />;
+        return <NotificationsPage onNavigate={setCurrentPage} />;
       case 'admin-dashboard':
         return role === 'admin' ? (
           <AdminDashboardPage onNavigate={setCurrentPage} />
@@ -275,11 +279,13 @@ export default function App() {
   return (
     <ErrorBoundary>
       <AuthProvider>
-        <AttendanceProvider>
-          <ClaimsProvider>
-            <AppContent />
-          </ClaimsProvider>
-        </AttendanceProvider>
+        <NotificationProvider>
+          <AttendanceProvider>
+            <ClaimsProvider>
+              <AppContent />
+            </ClaimsProvider>
+          </AttendanceProvider>
+        </NotificationProvider>
       </AuthProvider>
     </ErrorBoundary>
   );

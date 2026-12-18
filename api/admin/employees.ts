@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { FieldValue } from 'firebase-admin/firestore';
 import {
+  dispatchNotificationSafely,
+  resolveCompanyAdminRecipients,
+} from '../_lib/notificationService';
+import {
   appendAuditLogInTx,
   authDirectoryDocId,
   generateStrongTempPassword,
@@ -429,6 +433,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           updatedAt: nowIso,
         };
 
+        let pendingLimitWarning: {
+          warningLevel: string;
+          usagePercent: number;
+          activeCount: number;
+          maxLimit: number;
+        } | null = null;
+
         await db.runTransaction(async (tx) => {
           const [txEmpSnap, txMapSnap] = await Promise.all([tx.get(empRef), tx.get(mapRef)]);
           if (txEmpSnap.exists || txMapSnap.exists) {
@@ -478,20 +489,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               }
               const nextUsage = computeEmployeeUsage(txActiveCount + 1, txLimit);
               if (nextUsage.warningLevel !== 'none') {
-                const warnRef = db.collection(`companies/${caller.companyId}/notifications`).doc();
-                tx.set(warnRef, {
-                  companyId: caller.companyId,
-                  targetRole: 'admin',
-                  type: 'EMPLOYEE_LIMIT_WARNING',
-                  title: nextUsage.warningLevel === 'blocked_100'
-                    ? 'Employee Allowance Reached (100%)'
-                    : `Employee Allowance Warning (${nextUsage.usagePercent}%)`,
-                  message: `Active employees: ${nextUsage.activeCount}/${nextUsage.maxLimit} (${nextUsage.usagePercent}%).`,
-                  activeEmployees: nextUsage.activeCount,
-                  maxEmployeeLimit: nextUsage.maxLimit,
-                  read: false,
-                  createdAt: nowIso,
-                });
+                pendingLimitWarning = {
+                  warningLevel: nextUsage.warningLevel,
+                  usagePercent: nextUsage.usagePercent,
+                  activeCount: nextUsage.activeCount,
+                  maxLimit: nextUsage.maxLimit,
+                };
               }
             }
           }
@@ -546,6 +549,45 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             },
           });
         });
+
+        const admins = await resolveCompanyAdminRecipients(db, caller.companyId);
+        if (pendingLimitWarning) {
+          const w = pendingLimitWarning;
+          await dispatchNotificationSafely(
+            {
+              eventType: 'EMPLOYEE_LIMIT_WARNING',
+              companyId: caller.companyId,
+              category: 'billing',
+              title:
+                w.warningLevel === 'blocked_100'
+                  ? 'Employee Allowance Reached (100%)'
+                  : `Employee Allowance Warning (${w.usagePercent}%)`,
+              message: `Active employees: ${w.activeCount}/${w.maxLimit} (${w.usagePercent}%).`,
+              entityType: 'company',
+              entityId: caller.companyId,
+              actionUrl: '/settings?tab=billing',
+              idempotencyKey: `emp_limit_warn:${caller.companyId}:${w.activeCount}:${w.maxLimit}:${w.warningLevel}`,
+              priority: 'important',
+            },
+            admins,
+            { db }
+          );
+        }
+        await dispatchNotificationSafely(
+          {
+            eventType: 'EMPLOYEE_CREATED',
+            companyId: caller.companyId,
+            category: 'system',
+            title: 'New Employee Added',
+            message: `${fullName} (${empId}) has been added to the company directory.`,
+            entityType: 'employee',
+            entityId: empId,
+            actionUrl: '/employee-management',
+            idempotencyKey: `employee_created:${caller.companyId}:${empId}`,
+          },
+          admins,
+          { db, excludeUid: caller.uid }
+        );
 
         return sendJson(res, 201, {
           employee: employeeDoc,
@@ -1306,6 +1348,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               error: 'Failed to update Firebase Auth status; employee status change rolled back safely.',
             });
           }
+        }
+
+        try {
+          const statusAdmins = await resolveCompanyAdminRecipients(db, caller.companyId);
+          const isDeactivated = statusTx.nextStatus === 'Inactive';
+          await dispatchNotificationSafely(
+            {
+              eventType: isDeactivated ? 'EMPLOYEE_DEACTIVATED' : 'EMPLOYEE_ACTIVATED',
+              companyId: caller.companyId,
+              category: 'system',
+              title: isDeactivated ? 'Employee Deactivated' : 'Employee Reactivated',
+              message: `${String(statusTx.emp?.fullName || empId)} (${empId}) status changed to ${statusTx.nextStatus}.`,
+              entityType: 'employee',
+              entityId: empId,
+              actionUrl: '/employee-management',
+              idempotencyKey: `emp_status:${caller.companyId}:${empId}:${statusTx.nextStatus}:${new Date().toISOString().slice(0, 16)}`,
+            },
+            statusAdmins,
+            { db, excludeUid: caller.uid }
+          );
+        } catch (notifErr: any) {
+          console.warn(`[notification] employee status dispatch skipped: ${String(notifErr?.message || 'unknown').slice(0, 120)}`);
         }
 
         return sendJson(res, 200, {

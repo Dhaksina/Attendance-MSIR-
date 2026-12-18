@@ -502,10 +502,23 @@ export const claimsDbService = {
       true,
       [
         { key: 'claims_recent', constraints: [where('claimMonthKey', '>=', recentMonthKey)] },
-        { key: 'claims_pending', constraints: [where('status', '==', 'Pending')] },
-        { key: 'claims_mgr_approved', constraints: [where('status', '==', 'Manager Approved')] },
-        { key: 'claims_approved_unpaid', constraints: [where('status', '==', 'Approved')] },
-        { key: 'claims_returned', constraints: [where('status', '==', 'Returned')] },
+        {
+          key: 'claims_unresolved',
+          constraints: [
+            where('status', 'in', [
+              'Draft',
+              'Submitted',
+              'Pending',
+              'Returned',
+              'Manager Approved',
+              'Pending Admin Review',
+              'Partially Approved',
+              'Approved',
+              'Awaiting Payment',
+              'Partially Paid',
+            ]),
+          ],
+        },
       ],
       options
     );

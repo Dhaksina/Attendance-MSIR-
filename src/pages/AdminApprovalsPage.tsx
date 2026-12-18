@@ -19,7 +19,10 @@ import {
   BadgeAlert,
 } from 'lucide-react';
 import { useAttendance } from '../context/AttendanceContext';
-import { RegularizationRequest, LeaveRequest } from '../types';
+import { useAuth } from '../context/AuthContext';
+import { dbService } from '../services/dbService';
+import { getRollingStartDate, mergeQueryBucketsById } from '../utils/queryHelpers';
+import { RegularizationRequest, LeaveRequest, DailyAttendanceRecord } from '../types';
 import { DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
 import {
   DEFAULT_WEEKLY_OFF_DAYS,
@@ -66,7 +69,36 @@ export const AdminApprovalsPage: React.FC = () => {
     attendanceCalendarPolicy,
   } = useAttendance();
 
+  const { user, companyId, role } = useAuth();
   const [activeTab, setActiveTab] = useState<'leaves_permissions' | 'regularization' | 'comp_off'>('leaves_permissions');
+  const [compOffAttendanceSnap, setCompOffAttendanceSnap] = useState<DailyAttendanceRecord[]>([]);
+
+  React.useEffect(() => {
+    if (activeTab !== 'comp_off' || !companyId || !user?.employeeId || role !== 'admin') return;
+    const controller = new AbortController();
+    const startDate = getRollingStartDate(attendanceCalendarPolicy?.timezone, 62);
+    dbService
+      .getAttendanceRecords(
+        { companyId, role, employeeId: user.employeeId },
+        { startDate, signal: controller.signal }
+      )
+      .then((rows) => {
+        if (!controller.signal.aborted) setCompOffAttendanceSnap(rows);
+      })
+      .catch(() => {});
+    return () => {
+      controller.abort();
+    };
+  }, [activeTab, companyId, role, user?.employeeId, attendanceCalendarPolicy?.timezone]);
+
+  const mergedCompOffAttendance = React.useMemo(
+    () =>
+      mergeQueryBucketsById<DailyAttendanceRecord>(
+        { recent: compOffAttendanceSnap, live: attendanceHistory },
+        { companyId: companyId || undefined }
+      ),
+    [compOffAttendanceSnap, attendanceHistory, companyId]
+  );
   const [payoutEmpId, setPayoutEmpId] = useState<string>('');
   const [payoutMonthKey, setPayoutMonthKey] = useState<string>(() => {
     const ist = getIstNowParts();
@@ -872,7 +904,7 @@ export const AdminApprovalsPage: React.FC = () => {
               const decidedByKey = new Map(
                 compOffCredits.map((c) => [`${c.employeeId.toLowerCase()}_${normalizeToIsoDateString(c.earnedDate)}`, c])
               );
-              const weeklyOffPresents = attendanceHistory.filter((r) => {
+              const weeklyOffPresents = mergedCompOffAttendance.filter((r) => {
                 if (
                   r.status !== 'Present' ||
                   !r.checkIn ||

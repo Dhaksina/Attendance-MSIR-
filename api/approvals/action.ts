@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import {
+  dispatchNotificationSafely,
+  resolveApproverRecipients,
+  resolveEmployeeRecipient,
+} from '../_lib/notificationService';
+import {
   appendAuditLogInTx,
   getAdminDb,
   getClientIp,
@@ -412,6 +417,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           return docPayload;
         });
 
+        try {
+          const isPermissionNotif = isPermission;
+          const approvers = await resolveApproverRecipients(db, caller.companyId, caller.employeeId, {
+            managerEmployeeIdHint: (created as any).managerEmployeeId || null,
+          });
+          await dispatchNotificationSafely(
+            {
+              eventType: isPermissionNotif ? 'PERMISSION_REQUEST_SUBMITTED' : 'LEAVE_REQUEST_SUBMITTED',
+              companyId: caller.companyId,
+              category: 'leave',
+              title: isPermissionNotif ? 'New Permission Request' : 'New Leave Request',
+              message: `${created.employeeName || caller.employeeId} submitted a ${created.leaveType} request (${created.fromDate}${created.toDate && created.toDate !== created.fromDate ? ` to ${created.toDate}` : ''}).`,
+              entityType: 'leave_request',
+              entityId: created.id,
+              actionUrl: approvers.some((r) => r.role === 'manager') ? '/manager-approvals' : '/admin-approvals',
+              idempotencyKey: `leave_submitted:${caller.companyId}:${created.id}`,
+            },
+            approvers,
+            { db, excludeUid: caller.uid }
+          );
+        } catch (notifErr: any) {
+          console.warn(`[notification] leave submit dispatch skipped: ${String(notifErr?.message || 'unknown').slice(0, 120)}`);
+        }
+
         return sendJson(res, 200, { success: true, request: created });
       } catch (err: any) {
         return sendJson(res, err?.statusCode || 500, {
@@ -544,6 +573,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         });
         return docPayload;
       });
+
+      const approvers = await resolveApproverRecipients(db, caller.companyId, caller.employeeId, {
+        managerEmployeeIdHint: (created as any).managerEmployeeId || null,
+      });
+      await dispatchNotificationSafely(
+        {
+          eventType: 'REGULARIZATION_REQUEST_SUBMITTED',
+          companyId: caller.companyId,
+          category: 'attendance',
+          title: 'New Attendance Regularization Request',
+          message: `${created.employeeName || caller.employeeId} requested regularization for ${created.date} (${created.punchType}).`,
+          entityType: 'regularization_request',
+          entityId: created.id,
+          actionUrl: approvers.some((r) => r.role === 'manager') ? '/manager-approvals' : '/admin-approvals',
+          idempotencyKey: `reg_submitted:${caller.companyId}:${created.id}`,
+        },
+        approvers,
+        { db, excludeUid: caller.uid }
+      );
 
       return sendJson(res, 200, { success: true, request: created });
     } catch (err: any) {
@@ -897,10 +945,58 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         details: { targetEmployeeId: targetEmpId, remarks: remarks || null },
       });
 
-      return { requestId, status: decision, targetEmpId };
+      const isPermissionDecision =
+        entity === 'leave' &&
+        (reqData.category === 'Permission' || String(reqData.leaveType || '').toLowerCase().includes('permission'));
+      return { requestId, status: decision, targetEmpId, isPermissionDecision };
     });
 
-    return sendJson(res, 200, outcome);
+    try {
+      const empRecipient = await resolveEmployeeRecipient(db, caller.companyId, outcome.targetEmpId);
+      if (empRecipient) {
+        const isLeaveEntity = entity === 'leave';
+        const isPerm = Boolean(outcome.isPermissionDecision);
+        const approved = outcome.status === 'Approved';
+        const statusWord = approved ? 'Approved' : 'Rejected';
+        const eventType = isPerm
+          ? `PERMISSION_${String(outcome.status).toUpperCase()}`
+          : `${entity.toUpperCase()}_${String(outcome.status).toUpperCase()}`;
+        const title = isPerm
+          ? `Permission Request ${statusWord}`
+          : isLeaveEntity
+          ? `Leave Request ${statusWord}`
+          : `Regularization Request ${statusWord}`;
+        const message = isPerm
+          ? `Your permission request (${outcome.requestId}) was ${statusWord.toLowerCase()}.`
+          : isLeaveEntity
+          ? `Your leave request (${outcome.requestId}) was ${statusWord.toLowerCase()}.`
+          : `Your attendance regularization request (${outcome.requestId}) was ${statusWord.toLowerCase()}.`;
+
+        await dispatchNotificationSafely(
+          {
+            eventType,
+            companyId: caller.companyId,
+            category: isLeaveEntity ? 'leave' : 'attendance',
+            title,
+            message,
+            entityType: isLeaveEntity ? 'leave_request' : 'regularization_request',
+            entityId: outcome.requestId,
+            actionUrl: isLeaveEntity ? '/leave' : '/attendance-history',
+            idempotencyKey: `approval_decision:${caller.companyId}:${entity}:${outcome.requestId}:${outcome.status}`,
+          },
+          [empRecipient],
+          { db, excludeUid: caller.uid }
+        );
+      }
+    } catch (notifErr: any) {
+      console.warn(`[notification] approval decision dispatch skipped: ${String(notifErr?.message || 'unknown').slice(0, 120)}`);
+    }
+
+    return sendJson(res, 200, {
+      requestId: outcome.requestId,
+      status: outcome.status,
+      targetEmpId: outcome.targetEmpId,
+    });
   } catch (err: any) {
     return sendJson(res, err?.statusCode || 500, { error: err?.message || 'Approval operation failed.' });
   }

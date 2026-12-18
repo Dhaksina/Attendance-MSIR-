@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import {
+  dispatchNotificationSafely,
+  resolveSuperAdminRecipients,
+} from '../_lib/notificationService';
+import {
   appendAuditLogInTx,
   getAdminDb,
   getClientIp,
@@ -256,6 +260,24 @@ export default async function handleStorageQuota(req: VercelRequest, res: Vercel
           },
         });
       });
+
+      const superAdmins = await resolveSuperAdminRecipients(db);
+      await dispatchNotificationSafely(
+        {
+          eventType: 'STORAGE_QUOTA_REQUESTED',
+          companyId: 'PLATFORM',
+          scope: 'platform',
+          category: 'system',
+          title: 'Storage Quota Increase Requested',
+          message: `${createdReq.companyName || caller.companyId} requested an additional storage quota increase.`,
+          entityType: 'storage_request',
+          entityId: requestId,
+          actionUrl: '/super-admin-dashboard?tab=storage',
+          idempotencyKey: `storage_req:${requestId}`,
+        },
+        superAdmins,
+        { db }
+      );
 
       return sendJson(res, 201, { success: true, request: createdReq });
     } catch (err: any) {

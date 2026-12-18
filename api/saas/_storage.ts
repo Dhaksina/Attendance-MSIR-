@@ -1,6 +1,10 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { FieldPath, FieldValue } from 'firebase-admin/firestore';
 import {
+  dispatchNotificationSafely,
+  resolveCompanyAdminRecipients,
+} from '../_lib/notificationService';
+import {
   appendAuditLogInTx,
   getAdminDb,
   getClientIp,
@@ -75,6 +79,26 @@ export async function setCompanyStorageQuota(
         after: { storageQuotaBytes: nextQuotaBytes },
       });
     });
+
+    const quotaAdmins = await resolveCompanyAdminRecipients(db, companyId);
+    await dispatchNotificationSafely(
+      {
+        eventType: 'STORAGE_QUOTA_UPDATED',
+        companyId,
+        category: 'system',
+        title: 'Storage Quota Updated',
+        message:
+          nextQuotaBytes === null
+            ? 'Your company storage quota has been updated to unlimited.'
+            : 'Your company storage quota allocation has been updated by the platform administrator.',
+        entityType: 'company',
+        entityId: companyId,
+        actionUrl: '/settings?tab=storage',
+        idempotencyKey: `storage_quota_set:${companyId}:${String(nextQuotaBytes)}:${new Date().toISOString().slice(0, 16)}`,
+      },
+      quotaAdmins,
+      { db }
+    );
 
     const { usagePercent, warningLevel } = computeStorageWarningLevel(usedBytes, nextQuotaBytes);
     return sendJson(res, 200, {
@@ -257,6 +281,27 @@ export async function resolveStorageRequest(
         after: { status: nextStatus, companyQuotaBytes: approvedQuotaBytes, resolutionNote: note },
       });
     });
+
+    const reqCompanyId = String((resolvedRequest as any)?.companyId || '');
+    if (reqCompanyId) {
+      const reqAdmins = await resolveCompanyAdminRecipients(db, reqCompanyId);
+      const reqStatus = String((resolvedRequest as any)?.status || 'Updated');
+      await dispatchNotificationSafely(
+        {
+          eventType: 'STORAGE_REQUEST_RESOLVED',
+          companyId: reqCompanyId,
+          category: 'system',
+          title: `Storage Request ${reqStatus}`,
+          message: `Your storage quota increase request has been ${reqStatus.toLowerCase()}.`,
+          entityType: 'storage_request',
+          entityId: requestId,
+          actionUrl: '/settings?tab=storage',
+          idempotencyKey: `storage_req_resolved:${requestId}:${reqStatus}`,
+        },
+        reqAdmins,
+        { db }
+      );
+    }
 
     return sendJson(res, 200, { success: true, request: resolvedRequest });
   } catch (err: any) {

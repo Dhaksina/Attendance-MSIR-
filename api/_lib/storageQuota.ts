@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import { FieldValue, Firestore } from 'firebase-admin/firestore';
 import {
+  dispatchNotificationSafely,
+  resolveCompanyAdminRecipients,
+} from './notificationService';
+import {
   appendAuditLogInTx,
   getAdminStorageBucket,
   sha256,
@@ -352,6 +356,36 @@ export async function commitStorageReservation(params: {
     await file.delete({ ignoreNotFound: true }).catch(() => {});
     const cr = cleanupReason as { statusCode: number; message: string; code?: string };
     throw Object.assign(new Error(cr.message), { statusCode: cr.statusCode, code: cr.code });
+  }
+
+  if (!alreadyCommitted && outQuota !== null && outQuota > 0) {
+    const { usagePercent, warningLevel } = computeStorageWarningLevel(outUsed, outQuota);
+    if (warningLevel !== 'none') {
+      const admins = await resolveCompanyAdminRecipients(db, companyId);
+      const todayKey = new Date().toISOString().slice(0, 10);
+      await dispatchNotificationSafely(
+        {
+          eventType: 'STORAGE_QUOTA_WARNING',
+          companyId,
+          category: 'system',
+          title:
+            warningLevel === 'blocked_100'
+              ? 'Storage Quota Reached (100%)'
+              : `Storage Quota Warning (${usagePercent}%)`,
+          message:
+            warningLevel === 'blocked_100'
+              ? 'Your company storage quota is full. Request additional storage to continue uploading files.'
+              : `Your company has used ${usagePercent}% of its allocated storage quota.`,
+          entityType: 'company',
+          entityId: companyId,
+          actionUrl: '/settings?tab=storage',
+          idempotencyKey: `storage_warn:${companyId}:${warningLevel}:${todayKey}`,
+          priority: 'important',
+        },
+        admins,
+        { db }
+      );
+    }
   }
 
   return {

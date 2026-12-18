@@ -51,6 +51,8 @@ export interface ScopedQueryScope {
 
 export interface OperationalSubscriptionOptions {
   rollingStartDate?: string;
+  todayOnlyDate?: string;
+  pageSize?: number;
   dbOverride?: Firestore;
   onError?: (err: Error) => void;
 }
@@ -402,7 +404,16 @@ export const dbService = {
 
     const queries: Array<{ key: string; q: Query }> =
       scope.role === 'admin'
-        ? [{ key: 'att_admin', q: constraints.length ? query(colRef, ...constraints) : colRef }]
+        ? [
+            {
+              key: 'att_admin',
+              q: options?.todayOnlyDate
+                ? query(colRef, where('date', '==', options.todayOnlyDate))
+                : constraints.length
+                  ? query(colRef, ...constraints)
+                  : colRef,
+            },
+          ]
         : scope.role === 'manager'
           ? [
               { key: 'att_self', q: query(colRef, where('employeeId', '==', scope.employeeId), ...constraints) },
@@ -960,43 +971,62 @@ export const dbService = {
 
   subscribeToCompOffLedger(
     scope: ScopedQueryScope,
-    callback: (credits: CompOffCredit[]) => void
+    callback: (credits: CompOffCredit[]) => void,
+    options?: OperationalSubscriptionOptions
   ): () => void {
-    const db = getFirestoreDb();
+    const db = options?.dbOverride || getFirestoreDb();
     if (!db || !scope.companyId || !scope.employeeId) return () => {};
     const colRef = collection(db, 'companies', scope.companyId, 'comp_off_ledger');
-    if (scope.role === 'admin') {
-      return onSnapshot(colRef, (snap) => callback(snap.docs.map((d) => d.data() as CompOffCredit)), (err) => console.warn('CompOff ledger error:', err));
-    }
-    if (scope.role === 'manager') {
-      let selfDocs: CompOffCredit[] = [];
-      let teamDocs: CompOffCredit[] = [];
-      const emit = () => callback(mergeById([selfDocs, teamDocs]));
-      const u1 = onSnapshot(query(colRef, where('employeeId', '==', scope.employeeId)), (snap) => { selfDocs = snap.docs.map((d) => d.data() as CompOffCredit); emit(); });
-      const u2 = onSnapshot(query(colRef, where('managerEmployeeId', '==', scope.employeeId)), (snap) => { teamDocs = snap.docs.map((d) => d.data() as CompOffCredit); emit(); });
-      return () => { u1(); u2(); };
-    }
-    return onSnapshot(query(colRef, where('employeeId', '==', scope.employeeId)), (snap) => callback(snap.docs.map((d) => d.data() as CompOffCredit)), (err) => console.warn('CompOff ledger error:', err));
+    const pageLimit = options?.pageSize ?? 100;
+    const buildScoped = (prefix: string, extra: QueryConstraint[]): Array<{ key: string; q: Query }> => {
+      if (scope.role === 'admin') {
+        return [{ key: `${prefix}_admin`, q: query(colRef, ...extra) }];
+      }
+      if (scope.role === 'manager') {
+        return [
+          { key: `${prefix}_self`, q: query(colRef, where('employeeId', '==', scope.employeeId), ...extra) },
+          { key: `${prefix}_team`, q: query(colRef, where('managerEmployeeId', '==', scope.employeeId), ...extra) },
+        ];
+      }
+      return [{ key: `${prefix}_self`, q: query(colRef, where('employeeId', '==', scope.employeeId), ...extra) }];
+    };
+    const queries = [
+      ...buildScoped('co_avail', [where('status', '==', 'Available')]),
+      ...buildScoped('co_recent', [orderBy('earnedDate', 'desc'), limit(pageLimit)]),
+    ];
+    return subscribeMultiQuery<CompOffCredit>(
+      queries,
+      scope.companyId,
+      callback,
+      options?.onError,
+      (a, b) => String(b.earnedDate || '').localeCompare(String(a.earnedDate || ''))
+    );
   },
 
   subscribeToCompOffPayouts(
     scope: ScopedQueryScope,
-    callback: (payouts: CompOffPayout[]) => void
+    callback: (payouts: CompOffPayout[]) => void,
+    options?: OperationalSubscriptionOptions
   ): () => void {
-    const db = getFirestoreDb();
+    const db = options?.dbOverride || getFirestoreDb();
     if (!db || !scope.companyId || !scope.employeeId) return () => {};
     const colRef = collection(db, 'companies', scope.companyId, 'comp_off_payouts');
-    if (scope.role === 'admin') {
-      return onSnapshot(colRef, (snap) => callback(snap.docs.map((d) => d.data() as CompOffPayout)), (err) => console.warn('CompOff payouts error:', err));
-    }
-    if (scope.role === 'manager') {
-      let selfDocs: CompOffPayout[] = [];
-      let teamDocs: CompOffPayout[] = [];
-      const emit = () => callback(mergeById([selfDocs, teamDocs]));
-      const u1 = onSnapshot(query(colRef, where('employeeId', '==', scope.employeeId)), (snap) => { selfDocs = snap.docs.map((d) => d.data() as CompOffPayout); emit(); });
-      const u2 = onSnapshot(query(colRef, where('managerEmployeeId', '==', scope.employeeId)), (snap) => { teamDocs = snap.docs.map((d) => d.data() as CompOffPayout); emit(); });
-      return () => { u1(); u2(); };
-    }
-    return onSnapshot(query(colRef, where('employeeId', '==', scope.employeeId)), (snap) => callback(snap.docs.map((d) => d.data() as CompOffPayout)), (err) => console.warn('CompOff payouts error:', err));
+    const pageLimit = options?.pageSize ?? 100;
+    const queries: Array<{ key: string; q: Query }> =
+      scope.role === 'admin'
+        ? [{ key: 'cop_admin', q: query(colRef, orderBy('monthKey', 'desc'), limit(pageLimit)) }]
+        : scope.role === 'manager'
+          ? [
+              { key: 'cop_self', q: query(colRef, where('employeeId', '==', scope.employeeId), orderBy('monthKey', 'desc'), limit(pageLimit)) },
+              { key: 'cop_team', q: query(colRef, where('managerEmployeeId', '==', scope.employeeId), orderBy('monthKey', 'desc'), limit(pageLimit)) },
+            ]
+          : [{ key: 'cop_self', q: query(colRef, where('employeeId', '==', scope.employeeId), orderBy('monthKey', 'desc'), limit(pageLimit)) }];
+    return subscribeMultiQuery<CompOffPayout>(
+      queries,
+      scope.companyId,
+      callback,
+      options?.onError,
+      (a, b) => String(b.monthKey || '').localeCompare(String(a.monthKey || ''))
+    );
   },
 };

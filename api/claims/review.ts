@@ -1,5 +1,10 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import {
+  dispatchNotificationSafely,
+  resolveCompanyAdminRecipients,
+  resolveEmployeeRecipient,
+} from '../_lib/notificationService';
+import {
   appendAuditLogInTx,
   getAdminDb,
   getClientIp,
@@ -742,6 +747,90 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       return { claim: finalClaim, updatedAdvances: reconciliation.updatedAdvances, idempotentReplay: false };
     });
+
+    if (!outcome.idempotentReplay) {
+      const reviewedClaim: any = outcome.claim || {};
+      const claimEmpId = String(reviewedClaim.employeeId || '');
+      const cid = String(reviewedClaim.id || claimId);
+      const monthLabel = String(reviewedClaim.claimMonthKey || 'the selected month');
+      const ver = String(reviewedClaim.version || 1);
+
+      const actionLabels: Record<string, { title: string; empMsg: string; notifyAdmins?: boolean }> = {
+        manager_approve: {
+          title: 'Claim Approved by Manager',
+          empMsg: `Your monthly claim for ${monthLabel} passed manager review and is queued for Admin verification.`,
+          notifyAdmins: true,
+        },
+        manager_reject: {
+          title: 'Claim Rejected by Manager',
+          empMsg: `Your monthly claim for ${monthLabel} was rejected during manager review.`,
+        },
+        manager_return: {
+          title: 'Claim Returned for Revision',
+          empMsg: `Your monthly claim for ${monthLabel} was returned by your manager. Please review and resubmit.`,
+        },
+        admin_approve: {
+          title: 'Monthly Claim Approved',
+          empMsg: `Your monthly claim for ${monthLabel} has been approved by Admin.`,
+        },
+        admin_partial_approve: {
+          title: 'Monthly Claim Partially Approved',
+          empMsg: `Your monthly claim for ${monthLabel} was partially approved by Admin. Open Claims for details.`,
+        },
+        admin_return: {
+          title: 'Claim Returned by Admin',
+          empMsg: `Your monthly claim for ${monthLabel} was returned by Admin for revision.`,
+        },
+        admin_reject: {
+          title: 'Monthly Claim Rejected',
+          empMsg: `Your monthly claim for ${monthLabel} was rejected by Admin.`,
+        },
+        admin_edit: {
+          title: 'Monthly Claim Updated by Admin',
+          empMsg: `An Admin updated items on your monthly claim for ${monthLabel}.`,
+        },
+      };
+
+      const meta = actionLabels[action];
+      if (meta) {
+        const empRecipient = claimEmpId ? await resolveEmployeeRecipient(db, caller.companyId, claimEmpId) : null;
+        if (empRecipient) {
+          await dispatchNotificationSafely(
+            {
+              eventType: `CLAIM_${action.toUpperCase()}`,
+              companyId: caller.companyId,
+              category: 'claims',
+              title: meta.title,
+              message: meta.empMsg,
+              entityType: 'claim',
+              entityId: cid,
+              actionUrl: '/claims',
+              idempotencyKey: `claim_review_emp:${caller.companyId}:${cid}:${action}:v${ver}`,
+            },
+            [empRecipient],
+            { db, excludeUid: caller.uid }
+          );
+        }
+        if (meta.notifyAdmins) {
+          const admins = await resolveCompanyAdminRecipients(db, caller.companyId);
+          await dispatchNotificationSafely(
+            {
+              eventType: 'CLAIM_AWAITING_ADMIN_REVIEW',
+              companyId: caller.companyId,
+              category: 'claims',
+              title: 'Claim Ready for Admin Review',
+              message: `Monthly claim for ${reviewedClaim.employeeName || claimEmpId} (${monthLabel}) was approved by Manager and awaits Admin review.`,
+              entityType: 'claim',
+              entityId: cid,
+              actionUrl: '/admin-claims',
+              idempotencyKey: `claim_review_admin:${caller.companyId}:${cid}:v${ver}`,
+            },
+            admins,
+            { db, excludeUid: caller.uid }
+          );
+        }
+      }
+    }
 
     return sendJson(res, 200, {
       success: true,

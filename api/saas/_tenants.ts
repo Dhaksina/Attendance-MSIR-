@@ -1,6 +1,11 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { FieldPath, FieldValue } from 'firebase-admin/firestore';
 import {
+  dispatchNotificationSafely,
+  resolveCompanyAdminRecipients,
+  resolveSuperAdminRecipients,
+} from '../_lib/notificationService';
+import {
   appendAuditLogInTx,
   authDirectoryDocId,
   generateStrongTempPassword,
@@ -258,6 +263,24 @@ export async function createCompany(
       });
     });
 
+    const superAdmins = await resolveSuperAdminRecipients(db);
+    await dispatchNotificationSafely(
+      {
+        eventType: 'SAAS_COMPANY_CREATED',
+        companyId: 'PLATFORM',
+        scope: 'platform',
+        category: 'system',
+        title: 'New Company Registered',
+        message: `${companyName} (${companyId}) has been provisioned on the platform.`,
+        entityType: 'company',
+        entityId: companyId,
+        actionUrl: '/super-admin-dashboard?tab=companies',
+        idempotencyKey: `company_created:${companyId}`,
+      },
+      superAdmins,
+      { db, excludeUid: caller.uid }
+    );
+
     return sendJson(res, 201, {
       success: true,
       company: {
@@ -350,6 +373,49 @@ export async function setCompanyStatus(
         previousStatus: prevStatus,
       };
     });
+
+    const [superAdmins, companyAdmins] = await Promise.all([
+      resolveSuperAdminRecipients(db),
+      resolveCompanyAdminRecipients(db, companyId),
+    ]);
+    const isSuspended = targetStatus === 'Suspended';
+    await Promise.all([
+      dispatchNotificationSafely(
+        {
+          eventType: isSuspended ? 'SAAS_COMPANY_SUSPENDED' : 'SAAS_COMPANY_ACTIVATED',
+          companyId: 'PLATFORM',
+          scope: 'platform',
+          category: 'system',
+          title: isSuspended ? 'Company Suspended' : 'Company Reactivated',
+          message: `${result.companyName} (${companyId}) status changed to ${targetStatus}.`,
+          entityType: 'company',
+          entityId: companyId,
+          actionUrl: '/super-admin-dashboard?tab=companies',
+          idempotencyKey: `company_status_sa:${companyId}:${targetStatus}:${new Date().toISOString().slice(0, 16)}`,
+          priority: isSuspended ? 'important' : 'normal',
+        },
+        superAdmins,
+        { db, excludeUid: caller.uid }
+      ),
+      dispatchNotificationSafely(
+        {
+          eventType: isSuspended ? 'COMPANY_SUSPENDED' : 'COMPANY_REACTIVATED',
+          companyId,
+          category: 'system',
+          title: isSuspended ? 'Workspace Suspended' : 'Workspace Reactivated',
+          message: isSuspended
+            ? 'Your company workspace has been suspended by the platform administrator.'
+            : 'Your company workspace has been reactivated and normal access is restored.',
+          entityType: 'company',
+          entityId: companyId,
+          actionUrl: '/admin-dashboard',
+          idempotencyKey: `company_status_admin:${companyId}:${targetStatus}:${new Date().toISOString().slice(0, 16)}`,
+          priority: isSuspended ? 'important' : 'normal',
+        },
+        companyAdmins,
+        { db }
+      ),
+    ]);
 
     return sendJson(res, 200, { success: true, company: result });
   } catch (err: any) {

@@ -398,12 +398,18 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       }
     };
 
+    const todayOnlyDate =
+      role === 'admin' ? getRollingStartDate(attendanceCalendarPolicy.timezone, 0) : undefined;
     const unsubAtt = dbService.subscribeToAttendance(
       scope,
       (records) => {
         if (!cancelled) setAttendanceHistory(records);
       },
-      { rollingStartDate, onError: handleListenerError('Attendance listener error') }
+      {
+        rollingStartDate,
+        todayOnlyDate,
+        onError: handleListenerError('Attendance listener error'),
+      }
     );
     const unsubLeaves = dbService.subscribeToLeaveRequests(
       scope,

@@ -8,6 +8,7 @@ import {
   requireVerifiedCaller,
   sendJson,
 } from '../_lib/firebaseAdmin.js';
+import { verifyCronAuthorization } from '../_lib/cronAuth.js';
 import {
   AttendancePolicyVersion,
   getAbsenceCutoffMinutes,
@@ -1360,9 +1361,7 @@ export async function handleAbsenceProcessing(
   res: VercelResponse
 ): Promise<void> {
   const db = getAdminDb();
-  const authHeader = String(req.headers.authorization || '').trim();
-  const cronSecret = String(process.env.CRON_SECRET || '').trim();
-  const isCronAuth = Boolean(cronSecret && authHeader === `Bearer ${cronSecret}`);
+  const isCronAuth = verifyCronAuthorization(req).authorized;
 
   // 1. Scheduled Cron mode (GET or POST authenticated by CRON_SECRET, persistent multi-company continuation)
   if (isCronAuth) {

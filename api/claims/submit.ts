@@ -1,5 +1,9 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import {
+  dispatchNotificationSafely,
+  resolveApproverRecipients,
+} from '../_lib/notificationService';
+import {
   appendAuditLogInTx,
   getAdminDb,
   getClientIp,
@@ -504,6 +508,45 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       return { claim: claimDoc, updatedAdvances: advReconcile.updatedAdvances, idempotentReplay: false };
     });
+
+    if (!result.idempotentReplay && (action === 'submit' || action === 'resubmit')) {
+      const submittedClaim: any = result.claim || {};
+      const approvers = await resolveApproverRecipients(db, caller.companyId, caller.employeeId, {
+        managerEmployeeIdHint: submittedClaim.managerEmployeeId || null,
+      });
+      await Promise.all([
+        dispatchNotificationSafely(
+          {
+            eventType: action === 'resubmit' ? 'CLAIM_RESUBMITTED' : 'CLAIM_SUBMITTED',
+            companyId: caller.companyId,
+            category: 'claims',
+            title: action === 'resubmit' ? 'Monthly Claim Resubmitted' : 'New Monthly Claim Submitted',
+            message: `${submittedClaim.employeeName || caller.employeeId} ${action === 'resubmit' ? 'resubmitted' : 'submitted'} a monthly claim for ${submittedClaim.claimMonthKey || 'review'}.`,
+            entityType: 'claim',
+            entityId: String(submittedClaim.id || claimId),
+            actionUrl: approvers.some((r) => r.role === 'manager') ? '/manager-claims' : '/admin-claims',
+            idempotencyKey: `claim_${action}:${caller.companyId}:${String(submittedClaim.id || claimId)}:v${submittedClaim.version || 1}`,
+          },
+          approvers,
+          { db, excludeUid: caller.uid }
+        ),
+        dispatchNotificationSafely(
+          {
+            eventType: action === 'resubmit' ? 'CLAIM_RESUBMITTED_CONFIRMATION' : 'CLAIM_SUBMITTED_CONFIRMATION',
+            companyId: caller.companyId,
+            category: 'claims',
+            title: action === 'resubmit' ? 'Monthly Claim Resubmitted' : 'Monthly Claim Submitted',
+            message: `Your monthly claim for ${submittedClaim.claimMonthKey || 'the selected month'} has been ${action === 'resubmit' ? 'resubmitted' : 'submitted'} for review.`,
+            entityType: 'claim',
+            entityId: String(submittedClaim.id || claimId),
+            actionUrl: '/claims',
+            idempotencyKey: `claim_${action}_emp:${caller.companyId}:${String(submittedClaim.id || claimId)}:v${submittedClaim.version || 1}`,
+          },
+          [{ uid: caller.uid, role: caller.role, companyId: caller.companyId, employeeId: caller.employeeId }],
+          { db }
+        ),
+      ]);
+    }
 
     return sendJson(res, 200, {
       success: true,

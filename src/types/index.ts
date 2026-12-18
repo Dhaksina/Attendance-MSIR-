@@ -147,6 +147,26 @@ export interface TaskItem {
   assignee: string;
 }
 
+export type NotificationCategory = 'attendance' | 'leave' | 'claims' | 'billing' | 'system';
+
+export interface PersistentNotification {
+  id: string;
+  recipientUid: string;
+  companyId: string;
+  eventType: string;
+  category: NotificationCategory;
+  title: string;
+  message: string;
+  entityType: string | null;
+  entityId: string | null;
+  actionUrl: string | null;
+  read: boolean;
+  readAt: string | null;
+  createdAt: string;
+  idempotencyKey: string;
+  priority: 'normal' | 'important';
+}
+
 export interface NotificationItem {
   id: string;
   title: string;

@@ -7,7 +7,15 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "emulator:start": "node scripts/emulator-dev.mjs start",
+    "emulator:stop": "node scripts/emulator-dev.mjs stop",
+    "emulator:status": "node scripts/emulator-dev.mjs status",
+    "emulator:export": "node scripts/emulator-dev.mjs export",
+    "emulator:restart": "node scripts/emulator-dev.mjs safe-restart",
+    "preview:start": "node scripts/emulator-dev.mjs preview:start",
+    "preview:stop": "node scripts/emulator-dev.mjs preview:stop",
+    "preview:restart": "node scripts/emulator-dev.mjs preview:restart"
   },
   "dependencies": {
     "firebase": "^13.3.0",

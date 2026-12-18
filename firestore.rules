@@ -42,6 +42,21 @@ service cloud.firestore {
     // ------------------------------------------------------------------
     // HELPER FUNCTIONS (VERIFIED BACKEND CUSTOM CLAIMS ONLY)
     // ------------------------------------------------------------------
+    function isSuperAdmin() {
+      return request.auth != null
+        && request.auth.token.role == 'super_admin'
+        && request.auth.token.superAdminId is string
+        && exists(/databases/$(database)/documents/sys_super_admins/$(request.auth.token.superAdminId))
+        && get(/databases/$(database)/documents/sys_super_admins/$(request.auth.token.superAdminId)).data.status == 'Active'
+        && get(/databases/$(database)/documents/sys_super_admins/$(request.auth.token.superAdminId)).data.authUid == request.auth.uid;
+    }
+
+    function isValidNotificationReadUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt'])
+        && request.resource.data.read is bool
+        && (request.resource.data.readAt == null || request.resource.data.readAt is string);
+    }
+
     function isSignedIn() {
       return request.auth != null
         && request.auth.token.companyId is string
@@ -126,6 +141,17 @@ service cloud.firestore {
 
     function claimsEnabledForCompany(companyId) {
       return get(/databases/$(database)/documents/companies/$(companyId)).data.claimsEnabled == true;
+    }
+
+    // ------------------------------------------------------------------
+    // PLATFORM SUPER ADMIN NOTIFICATIONS (Server-created, self read/mark-read)
+    // ------------------------------------------------------------------
+    match /companies/PLATFORM/notifications/{notifId} {
+      allow read: if isSuperAdmin() && resource.data.recipientUid == request.auth.uid;
+      allow update: if isSuperAdmin()
+        && resource.data.recipientUid == request.auth.uid
+        && isValidNotificationReadUpdate();
+      allow create, delete: if false;
     }
 
     // ------------------------------------------------------------------
@@ -214,6 +240,18 @@ service cloud.firestore {
         allow write: if false;
       }
 
+      // Per-Recipient In-App Notifications (Server/Admin SDK created; self read & mark-read only)
+      match /notifications/{notifId} {
+        allow read: if companyId != 'PLATFORM'
+          && (isActiveMember(companyId) || isBillingRestrictedAdmin(companyId))
+          && resource.data.recipientUid == request.auth.uid;
+        allow update: if companyId != 'PLATFORM'
+          && (isActiveMember(companyId) || isBillingRestrictedAdmin(companyId))
+          && resource.data.recipientUid == request.auth.uid
+          && isValidNotificationReadUpdate();
+        allow create, delete: if false;
+      }
+
       // Optional Claims & Reimbursement Subcollections (Entitlement-Gated)
       function canReadParentClaim(companyId, claimId) {
         let claimData = get(/databases/$(database)/documents/companies/$(companyId)/claims/$(claimId)).data;
@@ -282,6 +320,11 @@ service cloud.firestore {
         );
         allow write: if false;
       }
+    }
+
+    // Explicit default-deny catch-all for any unmatched document paths
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

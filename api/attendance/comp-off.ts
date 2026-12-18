@@ -1,5 +1,9 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import {
+  dispatchNotificationSafely,
+  resolveEmployeeRecipient,
+} from '../_lib/notificationService';
+import {
   appendAuditLogInTx,
   getAdminDb,
   getClientIp,
@@ -260,6 +264,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return { credit: creditDoc };
       });
 
+      const empRecipient = await resolveEmployeeRecipient(db, caller.companyId, employeeId);
+      if (empRecipient) {
+        await dispatchNotificationSafely(
+          {
+            eventType: isApprove ? 'COMP_OFF_CREDIT_EARNED' : 'COMP_OFF_CREDIT_REJECTED',
+            companyId: caller.companyId,
+            category: 'leave',
+            title: isApprove ? 'Comp-Off Credit Awarded' : 'Comp-Off Request Rejected',
+            message: isApprove
+              ? `1 Comp-Off credit has been awarded for your weekly-off work on ${date}.`
+              : `Your weekly-off Comp-Off request for ${date} was rejected.`,
+            entityType: 'comp_off_ledger',
+            entityId: outcome.credit.id || `${employeeId}_${date}`,
+            actionUrl: '/leave',
+            idempotencyKey: `compoff:${caller.companyId}:${outcome.credit.id || `${employeeId}_${date}`}:${isApprove ? 'earned' : 'rejected'}`,
+          },
+          [empRecipient],
+          { db, excludeUid: caller.uid }
+        );
+      }
+
       return sendJson(res, 200, { success: true, credit: outcome.credit });
     } catch (err: any) {
       return sendJson(res, err?.statusCode || 500, {
@@ -453,6 +478,26 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       return { payout: payoutDoc };
     });
+
+    const payoutEmpId = String((outcome.payout as any)?.employeeId || '');
+    const payoutRecipient = payoutEmpId ? await resolveEmployeeRecipient(db, caller.companyId, payoutEmpId) : null;
+    if (payoutRecipient) {
+      await dispatchNotificationSafely(
+        {
+          eventType: 'COMP_OFF_PAYOUT_GENERATED',
+          companyId: caller.companyId,
+          category: 'leave',
+          title: 'Comp-Off Payout Recorded',
+          message: `A Comp-Off payout has been processed for ${String((outcome.payout as any)?.monthKey || 'the selected period')}.`,
+          entityType: 'comp_off_payout',
+          entityId: String((outcome.payout as any)?.id || ''),
+          actionUrl: '/leave',
+          idempotencyKey: `compoff_payout:${caller.companyId}:${String((outcome.payout as any)?.id || '')}`,
+        },
+        [payoutRecipient],
+        { db, excludeUid: caller.uid }
+      );
+    }
 
     return sendJson(res, 200, { success: true, payout: outcome.payout });
   } catch (err: any) {

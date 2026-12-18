@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import {
+  dispatchNotificationSafely,
+  resolveCompanyAdminRecipients,
+  resolveEmployeeRecipient,
+} from '../_lib/notificationService';
+import {
   appendAuditLogInTx,
   getAdminDb,
   getClientIp,
@@ -312,6 +317,53 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       return { payment: paymentDoc, claim: updatedClaim };
     });
+
+    const paidClaim: any = outcome.claim || {};
+    const payDoc: any = outcome.payment || {};
+    const payEmpId = String(paidClaim.employeeId || '');
+    const [payRecipient, payAdmins] = await Promise.all([
+      payEmpId ? resolveEmployeeRecipient(db, caller.companyId, payEmpId) : Promise.resolve(null),
+      resolveCompanyAdminRecipients(db, caller.companyId),
+    ]);
+    const isFull = paidClaim.status === 'Paid';
+    const paymentDispatches: Promise<unknown>[] = [];
+    if (payRecipient) {
+      paymentDispatches.push(
+        dispatchNotificationSafely(
+          {
+            eventType: isFull ? 'CLAIM_PAID_FULL' : 'CLAIM_PARTIAL_PAYMENT_RECORDED',
+            companyId: caller.companyId,
+            category: 'claims',
+            title: isFull ? 'Reimbursement Paid in Full' : 'Reimbursement Payment Recorded',
+            message: `A ${isFull ? 'final' : 'partial'} reimbursement payment was recorded for your ${paidClaim.claimMonthKey || ''} claim.`,
+            entityType: 'claim_payment',
+            entityId: String(payDoc.id || ''),
+            actionUrl: '/claims',
+            idempotencyKey: `claim_payment:${caller.companyId}:${String(payDoc.id || '')}`,
+          },
+          [payRecipient],
+          { db, excludeUid: caller.uid }
+        )
+      );
+    }
+    paymentDispatches.push(
+      dispatchNotificationSafely(
+        {
+          eventType: isFull ? 'ADMIN_CLAIM_PAID_FULL' : 'ADMIN_CLAIM_PARTIAL_PAYMENT_RECORDED',
+          companyId: caller.companyId,
+          category: 'claims',
+          title: isFull ? 'Claim Payment Completed' : 'Claim Payment Updated',
+          message: `A ${isFull ? 'final' : 'partial'} reimbursement payment was recorded for ${paidClaim.employeeName || payEmpId} (${paidClaim.claimMonthKey || 'claim'}).`,
+          entityType: 'claim_payment',
+          entityId: String(payDoc.id || ''),
+          actionUrl: '/admin-claims',
+          idempotencyKey: `claim_payment_admin:${caller.companyId}:${String(payDoc.id || '')}`,
+        },
+        payAdmins,
+        { db, excludeUid: caller.uid }
+      )
+    );
+    await Promise.all(paymentDispatches);
 
     return sendJson(res, 200, { success: true, ...outcome });
   } catch (err: any) {

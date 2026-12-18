@@ -15,6 +15,9 @@ dist-ssr
 .env.local
 .env.*.local
 .vercel
+.emulator-data
+.emulator-backups
+.preview-dist
 
 # Editor directories and files
 .vscode/*

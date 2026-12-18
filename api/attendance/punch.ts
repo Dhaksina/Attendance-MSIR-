@@ -1,5 +1,9 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import {
+  dispatchNotificationSafely,
+  resolveApproverRecipients,
+} from '../_lib/notificationService';
+import {
   appendAuditLogInTx,
   getAdminDb,
   getClientIp,
@@ -215,6 +219,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const empRef = db.doc(`companies/${caller.companyId}/employees/${caller.employeeId}`);
 
   try {
+    let weeklyOffCheckoutInfo: { dateStr: string; employeeName: string; managerEmployeeId: string | null } | null = null;
     const result = await db.runTransaction(async (tx) => {
       const [attSnap, empSnap, settingsSnap, approvedLeavesSnap] = await Promise.all([
         tx.get(attRef),
@@ -468,8 +473,54 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         details: { date: ist.dateStr, status: updatedRecord.status, workingMinutes },
       });
 
+      const weeklyOffDays: number[] = Array.isArray(settings.weeklyOffDays)
+        ? settings.weeklyOffDays.filter((n: any) => Number.isInteger(n) && n >= 0 && n <= 6)
+        : [0, 6];
+      const holidaySet = new Set<string>(
+        Array.isArray(settings.holidays)
+          ? settings.holidays
+              .map((h: any) => (typeof h === 'string' ? h.trim() : String(h?.date || '').trim()))
+              .filter(Boolean)
+          : []
+      );
+      const [yy, mm, dd] = ist.dateStr.split('-').map(Number);
+      const dow = new Date(Date.UTC(yy, mm - 1, dd)).getUTCDay();
+      if (weeklyOffDays.includes(dow) && !holidaySet.has(ist.dateStr)) {
+        weeklyOffCheckoutInfo = {
+          dateStr: ist.dateStr,
+          employeeName: String(empData?.fullName || caller.employeeId),
+          managerEmployeeId: normManagerId,
+        };
+      }
+
       return updatedRecord;
     });
+
+    if (weeklyOffCheckoutInfo) {
+      const info = weeklyOffCheckoutInfo as { dateStr: string; employeeName: string; managerEmployeeId: string | null };
+      try {
+        const approvers = await resolveApproverRecipients(db, caller.companyId, caller.employeeId, {
+          managerEmployeeIdHint: info.managerEmployeeId,
+        });
+        await dispatchNotificationSafely(
+          {
+            eventType: 'COMP_OFF_APPROVAL_REQUIRED',
+            companyId: caller.companyId,
+            category: 'leave',
+            title: 'Comp-Off Approval Required',
+            message: `${info.employeeName} completed a weekly-off shift on ${info.dateStr}. Review for Comp-Off credit approval.`,
+            entityType: 'attendance',
+            entityId: docId,
+            actionUrl: approvers.some((r) => r.role === 'manager') ? '/manager-approvals' : '/admin-approvals',
+            idempotencyKey: `compoff_req:${caller.companyId}:${docId}`,
+          },
+          approvers,
+          { db, excludeUid: caller.uid }
+        );
+      } catch (notifErr: any) {
+        console.warn(`[notification] weekly-off comp-off dispatch skipped: ${String(notifErr?.message || 'unknown').slice(0, 120)}`);
+      }
+    }
 
     return sendJson(res, 200, { record: result });
   } catch (err: any) {

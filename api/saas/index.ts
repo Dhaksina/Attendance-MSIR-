@@ -29,9 +29,16 @@ import {
   reissueOnboardingInvoice,
   reviewOrRecordPayment,
 } from './_billing.js';
-import { runBillingAutomationHandler } from './_billingAutomation.js';
+import { handleBillingCron, runBillingAutomationHandler } from './_billingAutomation.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  const rawUrl = String(req.url || '');
+  const query = (req.query || {}) as Record<string, any>;
+  const queryOp = String(query.op || '').trim();
+  if (queryOp === 'process-billing' || rawUrl.includes('/api/saas/process-billing')) {
+    return handleBillingCron(req, res);
+  }
+
   let caller;
   try {
     caller = await requireSuperAdminCaller(req);
@@ -42,7 +49,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   const body = (req.body || {}) as Record<string, any>;
-  const query = (req.query || {}) as Record<string, any>;
   const action = String(
     body.action || query.action || query.op || (req.method === 'GET' ? 'list_companies' : '')
   ).trim();

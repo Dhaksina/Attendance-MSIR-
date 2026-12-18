@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { FieldValue, Firestore, Transaction } from 'firebase-admin/firestore';
 import {
+  dispatchNotificationSafely,
+  resolveCompanyAdminRecipients,
+  resolveSuperAdminRecipients,
+} from '../_lib/notificationService';
+import {
   appendAuditLogInTx,
   getAdminDb,
   getAdminStorageBucket,
@@ -525,6 +530,28 @@ export async function assignCompanySubscription(
       });
     });
 
+    if (createdInvoice) {
+      const admins = await resolveCompanyAdminRecipients(db, companyId);
+      const invNum = String((createdInvoice as any).invoiceNumber || (createdInvoice as any).invoiceId || '');
+      const due = String((createdInvoice as any).dueDate || '');
+      await dispatchNotificationSafely(
+        {
+          eventType: 'SUBSCRIPTION_INVOICE_ISSUED',
+          companyId,
+          category: 'billing',
+          title: `Subscription Invoice Issued — ${invNum}`,
+          message: `Invoice ${invNum} has been issued${due ? ` and is due on ${due}` : ''}. Open Billing to review and submit payment proof.`,
+          entityType: 'invoice',
+          entityId: String((createdInvoice as any).invoiceId || ''),
+          actionUrl: '/settings?tab=billing',
+          idempotencyKey: `invoice_issued:${companyId}:${String((createdInvoice as any).invoiceId || invNum)}`,
+          priority: 'important',
+        },
+        admins,
+        { db }
+      );
+    }
+
     return sendJson(res, 200, {
       success: true,
       companyId,
@@ -678,6 +705,8 @@ export async function reviewOrRecordPayment(
   try {
     let resultInvoice: Record<string, any> = {};
     let resultCompanyStatus = '';
+    let resultCompanyId = '';
+    let resultSubmissionCount = 0;
 
     await db.runTransaction(async (tx) => {
       const invSnap = await tx.get(invRef);
@@ -739,17 +768,9 @@ export async function reviewOrRecordPayment(
           updatedAt: nowIso,
         });
 
-        // In-app notification + platform email dispatch record
-        const notifId = `notif_${crypto.randomUUID()}`;
-        tx.set(db.doc(`companies/${companyId}/notifications/${notifId}`), {
-          id: notifId,
-          companyId,
-          title: `Payment Proof Rejected — ${inv.invoiceNumber}`,
-          message: `Your payment proof was rejected: ${remarks}. Please resubmit valid payment proof or complete payment within 7 calendar days (by ${resubmitDueDate}).`,
-          type: 'billing',
-          read: false,
-          createdAt: nowIso,
-        });
+        // Platform email dispatch record (in-app notification dispatched per-recipient post-commit)
+        resultCompanyId = companyId;
+        resultSubmissionCount = submissions.length;
         enqueueBillingEmailInTx(tx, db, {
           idempotencyKey: `payment_rejected_${companyId}_${invoiceId}_${submissions.length}`,
           companyId,
@@ -957,7 +978,48 @@ export async function reviewOrRecordPayment(
 
       resultInvoice = { ...inv, status: 'Paid', verifiedPayment };
       resultCompanyStatus = nextCompanyTopStatus;
+      resultCompanyId = companyId;
     });
+
+    if (resultCompanyId) {
+      const admins = await resolveCompanyAdminRecipients(db, resultCompanyId);
+      const invNum = String(resultInvoice.invoiceNumber || invoiceId);
+      if (decision === 'reject') {
+        const dueBy = String(resultInvoice.resubmitDueDate || '');
+        await dispatchNotificationSafely(
+          {
+            eventType: 'PAYMENT_PROOF_REJECTED',
+            companyId: resultCompanyId,
+            category: 'billing',
+            title: `Payment Proof Rejected — ${invNum}`,
+            message: `Your payment proof for invoice ${invNum} was rejected. Please resubmit valid proof${dueBy ? ` by ${dueBy}` : ''}.`,
+            entityType: 'invoice',
+            entityId: invoiceId,
+            actionUrl: '/settings?tab=billing',
+            idempotencyKey: `payment_rejected:${resultCompanyId}:${invoiceId}:${resultSubmissionCount}`,
+            priority: 'important',
+          },
+          admins,
+          { db }
+        );
+      } else {
+        await dispatchNotificationSafely(
+          {
+            eventType: 'PAYMENT_VERIFIED',
+            companyId: resultCompanyId,
+            category: 'billing',
+            title: `Payment Verified — ${invNum}`,
+            message: `Payment for invoice ${invNum} has been verified and your subscription is updated.`,
+            entityType: 'invoice',
+            entityId: invoiceId,
+            actionUrl: '/settings?tab=billing',
+            idempotencyKey: `payment_verified:${resultCompanyId}:${invoiceId}`,
+          },
+          admins,
+          { db }
+        );
+      }
+    }
 
     return sendJson(res, 200, {
       success: true,
@@ -1021,6 +1083,46 @@ export async function cancelCompanySubscription(
         after: nextSub.cancellation,
       });
     });
+
+    const [cancelAdmins, cancelSuperAdmins] = await Promise.all([
+      resolveCompanyAdminRecipients(db, companyId),
+      resolveSuperAdminRecipients(db),
+    ]);
+    const accessUntil = String((nextSub as any)?.cancellation?.accessUntil || '');
+    await Promise.all([
+      dispatchNotificationSafely(
+        {
+          eventType: 'SUBSCRIPTION_CANCELLED',
+          companyId,
+          category: 'billing',
+          title: 'Subscription Cancellation Scheduled',
+          message: `Your subscription has been cancelled${accessUntil ? `. Access continues until ${accessUntil}` : ''}.`,
+          entityType: 'company',
+          entityId: companyId,
+          actionUrl: '/settings?tab=billing',
+          idempotencyKey: `sub_cancelled_admin:${companyId}:${accessUntil}`,
+          priority: 'important',
+        },
+        cancelAdmins,
+        { db }
+      ),
+      dispatchNotificationSafely(
+        {
+          eventType: 'SAAS_SUBSCRIPTION_CANCELLED',
+          companyId: 'PLATFORM',
+          scope: 'platform',
+          category: 'billing',
+          title: 'Company Subscription Cancelled',
+          message: `Subscription for company ${companyId} has been cancelled${accessUntil ? ` (access until ${accessUntil})` : ''}.`,
+          entityType: 'company',
+          entityId: companyId,
+          actionUrl: '/super-admin-dashboard?tab=billing',
+          idempotencyKey: `sub_cancelled_sa:${companyId}:${accessUntil}`,
+        },
+        cancelSuperAdmins,
+        { db, excludeUid: caller.uid }
+      ),
+    ]);
 
     return sendJson(res, 200, { success: true, companyId, subscription: nextSub });
   } catch (err: any) {

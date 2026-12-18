@@ -16,6 +16,7 @@ import { BrandLogo } from '../common/BrandLogo';
 import { UserAvatar } from '../ui';
 import { getPageMeta } from '../../config/navigation';
 import { useActiveSubTabs } from './Sidebar';
+import { NotificationBell } from './NotificationBell';
 
 interface TopHeaderProps {
   currentPage: PageId;
@@ -165,6 +166,9 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
             )}
           </div>
         )}
+
+        {/* Notification Bell & Popover (All 4 Roles) */}
+        <NotificationBell onNavigate={onNavigate} />
 
         {/* User Profile Dropdown */}
         <div ref={profileRef} className="relative">

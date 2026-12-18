@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import {
+  dispatchNotificationSafely,
+  resolveCompanyAdminRecipients,
+  resolveSuperAdminRecipients,
+} from '../_lib/notificationService';
+import {
   appendAuditLogInTx,
   getAdminAuth,
   getAdminDb,
@@ -375,6 +380,46 @@ export default async function handleCompanyBilling(req: VercelRequest, res: Verc
           },
         });
       });
+
+      const invNum = String(preInv.invoiceNumber || invoiceId);
+      const [superAdmins, companyAdmins] = await Promise.all([
+        resolveSuperAdminRecipients(db),
+        resolveCompanyAdminRecipients(db, caller.companyId),
+      ]);
+      await Promise.all([
+        dispatchNotificationSafely(
+          {
+            eventType: 'PAYMENT_VERIFICATION_REQUIRED',
+            companyId: 'PLATFORM',
+            scope: 'platform',
+            category: 'billing',
+            title: `Payment Verification Required — ${invNum}`,
+            message: `${String(preInv.companyName || caller.companyId)} submitted payment proof for invoice ${invNum}.`,
+            entityType: 'invoice',
+            entityId: invoiceId,
+            actionUrl: '/super-admin-dashboard?tab=billing',
+            idempotencyKey: `payment_proof_sa:${invoiceId}:${String((submission as any)?.submissionId || (submission as any)?.submittedAt || nowIso)}`,
+            priority: 'important',
+          },
+          superAdmins,
+          { db }
+        ),
+        dispatchNotificationSafely(
+          {
+            eventType: 'PAYMENT_PROOF_SUBMITTED',
+            companyId: caller.companyId,
+            category: 'billing',
+            title: `Payment Proof Submitted — ${invNum}`,
+            message: `Payment proof for invoice ${invNum} was submitted and is awaiting verification.`,
+            entityType: 'invoice',
+            entityId: invoiceId,
+            actionUrl: '/settings?tab=billing',
+            idempotencyKey: `payment_proof_admin:${caller.companyId}:${invoiceId}:${String((submission as any)?.submissionId || (submission as any)?.submittedAt || nowIso)}`,
+          },
+          companyAdmins,
+          { db, excludeUid: caller.uid }
+        ),
+      ]);
 
       return sendJson(res, 200, {
         success: true,
