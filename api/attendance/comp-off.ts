@@ -1,3 +1,4 @@
+import { FieldValue } from 'firebase-admin/firestore';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import {
   dispatchNotificationSafely,
@@ -31,7 +32,8 @@ export type CompOffAction =
   | 'reject_sunday'
   | 'earn_weekly_off'
   | 'reject_weekly_off'
-  | 'generate_payout';
+  | 'generate_payout'
+  | 'reverse_payout';
 
 const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const DEFAULT_WEEKLY_OFFS = [0, 6];
@@ -65,9 +67,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     action === 'reject_sunday' ||
     action === 'earn_weekly_off' ||
     action === 'reject_weekly_off';
-  if (!isDecisionAction && action !== 'generate_payout') {
+  if (!isDecisionAction && action !== 'generate_payout' && action !== 'reverse_payout') {
     return sendJson(res, 400, {
-      error: 'Invalid Comp Off action. Expected "earn_sunday", "reject_sunday", "earn_weekly_off", "reject_weekly_off", or "generate_payout".',
+      error: 'Invalid Comp Off action. Expected "earn_sunday", "reject_sunday", "earn_weekly_off", "reject_weekly_off", "generate_payout", or "reverse_payout".',
     });
   }
 
@@ -231,7 +233,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           status: isApprove ? 'Available' : 'Rejected',
           approvedBy: actorLabel,
           ...(isApprove
-            ? {}
+            ? {
+                awardedDate: ist.dateStr,
+                awardedAt: nowIso,
+              }
             : {
                 rejectedBy: actorLabel,
                 rejectionReason,
@@ -293,6 +298,115 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
 
+  if (action === 'reverse_payout') {
+    if (caller.role !== 'admin') {
+      return sendJson(res, 403, { error: 'Only Company Administrators can reverse Comp Off payouts.' });
+    }
+    const payoutId = String(body.payoutId || '').trim();
+    const reason = String(body.reason || '').trim().slice(0, 400);
+    if (!payoutId || reason.length < 5) {
+      return sendJson(res, 400, {
+        error: 'Valid payoutId and reversal reason (minimum 5 characters) are required.',
+      });
+    }
+
+    const payoutRef = db.doc(`companies/${caller.companyId}/comp_off_payouts/${payoutId}`);
+    try {
+      const reversalOutcome = await db.runTransaction(async (tx) => {
+        const payoutSnap = await tx.get(payoutRef);
+        if (!payoutSnap.exists) {
+          const err: any = new Error(`Comp Off payout ${payoutId} not found in company.`);
+          err.statusCode = 404;
+          throw err;
+        }
+        const payoutData = payoutSnap.data()!;
+        if (payoutData.status === 'Reversed') {
+          const err: any = new Error(`Comp Off payout ${payoutId} has already been reversed.`);
+          err.statusCode = 409;
+          throw err;
+        }
+
+        const creditIds = Array.isArray(payoutData.creditIds) ? (payoutData.creditIds as string[]) : [];
+        const creditRefs = creditIds.map((cid) => db.doc(`companies/${caller.companyId}/comp_off_ledger/${cid}`));
+        const creditSnaps = creditRefs.length > 0 ? await Promise.all(creditRefs.map((ref) => tx.get(ref))) : [];
+
+        const restoredCreditIds: string[] = [];
+        for (let i = 0; i < creditSnaps.length; i++) {
+          const snap = creditSnaps[i];
+          if (!snap.exists) continue;
+          const cData = snap.data()!;
+          if (cData.status === 'Paid' && cData.payoutId === payoutId && !cData.usedLeaveRequestId) {
+            restoredCreditIds.push(snap.id);
+            tx.update(snap.ref, {
+              status: 'Available',
+              payoutId: FieldValue.delete(),
+              payoutMonthKey: FieldValue.delete(),
+              paidAmount: FieldValue.delete(),
+              paidAmountPaise: FieldValue.delete(),
+              paidAt: FieldValue.delete(),
+              expiredAt: FieldValue.delete(),
+              restoredFromPayoutId: payoutId,
+              restoredAt: nowIso,
+            });
+          }
+        }
+
+        const reversedPayout = {
+          ...payoutData,
+          status: 'Reversed',
+          reversedAt: nowIso,
+          reversedBy: actorLabel,
+          reversalReason: reason,
+        };
+        tx.update(payoutRef, {
+          status: 'Reversed',
+          reversedAt: nowIso,
+          reversedBy: actorLabel,
+          reversalReason: reason,
+        });
+
+        appendAuditLogInTx(tx, db, {
+          companyId: caller.companyId,
+          actorEmployeeId: caller.employeeId,
+          actorRole: 'admin',
+          action: 'COMP_OFF_PAYOUT_REVERSED',
+          targetType: 'comp_off_payout',
+          targetId: payoutId,
+          ipAddress: getClientIp(req),
+          before: {
+            payoutStatus: payoutData.status || 'Active',
+            creditsPaidCount: payoutData.creditsPaidCount,
+            creditIds,
+            totalPayoutPaise: payoutData.totalPayoutPaise,
+          },
+          after: {
+            payoutStatus: 'Reversed',
+            restoredCreditIds,
+            reversalReason: reason,
+          },
+          details: {
+            employeeId: payoutData.employeeId,
+            monthKey: payoutData.monthKey,
+            restoredCreditIds,
+            reversalReason: reason,
+          },
+        });
+
+        return { payout: reversedPayout, restoredCreditIds };
+      });
+
+      return sendJson(res, 200, {
+        success: true,
+        payout: reversalOutcome.payout,
+        restoredCreditIds: reversalOutcome.restoredCreditIds,
+      });
+    } catch (err: any) {
+      return sendJson(res, err?.statusCode || 500, {
+        error: err?.message || 'Failed to reverse Comp Off payout.',
+      });
+    }
+  }
+
   // action === 'generate_payout' (Company Admin only)
   if (caller.role !== 'admin') {
     return sendJson(res, 403, { error: 'Forbidden: Only Company Admin can generate Comp Off payouts.' });
@@ -310,9 +424,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return sendJson(res, 403, { error: 'Self-transaction restricted: Administrators cannot generate Comp Off payouts for themselves.' });
   }
   const currentMonthKey = ist.dateStr.slice(0, 7);
-  if (monthKey > currentMonthKey) {
+  if (monthKey >= currentMonthKey) {
+    const [yStr, mStr] = monthKey.split('-');
+    const yr = Number(yStr);
+    const mo = Number(mStr);
+    const nextYr = mo === 12 ? yr + 1 : yr;
+    const nextMo = mo === 12 ? 1 : mo + 1;
+    const eligibleFrom = `${nextYr}-${String(nextMo).padStart(2, '0')}-01`;
     return sendJson(res, 400, {
-      error: `Cannot generate Comp Off payout for future month (${monthKey}).`,
+      error: `Month-end Comp Off payout for ${monthKey} is not allowed until the month is completed (eligible from ${eligibleFrom}).`,
     });
   }
 
@@ -339,7 +459,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
       const empData = empSnap.data()!;
 
-      if (payoutSnap.exists) {
+      if (payoutSnap.exists && payoutSnap.data()?.status !== 'Reversed') {
         const err: any = new Error(
           `Duplicate Comp Off payout prevented: month-end payout for ${employeeId} (${monthKey}) already exists.`
         );
@@ -371,7 +491,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         throw err;
       }
 
-      const monthEndCutoff = `${monthKey}-31`;
       const eligibleCredits = ledgerSnap.docs
         .map((d) => ({ ref: d.ref, data: d.data() }))
         .filter(
@@ -379,7 +498,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             entry.data.status === 'Available' &&
             !entry.data.usedLeaveRequestId &&
             !entry.data.payoutId &&
-            String(entry.data.earnedDate || '') <= monthEndCutoff
+            !entry.data.expiredAt &&
+            String(entry.data.earnedDate || '').trim().slice(0, 7) === monthKey
         )
         .sort(
           (a, b) =>
@@ -389,7 +509,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       if (eligibleCredits.length === 0) {
         const err: any = new Error(
-          `No unused Available Comp Off credits found for ${employeeId} on or before ${monthKey}.`
+          `No unused Available Comp Off credits earned in ${monthKey} found for ${employeeId}.`
         );
         err.statusCode = 400;
         throw err;
@@ -413,6 +533,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           paidAmount: fromPaise(creditPaidPaise),
           paidAmountPaise: creditPaidPaise,
           paidAt: nowIso,
+          expiredAt: nowIso,
           moneyPrecisionVersion: MONEY_PRECISION_VERSION,
         });
       }
@@ -439,9 +560,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           `Month-end payout for ${eligibleCredits.length} unused Comp Off credit(s) @ ₹${perDayRate.toFixed(2)}/day (gross ÷ 30${alloc.remainderPaise > 0 ? ', aggregate rounding applied' : ''})`,
         generatedBy: actorLabel,
         generatedAt: nowIso,
+        status: 'Active',
       });
 
-      tx.create(payoutRef, payoutDoc);
+      tx.set(payoutRef, payoutDoc);
 
       appendAuditLogInTx(tx, db, {
         companyId: caller.companyId,

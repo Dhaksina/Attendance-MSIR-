@@ -78,8 +78,8 @@ const AppContent: React.FC = () => {
         role === 'admin'
           ? 'admin-dashboard'
           : role === 'manager'
-          ? 'manager-dashboard'
-          : 'dashboard'
+            ? 'manager-dashboard'
+            : 'dashboard'
       );
       return;
     }

@@ -51,7 +51,20 @@ export interface CheckInLocation {
 
 export type CheckOutLocation = CheckInLocation;
 
-export type AttendanceStatus = 'Present' | 'Absent' | 'Late' | 'Leave' | 'Half Day' | 'Half Day Leave' | 'Holiday' | 'Weekend';
+export type AttendanceStatus =
+  | 'Present'
+  | 'Incomplete'
+  | 'Absent'
+  | 'Late'
+  | 'Leave'
+  | 'Half Day'
+  | 'Half Day Leave'
+  | 'Holiday'
+  | 'Weekend'
+  | 'Weekly Off – Pending Approval'
+  | 'Weekly Off – Approved'
+  | 'Weekly Off – Rejected'
+  | 'Upcoming';
 
 export interface DailyAttendanceRecord {
   id: string;
@@ -250,7 +263,9 @@ export interface CompOffCredit {
   dayName?: string;
   weeklyOffDay?: number;
   attendanceId: string;
-  status: 'Available' | 'Used' | 'Paid' | 'Rejected';
+  status: 'Available' | 'Used' | 'Paid' | 'Expired' | 'Rejected';
+  awardedDate?: string; // YYYY-MM-DD
+  awardedAt?: string;
   usedLeaveRequestId?: string;
   usedDate?: string;
   usedAt?: string;
@@ -259,6 +274,8 @@ export interface CompOffCredit {
   paidAmount?: number;
   paidAmountPaise?: number;
   paidAt?: string;
+  expiredAt?: string;
+  legacyPolicyFlag?: boolean;
   moneyPrecisionVersion?: number;
   approvedBy: string;
   rejectedBy?: string;
@@ -287,6 +304,10 @@ export interface CompOffPayout {
   remarks?: string;
   generatedBy: string;
   generatedAt: string;
+  status?: 'Active' | 'Reversed';
+  reversedAt?: string;
+  reversedBy?: string;
+  reversalReason?: string;
 }
 
 export interface ReportFilter {

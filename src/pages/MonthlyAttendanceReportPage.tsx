@@ -48,6 +48,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
     leaveRequests: operationalLeaves,
     regularizationRequests: operationalRegularizations,
     attendanceHistory: operationalAttendance,
+    compOffCredits,
     attendanceCalendarPolicy,
     addNotification,
   } = useAttendance();
@@ -142,6 +143,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
       employeeId: selectedEmployeeId,
       systemDate: getCompanyNow(attendanceCalendarPolicy?.timezone),
       calendarPolicy: attendanceCalendarPolicy,
+      compOffCredits,
     });
   }, [
     scopedEmployees,
@@ -153,6 +155,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
     selectedDepartment,
     selectedEmployeeId,
     attendanceCalendarPolicy,
+    compOffCredits,
   ]);
 
   // Apply search query filter & deterministic employeeId ordering
@@ -1112,6 +1115,12 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
                                   ? 'bg-purple-50 text-purple-700 border border-purple-200'
                                   : day.status === 'Weekend'
                                   ? 'bg-gray-100 text-gray-600'
+                                  : day.status === 'Weekly Off – Pending Approval'
+                                  ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                  : day.status === 'Weekly Off – Approved'
+                                  ? 'bg-teal-50 text-teal-800 border border-teal-200'
+                                  : day.status === 'Weekly Off – Rejected'
+                                  ? 'bg-rose-50 text-rose-800 border border-rose-200'
                                   : day.status === 'Half Day' || day.status === 'Half Day Leave'
                                   ? 'bg-amber-50 text-amber-800 border border-amber-200'
                                   : 'bg-slate-100 text-slate-500'

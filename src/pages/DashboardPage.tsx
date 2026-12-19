@@ -85,7 +85,7 @@ function getRecordTone(status: string): StatusTone {
 
 export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
   const { user } = useAuth();
-  const { attendanceHistory, leaveRequests, regularizationRequests, employees, attendanceCalendarPolicy } =
+  const { attendanceHistory, leaveRequests, regularizationRequests, employees, attendanceCalendarPolicy, compOffCredits } =
     useAttendance();
   const { claimsEnabled } = useClaims();
 
@@ -137,7 +137,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
       regularizationRequests,
       myHistory,
       companyNow,
-      attendanceCalendarPolicy
+      attendanceCalendarPolicy,
+      compOffCredits
     );
   }, [
     employees,
@@ -149,6 +150,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
     myHistory,
     companyNow,
     attendanceCalendarPolicy,
+    compOffCredits,
   ]);
 
   const monthRecords = myHistory.filter((r) =>

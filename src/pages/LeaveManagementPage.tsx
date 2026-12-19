@@ -25,8 +25,12 @@ import {
   isWeekendIso,
 } from '../utils/dateUtils';
 import {
+  getCompOffCreditAwardDate,
   getCompOffCreditPaidPaise,
   getCompOffPayoutAmountsPaise,
+  isCompOffCreditEligibleForLeave,
+  isLegacyRetrospectiveCompOffCredit,
+  summarizeCompOffCredits,
 } from '../utils/compOffHelpers';
 import { PageHeader, StateBanner } from '../components/ui';
 import { formatPaiseAsINR } from '../utils/moneyEngine';
@@ -140,6 +144,16 @@ export const LeaveManagementPage: React.FC = () => {
       if (calculatedDays <= 0) {
         setSubmitError('Selected date range contains only weekends or company holidays (0 working days).');
         return;
+      }
+      if (leaveType === 'Compensatory Off') {
+        const todayIso = getIstDateString();
+        const hasEligible = myCompOffCredits.some((c) => isCompOffCreditEligibleForLeave(c, fromDate, todayIso));
+        if (!hasEligible) {
+          setSubmitError(
+            `No eligible Comp Off credit for ${fromDate}. Credits must already be awarded, fall in ${fromDate.slice(0, 7)}, and be used only for dates after the credit award date.`
+          );
+          return;
+        }
       }
     }
 
@@ -304,12 +318,28 @@ export const LeaveManagementPage: React.FC = () => {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="px-3 py-1 rounded-full font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono">
-              Available Credits: {availableCompOffCount}
-            </span>
-            <span className="px-3 py-1 rounded-full font-bold bg-blue-50 text-[#123B66] border border-blue-200 font-mono">
-              Total Earned: {myCompOffCredits.filter((c) => c.status !== 'Rejected').length}
-            </span>
+            {(() => {
+              const ledgerSum = summarizeCompOffCredits(myCompOffCredits);
+              return (
+                <>
+                  <span className="px-2.5 py-1 rounded-full font-bold bg-slate-50 text-[#172033] border border-slate-200 font-mono">
+                    Earned: {ledgerSum.earned}
+                  </span>
+                  <span className="px-2.5 py-1 rounded-full font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono">
+                    Available: {ledgerSum.available}
+                  </span>
+                  <span className="px-2.5 py-1 rounded-full font-bold bg-blue-50 text-[#123B66] border border-blue-200 font-mono">
+                    Used: {ledgerSum.used}
+                  </span>
+                  <span className="px-2.5 py-1 rounded-full font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono">
+                    Paid Out: {ledgerSum.paidOut}
+                  </span>
+                  <span className="px-2.5 py-1 rounded-full font-bold bg-slate-100 text-slate-700 border border-slate-300 font-mono">
+                    Expired: {ledgerSum.expired}
+                  </span>
+                </>
+              );
+            })()}
             {!hasLoadedFullCompOffHistory && (
               <button
                 type="button"
@@ -340,40 +370,60 @@ export const LeaveManagementPage: React.FC = () => {
           <p className="text-xs text-[#667085]">No Comp Off credits recorded yet.</p>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-            {myCompOffCredits.map((credit) => (
-              <div
-                key={credit.id}
-                className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center justify-between gap-3"
-              >
-                <div>
-                  <span className="font-mono font-bold text-[#123B66] block">
-                    {credit.dayName || getDayLabelFromIso(credit.earnedDate)} {credit.earnedDate}
-                  </span>
-                  <span className="text-[11px] text-[#667085] block mt-0.5">
-                    {credit.status === 'Used'
-                      ? `Used on ${credit.usedDate || '-'}`
-                      : credit.status === 'Paid'
-                      ? `Paid in ${credit.payoutMonthKey || '-'} (${formatPaiseAsINR(getCompOffCreditPaidPaise(credit))})`
-                      : credit.status === 'Rejected'
-                      ? `Rejected by ${credit.rejectedBy || credit.approvedBy}: ${credit.rejectionReason || 'No reason provided'}`
-                      : `Approved by ${credit.approvedBy}`}
-                  </span>
-                </div>
-                <span
-                  className={`px-2.5 py-0.5 rounded-full font-bold text-[10px] border ${
-                    credit.status === 'Available'
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : credit.status === 'Used'
-                      ? 'bg-slate-100 text-slate-700 border-slate-200'
-                      : credit.status === 'Rejected'
-                      ? 'bg-red-50 text-red-700 border-red-200'
-                      : 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                  }`}
+            {myCompOffCredits.map((credit) => {
+              const awardDate = getCompOffCreditAwardDate(credit);
+              const isLegacy = isLegacyRetrospectiveCompOffCredit(credit);
+              const txRef = credit.usedLeaveRequestId || credit.payoutId || credit.id;
+              return (
+                <div
+                  key={credit.id}
+                  className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center justify-between gap-3"
                 >
-                  {credit.status}
-                </span>
-              </div>
-            ))}
+                  <div className="min-w-0">
+                    <span className="font-mono font-bold text-[#123B66] block">
+                      {credit.dayName || getDayLabelFromIso(credit.earnedDate)} {credit.earnedDate}
+                      {awardDate ? ` • Awarded ${awardDate}` : ''}
+                    </span>
+                    <span className="text-[11px] text-[#667085] block mt-0.5">
+                      {credit.status === 'Used'
+                        ? `Used on ${credit.usedDate || '-'}`
+                        : credit.status === 'Paid'
+                        ? `Paid Out in ${credit.payoutMonthKey || '-'} (${formatPaiseAsINR(getCompOffCreditPaidPaise(credit))})`
+                        : credit.status === 'Expired'
+                        ? `Expired ${credit.expiredAt ? credit.expiredAt.slice(0, 10) : ''}`
+                        : credit.status === 'Rejected'
+                        ? `Rejected by ${credit.rejectedBy || credit.approvedBy}: ${credit.rejectionReason || 'No reason provided'}`
+                        : `Approved by ${credit.approvedBy}`}
+                    </span>
+                    <span className="text-[10px] font-mono text-[#64748B] block mt-0.5 truncate">
+                      Ref: {txRef}
+                    </span>
+                  </div>
+                  <div className="flex flex-col items-end gap-1 shrink-0">
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full font-bold text-[10px] border ${
+                        credit.status === 'Available'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : credit.status === 'Used'
+                          ? 'bg-blue-50 text-[#123B66] border-blue-200'
+                          : credit.status === 'Paid'
+                          ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                          : credit.status === 'Expired'
+                          ? 'bg-slate-100 text-slate-700 border-slate-300'
+                          : 'bg-red-50 text-red-700 border-red-200'
+                      }`}
+                    >
+                      {credit.status === 'Paid' ? 'Paid Out' : credit.status}
+                    </span>
+                    {isLegacy && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[9px] font-bold">
+                        Legacy Policy
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
 

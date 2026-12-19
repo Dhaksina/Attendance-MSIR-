@@ -105,6 +105,7 @@ export interface EmployeeDailyDetail {
   dayName: string;
   status:
   | 'Present'
+  | 'Incomplete'
   | 'Absent'
   | 'Not Marked'
   | 'Regularization Pending'
@@ -113,6 +114,9 @@ export interface EmployeeDailyDetail {
   | 'Half Day Leave'
   | 'Holiday'
   | 'Weekend'
+  | 'Weekly Off – Pending Approval'
+  | 'Weekly Off – Approved'
+  | 'Weekly Off – Rejected'
   | 'Late'
   | 'Future'
   | 'Pre-Joining'
@@ -229,7 +233,8 @@ export const calculateEmployeeMonthlyAttendance = (
   regularizations: RegularizationRequest[],
   historicalRecords: DailyAttendanceRecord[] = [],
   systemDate: Date = getIstNow(),
-  calendarPolicy?: AttendanceCalendarPolicyConfig
+  calendarPolicy?: AttendanceCalendarPolicyConfig,
+  compOffCredits: Array<{ employeeId?: string; earnedDate?: string; status?: string }> = []
 ): EmployeeMonthlySummary => {
   const basePolicyWithDefaults: AttendanceCalendarPolicyConfig = {
     ...calendarPolicy,
@@ -480,19 +485,94 @@ export const calculateEmployeeMonthlyAttendance = (
       continue;
     }
 
-    // 4. Weekend / Weekly Off Check (uses configured weeklyOffDays; preserves historical attendance punches & hours)
+    // 4. Weekend / Weekly Off Check (uses configured weeklyOffDays; weekly-off work requires Manager approval)
     if (isWeekend) {
       weeklyOffDays += 1;
       totalPayableDays += 1;
-      const offSummary = recordOffDayAttendance(offDayHist);
+      const workedOnWeeklyOff =
+        offDayHist &&
+        offDayHist.status !== 'Absent' &&
+        offDayHist.status !== 'Leave' &&
+        (Boolean(offDayHist.checkIn) ||
+          Boolean(offDayHist.checkOut) ||
+          computeWorkedMinutes(offDayHist.checkIn, offDayHist.checkOut, offDayHist.workingMinutes) > 0);
+
+      if (workedOnWeeklyOff && offDayHist) {
+        const matchingCredits = compOffCredits.filter(
+          (c) =>
+            (c.employeeId || '').trim().toLowerCase() === empIdLower &&
+            normalizeToIsoDateString(c.earnedDate) === dateFormatted
+        );
+        const approvalState: 'Approved' | 'Rejected' | 'Pending' = matchingCredits.some(
+          (c) =>
+            c.status === 'Available' ||
+            c.status === 'Used' ||
+            c.status === 'Paid' ||
+            c.status === 'Expired'
+        )
+          ? 'Approved'
+          : matchingCredits.some((c) => c.status === 'Rejected')
+            ? 'Rejected'
+            : 'Pending';
+
+        if (approvalState === 'Approved') {
+          const offSummary = recordOffDayAttendance(offDayHist);
+          dailyRecords.push({
+            date: dateFormatted,
+            dayName,
+            status: 'Weekly Off – Approved',
+            checkIn: offSummary.checkIn,
+            checkOut: offSummary.checkOut,
+            workingMinutes: offSummary.workingMinutes,
+            workingHours: offSummary.workingHours,
+            isLate: false,
+            isHalfDay: false,
+            isWeekend: true,
+            isHoliday: false,
+            hasPermission: false,
+            isRegularized: false,
+            isPaidDay: true,
+            notes: `Weekly Off – Approved (Worked: ${offSummary.checkIn || '-'} - ${offSummary.checkOut || 'Open'})`,
+          });
+        } else {
+          const workedMin = computeWorkedMinutes(
+            offDayHist.checkIn,
+            offDayHist.checkOut,
+            offDayHist.workingMinutes
+          );
+          const pendingOrRejectedStatus =
+            approvalState === 'Rejected'
+              ? 'Weekly Off – Rejected'
+              : 'Weekly Off – Pending Approval';
+          dailyRecords.push({
+            date: dateFormatted,
+            dayName,
+            status: pendingOrRejectedStatus,
+            checkIn: offDayHist.checkIn || null,
+            checkOut: offDayHist.checkOut || null,
+            workingMinutes: workedMin,
+            workingHours: workedMin > 0 ? formatMinutesToHoursText(workedMin) : '-',
+            isLate: false,
+            isHalfDay: false,
+            isWeekend: true,
+            isHoliday: false,
+            hasPermission: false,
+            isRegularized: false,
+            isPaidDay: true,
+            notes: `${pendingOrRejectedStatus} (Worked: ${offDayHist.checkIn || '-'} - ${offDayHist.checkOut || 'Open'})`,
+          });
+        }
+        continue;
+      }
+
       dailyRecords.push({
         date: dateFormatted,
         dayName,
         status: 'Weekend',
-        checkIn: offSummary.checkIn,
-        checkOut: offSummary.checkOut,
-        workingMinutes: offSummary.workingMinutes,
-        workingHours: offSummary.workingHours,
+        checkIn: null,
+        checkOut: null,
+        workingMinutes: 0,
+        workingHours: '-',
         isLate: false,
         isHalfDay: false,
         isWeekend: true,
@@ -500,9 +580,7 @@ export const calculateEmployeeMonthlyAttendance = (
         hasPermission: false,
         isRegularized: false,
         isPaidDay: true,
-        notes: offSummary.worked
-          ? `Weekly Off (Worked: ${offSummary.checkIn || '-'} - ${offSummary.checkOut || 'Open'})`
-          : 'Weekly Off',
+        notes: 'Weekly Off',
       });
       continue;
     }
@@ -615,9 +693,9 @@ export const calculateEmployeeMonthlyAttendance = (
     // 6. Actual Attendance Record (or Approved Regularization on an unpunched day)
     if (histRec || approvedReg) {
       const effectiveCheckIn =
-        histRec?.checkIn || approvedReg?.requestedCheckIn || null;
+        histRec?.checkIn || (histRec as { checkInTime?: string | null })?.checkInTime || approvedReg?.requestedCheckIn || null;
       const effectiveCheckOut =
-        histRec?.checkOut || approvedReg?.requestedCheckOut || null;
+        histRec?.checkOut || (histRec as { checkOutTime?: string | null })?.checkOutTime || approvedReg?.requestedCheckOut || null;
       const rawStatus = histRec?.status || 'Present';
 
       const hasCheckIn = Boolean(effectiveCheckIn);
@@ -681,6 +759,86 @@ export const calculateEmployeeMonthlyAttendance = (
           isRegularized: false,
           isPaidDay: false,
           notes: 'Marked Absent in attendance record',
+        });
+        continue;
+      }
+
+      const isTodayCell = dateFormatted === nowParts.dateStr;
+      if (!approvedReg && !hasCheckIn && !hasCheckOut) {
+        if (pendingRegForDay) {
+          regularizationPendingDays += 1;
+          dailyRecords.push({
+            date: dateFormatted,
+            dayName,
+            status: 'Regularization Pending',
+            checkIn: null,
+            checkOut: null,
+            workingMinutes: 0,
+            workingHours: '-',
+            isLate: false,
+            isHalfDay: false,
+            isWeekend: false,
+            isHoliday: false,
+            hasPermission: Boolean(approvedPermission),
+            isRegularized: false,
+            isPaidDay: false,
+            notes: `Regularization Pending (${pendingRegForDay.reason})`,
+          });
+          continue;
+        }
+        daysAbsent += 1;
+        lossOfPayDays += 1;
+        dailyRecords.push({
+          date: dateFormatted,
+          dayName,
+          status: 'Absent',
+          checkIn: null,
+          checkOut: null,
+          workingMinutes: 0,
+          workingHours: '-',
+          isLate: false,
+          isHalfDay: false,
+          isWeekend: false,
+          isHoliday: false,
+          hasPermission: Boolean(approvedPermission),
+          isRegularized: false,
+          isPaidDay: false,
+          notes: 'Absent - No valid punch recorded',
+        });
+        continue;
+      }
+
+      const isIncompletePartial =
+        !approvedReg &&
+        ((rawStatus === 'Incomplete' && !(hasCheckIn && hasCheckOut)) ||
+          (!hasCheckIn && hasCheckOut) ||
+          (!isTodayCell && hasCheckIn && !hasCheckOut));
+
+      if (isIncompletePartial) {
+        const missingLabel =
+          !hasCheckIn && hasCheckOut
+            ? 'Missing Check-In punch'
+            : hasCheckIn && !hasCheckOut
+              ? 'Missing Check-Out punch'
+              : 'Incomplete attendance record';
+        dailyRecords.push({
+          date: dateFormatted,
+          dayName,
+          status: 'Incomplete',
+          checkIn: hasCheckIn ? effectiveCheckIn : null,
+          checkOut: hasCheckOut ? effectiveCheckOut : null,
+          workingMinutes: 0,
+          workingHours: '-',
+          isLate: false,
+          isHalfDay: false,
+          isWeekend: false,
+          isHoliday: false,
+          hasPermission: Boolean(approvedPermission),
+          isRegularized: false,
+          isPaidDay: false,
+          notes: pendingRegForDay
+            ? `Incomplete (${missingLabel}) — Regularization Pending`
+            : `Incomplete — ${missingLabel}`,
         });
         continue;
       }
@@ -952,6 +1110,7 @@ export function calculateAllEmployeesMonthlyAttendance(params: {
   employeeId?: string;
   systemDate?: Date;
   calendarPolicy?: AttendanceCalendarPolicyConfig;
+  compOffCredits?: Array<{ employeeId?: string; earnedDate?: string; status?: string }>;
 }): EmployeeMonthlySummary[] {
   const {
     employees,
@@ -964,6 +1123,7 @@ export function calculateAllEmployeesMonthlyAttendance(params: {
     employeeId,
     systemDate = getIstNow(),
     calendarPolicy,
+    compOffCredits = [],
   } = params;
 
   let filtered = employees;
@@ -983,7 +1143,8 @@ export function calculateAllEmployeesMonthlyAttendance(params: {
       regularizations,
       historicalRecords,
       systemDate,
-      calendarPolicy
+      calendarPolicy,
+      compOffCredits
     )
   );
 }

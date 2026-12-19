@@ -8,6 +8,7 @@ import {
 } from './dateUtils';
 import {
   DualMoneyReadOptions,
+  allocateCompOffPayoutPaise,
   safeReadMoneyPaise,
   safeReadOptionalMoneyPaise,
 } from './moneyEngine';
@@ -229,4 +230,279 @@ export function getCompOffPayoutAmountsPaise(
       ? payout.perCreditPaiseList.filter((v): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0)
       : [],
   };
+}
+
+export function getCompOffCreditAwardDate(credit: Partial<CompOffCredit>): string {
+  return (
+    normalizeToIsoDateString(credit.awardedDate) ||
+    normalizeToIsoDateString(String(credit.createdAt || '').slice(0, 10)) ||
+    normalizeToIsoDateString(credit.earnedDate)
+  );
+}
+
+/**
+ * Unified Comp Off Usage Rule:
+ * - Credit must be Available (not Used, Paid, Expired, or Rejected)
+ * - Leave date must be strictly after the credit award date & worked date
+ * - Leave date must fall in the same calendar month (YYYY-MM) as the credit
+ * - Leave request submission date must be on or after the credit award date
+ */
+export function isCompOffCreditEligibleForLeave(
+  credit: Partial<CompOffCredit>,
+  leaveDateIso: string,
+  submissionDateIso: string
+): boolean {
+  if (credit.status !== 'Available' || credit.payoutId || credit.usedLeaveRequestId || credit.expiredAt) {
+    return false;
+  }
+  const leaveDate = normalizeToIsoDateString(leaveDateIso);
+  const earnedDate = normalizeToIsoDateString(credit.earnedDate);
+  const awardDate = getCompOffCreditAwardDate(credit);
+  const subDate = normalizeToIsoDateString(submissionDateIso) || leaveDate;
+  if (!leaveDate || !earnedDate || !awardDate) return false;
+  if (leaveDate.slice(0, 7) !== earnedDate.slice(0, 7)) return false;
+  if (leaveDate <= awardDate || leaveDate <= earnedDate) return false;
+  if (subDate < awardDate) return false;
+  return true;
+}
+
+export function isLegacyRetrospectiveCompOffCredit(credit: Partial<CompOffCredit>): boolean {
+  if (credit.legacyPolicyFlag) return true;
+  if (credit.status !== 'Used') return false;
+  const usedDate = normalizeToIsoDateString(credit.usedDate);
+  const earnedDate = normalizeToIsoDateString(credit.earnedDate);
+  const awardDate = getCompOffCreditAwardDate(credit);
+  if (!usedDate || !earnedDate) return false;
+  return usedDate <= earnedDate || (Boolean(awardDate) && usedDate <= awardDate);
+}
+
+export interface CompOffLedgerSummary {
+  earned: number;
+  available: number;
+  used: number;
+  paidOut: number;
+  expired: number;
+  rejected: number;
+}
+
+export function summarizeCompOffCredits(credits: Array<Partial<CompOffCredit>>): CompOffLedgerSummary {
+  let earned = 0;
+  let available = 0;
+  let used = 0;
+  let paidOut = 0;
+  let expired = 0;
+  let rejected = 0;
+  for (const c of credits) {
+    if (c.status === 'Rejected') {
+      rejected += 1;
+      continue;
+    }
+    earned += 1;
+    if (c.status === 'Available') available += 1;
+    else if (c.status === 'Used') used += 1;
+    else if (c.status === 'Paid') paidOut += 1;
+    else if (c.status === 'Expired') expired += 1;
+  }
+  return { earned, available, used, paidOut, expired, rejected };
+}
+
+export interface EligibleCompOffPayoutRow {
+  employeeId: string;
+  employeeName: string;
+  department: string;
+  grossSalaryPaise: number | null;
+  hasValidSalary: boolean;
+  eligibleCreditCount: number;
+  eligibleCreditIds: string[];
+  perCreditPaise: number;
+  totalPayoutPaise: number;
+  alreadyPaidForMonth: boolean;
+}
+
+/**
+ * Month-end Comp Off payout is allowed only after the calendar month is completely finished
+ * (i.e. strictly before the current company/IST month YYYY-MM).
+ */
+export function isMonthCompletedForCompOffPayout(
+  monthKey: string,
+  currentMonthKey: string = getIstDateString().slice(0, 7)
+): boolean {
+  const m = String(monthKey || '').trim();
+  const cur = String(currentMonthKey || '').trim();
+  if (!/^\d{4}-\d{2}$/.test(m) || !/^\d{4}-\d{2}$/.test(cur)) return false;
+  return m < cur;
+}
+
+export function getCompOffPayoutEligibleFromDate(monthKey: string): string {
+  const m = String(monthKey || '').trim();
+  if (!/^\d{4}-\d{2}$/.test(m)) return '';
+  const [yStr, mStr] = m.split('-');
+  const yr = Number(yStr);
+  const mo = Number(mStr);
+  const nextYr = mo === 12 ? yr + 1 : yr;
+  const nextMo = mo === 12 ? 1 : mo + 1;
+  return `${nextYr}-${String(nextMo).padStart(2, '0')}-01`;
+}
+
+/**
+ * Computes integer-paise month-end Comp Off payout preview rows for all active non-admin employees
+ * who have at least one eligible unused Available credit earned in `monthKey`.
+ */
+export function computeEligibleCompOffPayoutPreview(params: {
+  employees: EmployeeDirectoryItem[];
+  compOffCredits: CompOffCredit[];
+  compOffPayouts: CompOffPayout[];
+  monthKey: string;
+  currentMonthKey?: string;
+}): EligibleCompOffPayoutRow[] {
+  const { employees, compOffCredits, compOffPayouts, monthKey, currentMonthKey } = params;
+  if (!isMonthCompletedForCompOffPayout(monthKey, currentMonthKey)) return [];
+
+  const paidEmployeeMonthKeys = new Set(
+    compOffPayouts
+      .filter((p) => p.status !== 'Reversed' && String(p.monthKey || '').trim() === monthKey)
+      .map((p) => String(p.employeeId || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  const rows: EligibleCompOffPayoutRow[] = [];
+  for (const emp of employees) {
+    if (!emp?.employeeId || emp.role === 'admin') continue;
+    if (emp.status && emp.status !== 'Active') continue;
+
+    const empIdLower = emp.employeeId.trim().toLowerCase();
+    const eligibleCredits = compOffCredits.filter(
+      (c) =>
+        String(c.employeeId || '').trim().toLowerCase() === empIdLower &&
+        c.status === 'Available' &&
+        !c.usedLeaveRequestId &&
+        !c.payoutId &&
+        !c.expiredAt &&
+        normalizeToIsoDateString(c.earnedDate).slice(0, 7) === monthKey
+    );
+
+    if (eligibleCredits.length === 0) continue;
+
+    const alreadyPaidForMonth = paidEmployeeMonthKeys.has(empIdLower);
+    const grossPaise = getEmployeeGrossSalaryPaise(emp);
+    const hasValidSalary = grossPaise !== undefined && grossPaise > 0;
+    const alloc = hasValidSalary
+      ? allocateCompOffPayoutPaise(grossPaise!, eligibleCredits.length)
+      : null;
+
+    rows.push({
+      employeeId: emp.employeeId,
+      employeeName: emp.fullName || emp.employeeId,
+      department: emp.department || '',
+      grossSalaryPaise: hasValidSalary ? grossPaise! : null,
+      hasValidSalary,
+      eligibleCreditCount: eligibleCredits.length,
+      eligibleCreditIds: eligibleCredits.map((c) => c.id),
+      perCreditPaise: alloc ? alloc.nominalPerDayPaise : 0,
+      totalPayoutPaise: alloc ? alloc.totalPayoutPaise : 0,
+      alreadyPaidForMonth,
+    });
+  }
+
+  return rows.sort((a, b) => a.employeeId.localeCompare(b.employeeId));
+}
+
+/**
+ * Strictly scopes Comp Off ledger or payout history records to a selected employee when provided.
+ */
+export function filterCompOffRecordsByEmployee<T extends { employeeId?: string }>(
+  records: T[],
+  selectedEmployeeId?: string | null
+): T[] {
+  const target = String(selectedEmployeeId || '').trim().toLowerCase();
+  if (!target) return records;
+  return records.filter((r) => String(r.employeeId || '').trim().toLowerCase() === target);
+}
+
+/**
+ * Filters Comp Off ledger credits by earning month (YYYY-MM) when `monthKey` is provided.
+ */
+export function filterCompOffCreditsByMonth(
+  credits: CompOffCredit[],
+  monthKey?: string | null
+): CompOffCredit[] {
+  const targetMonth = String(monthKey || '').trim();
+  if (!targetMonth) return credits;
+  return credits.filter((c) => normalizeToIsoDateString(c.earnedDate).slice(0, 7) === targetMonth);
+}
+
+/**
+ * Filters Comp Off payout history by settlement month (YYYY-MM) when `monthKey` is provided.
+ */
+export function filterCompOffPayoutsByMonth(
+  payouts: CompOffPayout[],
+  monthKey?: string | null
+): CompOffPayout[] {
+  const targetMonth = String(monthKey || '').trim();
+  if (!targetMonth) return payouts;
+  return payouts.filter((p) => String(p.monthKey || '').trim() === targetMonth);
+}
+
+export type IndividualCompOffPayoutStatus =
+  | { state: 'month_not_completed'; eligibleFromDate: string }
+  | { state: 'eligible'; previewRow: EligibleCompOffPayoutRow }
+  | { state: 'already_paid'; payout: CompOffPayout; payoutTotalPaise: number }
+  | { state: 'no_unused_credits' }
+  | { state: 'no_credits' };
+
+/**
+ * Resolves the clear Individual Payout UI state for a selected employee and month.
+ */
+export function getIndividualCompOffPayoutStatus(params: {
+  employee: EmployeeDirectoryItem | null;
+  compOffCredits: CompOffCredit[];
+  compOffPayouts: CompOffPayout[];
+  monthKey: string;
+  currentMonthKey?: string;
+}): IndividualCompOffPayoutStatus {
+  const { employee, compOffCredits, compOffPayouts, monthKey, currentMonthKey } = params;
+  if (!isMonthCompletedForCompOffPayout(monthKey, currentMonthKey)) {
+    return {
+      state: 'month_not_completed',
+      eligibleFromDate: getCompOffPayoutEligibleFromDate(monthKey),
+    };
+  }
+  if (!employee?.employeeId) return { state: 'no_credits' };
+
+  const empIdLower = employee.employeeId.trim().toLowerCase();
+  const previewRows = computeEligibleCompOffPayoutPreview({
+    employees: [employee],
+    compOffCredits,
+    compOffPayouts,
+    monthKey,
+    currentMonthKey,
+  });
+  const previewRow = previewRows[0] || null;
+  const existingPayout =
+    compOffPayouts.find(
+      (p) =>
+        p.status !== 'Reversed' &&
+        String(p.employeeId || '').trim().toLowerCase() === empIdLower &&
+        String(p.monthKey || '').trim() === String(monthKey || '').trim()
+    ) || null;
+
+  if (existingPayout && (!previewRow || previewRow.alreadyPaidForMonth)) {
+    const amounts = getCompOffPayoutAmountsPaise(existingPayout);
+    return {
+      state: 'already_paid',
+      payout: existingPayout,
+      payoutTotalPaise: amounts.totalPayoutPaise,
+    };
+  }
+
+  if (previewRow) {
+    return { state: 'eligible', previewRow };
+  }
+
+  const empCredits = filterCompOffRecordsByEmployee(compOffCredits, employee.employeeId);
+  if (empCredits.length === 0) {
+    return { state: 'no_credits' };
+  }
+
+  return { state: 'no_unused_credits' };
 }

@@ -160,7 +160,8 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
         leaveRequests,
         regularizationRequests,
         currentDate,
-        attendanceCalendarPolicy
+        attendanceCalendarPolicy,
+        compOffCredits
       );
       map[emp.employeeId] = {
         presentDays: res.presentDays,
@@ -171,7 +172,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
       };
     });
     return map;
-  }, [assignedEmployees, attendanceHistory, leaveRequests, regularizationRequests, currentDate, attendanceCalendarPolicy]);
+  }, [assignedEmployees, attendanceHistory, leaveRequests, regularizationRequests, currentDate, attendanceCalendarPolicy, compOffCredits]);
 
   const filteredAssignedEmployees = useMemo(() => {
     const q = teamSearchQuery.trim().toLowerCase();

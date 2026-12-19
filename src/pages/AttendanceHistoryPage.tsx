@@ -166,6 +166,24 @@ export const AttendanceHistoryPage: React.FC = () => {
             Weekend
           </span>
         );
+      case 'Weekly Off – Pending Approval':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 border border-amber-300">
+            Weekly Off – Pending Approval
+          </span>
+        );
+      case 'Weekly Off – Approved':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-teal-50 text-teal-800 border border-teal-200">
+            Weekly Off – Approved
+          </span>
+        );
+      case 'Weekly Off – Rejected':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 text-rose-800 border border-rose-200">
+            Weekly Off – Rejected
+          </span>
+        );
       default:
         return <span>{status}</span>;
     }

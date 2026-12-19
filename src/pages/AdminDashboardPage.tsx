@@ -54,6 +54,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
     attendanceHistory,
     leaveRequests,
     regularizationRequests,
+    compOffCredits,
     attendanceCalendarPolicy,
     getEmployeeTodayStatus,
     approveRegularization,
@@ -224,6 +225,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
         historicalRecords: mergedTrendAttendance,
         systemDate: istNow,
         calendarPolicy: attendanceCalendarPolicy,
+        compOffCredits,
       });
       const avg =
         summaries.length > 0

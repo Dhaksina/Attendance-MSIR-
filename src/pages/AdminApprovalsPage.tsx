@@ -32,9 +32,20 @@ import {
   normalizeToIsoDateString,
 } from '../utils/dateUtils';
 import {
+  EligibleCompOffPayoutRow,
+  computeEligibleCompOffPayoutPreview,
+  filterCompOffCreditsByMonth,
+  filterCompOffPayoutsByMonth,
+  filterCompOffRecordsByEmployee,
+  getCompOffCreditAwardDate,
   getCompOffCreditPaidPaise,
   getCompOffPayoutAmountsPaise,
+  getCompOffPayoutEligibleFromDate,
   getEmployeeGrossSalaryPaise,
+  getIndividualCompOffPayoutStatus,
+  isLegacyRetrospectiveCompOffCredit,
+  isMonthCompletedForCompOffPayout,
+  summarizeCompOffCredits,
 } from '../utils/compOffHelpers';
 import { formatPaiseAsINR } from '../utils/moneyEngine';
 import { PageHeader, StatCard, StateBanner } from '../components/ui';
@@ -99,12 +110,144 @@ export const AdminApprovalsPage: React.FC = () => {
       ),
     [compOffAttendanceSnap, attendanceHistory, companyId]
   );
+  const [payoutMode, setPayoutMode] = useState<'bulk' | 'individual'>('bulk');
+  const [ledgerMonthScope, setLedgerMonthScope] = useState<'selected_month' | 'all_months'>('selected_month');
   const [payoutEmpId, setPayoutEmpId] = useState<string>('');
   const [payoutMonthKey, setPayoutMonthKey] = useState<string>(() => {
     const ist = getIstNowParts();
     return `${ist.year}-${String(ist.month).padStart(2, '0')}`;
   });
+  const payoutSelectionVersionRef = React.useRef(0);
+  const [selectedBulkEmpIds, setSelectedBulkEmpIds] = useState<string[]>([]);
+  const [payoutConfirmState, setPayoutConfirmState] = useState<{
+    mode: 'bulk' | 'individual';
+    monthKey: string;
+    targets: EligibleCompOffPayoutRow[];
+    totalPaise: number;
+  } | null>(null);
+  const [payoutResults, setPayoutResults] = useState<
+    Array<{
+      employeeId: string;
+      employeeName: string;
+      status: 'success' | 'failed';
+      payoutId?: string;
+      totalPayoutPaise?: number;
+      creditsPaidCount?: number;
+      error?: string;
+    }>
+  >([]);
+  const [isExecutingPayout, setIsExecutingPayout] = useState(false);
   const [compOffBusyKey, setCompOffBusyKey] = useState<string | null>(null);
+
+  const currentMonthKey = React.useMemo(() => {
+    const ist = getIstNowParts();
+    return `${ist.year}-${String(ist.month).padStart(2, '0')}`;
+  }, []);
+  const isSelectedMonthCompleted = isMonthCompletedForCompOffPayout(payoutMonthKey, currentMonthKey);
+  const selectedMonthEligibleFrom = getCompOffPayoutEligibleFromDate(payoutMonthKey);
+
+  const eligibleBulkRows = React.useMemo(
+    () =>
+      computeEligibleCompOffPayoutPreview({
+        employees,
+        compOffCredits,
+        compOffPayouts,
+        monthKey: payoutMonthKey,
+        currentMonthKey,
+      }),
+    [employees, compOffCredits, compOffPayouts, payoutMonthKey, currentMonthKey]
+  );
+
+  const selectableBulkRows = React.useMemo(
+    () => eligibleBulkRows.filter((r) => r.hasValidSalary && !r.alreadyPaidForMonth),
+    [eligibleBulkRows]
+  );
+
+  const activeSelectedBulkRows = React.useMemo(() => {
+    const selectedSet = new Set(selectedBulkEmpIds);
+    return selectableBulkRows.filter((r) => selectedSet.has(r.employeeId));
+  }, [selectableBulkRows, selectedBulkEmpIds]);
+
+  const combinedSelectedBulkPaise = React.useMemo(
+    () => activeSelectedBulkRows.reduce((sum, r) => sum + r.totalPayoutPaise, 0),
+    [activeSelectedBulkRows]
+  );
+
+  const individualPreviewRow = React.useMemo(
+    () => (payoutEmpId ? eligibleBulkRows.find((r) => r.employeeId === payoutEmpId) || null : null),
+    [eligibleBulkRows, payoutEmpId]
+  );
+
+  // B3: Automatically load full historical Comp Off data when opening Comp Off Payout Management
+  React.useEffect(() => {
+    if (
+      activeTab === 'comp_off' &&
+      role === 'admin' &&
+      !hasLoadedFullCompOffHistory &&
+      !isLoadingCompOffHistory &&
+      !compOffHistoryError
+    ) {
+      void loadHistoricalCompOffData();
+    }
+  }, [
+    activeTab,
+    role,
+    hasLoadedFullCompOffHistory,
+    isLoadingCompOffHistory,
+    compOffHistoryError,
+    loadHistoricalCompOffData,
+  ]);
+
+  // B4: Clear stale payoutResults and bump selection version whenever month, employee, or mode changes
+  React.useEffect(() => {
+    payoutSelectionVersionRef.current += 1;
+    setPayoutResults([]);
+  }, [payoutMonthKey, payoutEmpId, payoutMode]);
+
+  const scopedEmployeeFilterId = payoutMode === 'individual' && payoutEmpId ? payoutEmpId : '';
+  const scopedSelectedEmployee = React.useMemo(
+    () => (scopedEmployeeFilterId ? employees.find((e) => e.employeeId === scopedEmployeeFilterId) || null : null),
+    [employees, scopedEmployeeFilterId]
+  );
+  const individualPayoutStatus = React.useMemo(
+    () =>
+      getIndividualCompOffPayoutStatus({
+        employee: scopedSelectedEmployee,
+        compOffCredits,
+        compOffPayouts,
+        monthKey: payoutMonthKey,
+        currentMonthKey,
+      }),
+    [scopedSelectedEmployee, compOffCredits, compOffPayouts, payoutMonthKey, currentMonthKey]
+  );
+  const empScopedCredits = React.useMemo(
+    () => filterCompOffRecordsByEmployee(compOffCredits, scopedEmployeeFilterId),
+    [compOffCredits, scopedEmployeeFilterId]
+  );
+  const empScopedPayouts = React.useMemo(
+    () => filterCompOffRecordsByEmployee(compOffPayouts, scopedEmployeeFilterId),
+    [compOffPayouts, scopedEmployeeFilterId]
+  );
+  const scopedCompOffCredits = React.useMemo(
+    () =>
+      filterCompOffCreditsByMonth(
+        empScopedCredits,
+        ledgerMonthScope === 'selected_month' ? payoutMonthKey : null
+      ),
+    [empScopedCredits, ledgerMonthScope, payoutMonthKey]
+  );
+  const scopedCompOffPayouts = React.useMemo(
+    () =>
+      filterCompOffPayoutsByMonth(
+        empScopedPayouts,
+        ledgerMonthScope === 'selected_month' ? payoutMonthKey : null
+      ),
+    [empScopedPayouts, ledgerMonthScope, payoutMonthKey]
+  );
+  const scopedLedgerSummary = React.useMemo(
+    () => summarizeCompOffCredits(scopedCompOffCredits),
+    [scopedCompOffCredits]
+  );
   const [categoryFilter, setCategoryFilter] = useState<'All' | 'Leave' | 'Permission'>('All');
   const [statusFilter, setStatusFilter] = useState<'All' | 'Pending' | 'Approved' | 'Rejected'>('Pending');
 
@@ -1016,75 +1159,353 @@ export const AdminApprovalsPage: React.FC = () => {
             })()}
           </div>
 
-          <div className="bg-white rounded-3xl p-6 border border-[#E4EAF1] shadow-soft-xs space-y-4">
-            <div>
-              <h3 className="font-extrabold text-[#172033] text-base">
-                Generate Month-End Comp Off Payout (Gross Salary ÷ 30)
-              </h3>
-              <p className="text-xs text-[#667085] mt-0.5">
-                Encashes only unused Available credits using the employee&apos;s configured monthly gross salary. Used credits are strictly excluded.
-              </p>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs items-end">
+          <div className="bg-white rounded-3xl p-6 border border-[#E4EAF1] shadow-soft-xs space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
               <div>
-                <label className="font-bold text-[#172033] block mb-1">Employee</label>
-                <select
-                  value={payoutEmpId}
-                  onChange={(e) => setPayoutEmpId(e.target.value)}
-                  className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-semibold"
+                <h3 className="font-extrabold text-[#172033] text-base">
+                  Month-End Comp Off Payout Management (Gross Salary ÷ 30)
+                </h3>
+                <p className="text-xs text-[#667085] mt-0.5">
+                  Encashes only unused Available credits using each employee&apos;s configured monthly gross salary. Used, Paid, and Expired credits are strictly excluded.
+                </p>
+              </div>
+              <div className="inline-flex p-1 bg-[#F1F5F9] border border-[#E2E8F0] rounded-xl text-xs shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setPayoutMode('bulk')}
+                  className={`px-3.5 py-1.5 rounded-lg font-bold transition-colors ${
+                    payoutMode === 'bulk'
+                      ? 'bg-[#0F2D52] text-white shadow-soft-xs'
+                      : 'text-[#475569] hover:text-[#0F172A]'
+                  }`}
                 >
-                  <option value="">Select Employee...</option>
-                  {employees
-                    .filter((e) => e.role !== 'admin')
-                    .map((emp) => {
-                      const empGrossPaise = getEmployeeGrossSalaryPaise(emp);
-                      return (
-                        <option key={emp.employeeId} value={emp.employeeId}>
-                          {emp.fullName} ({emp.employeeId}) —{' '}
-                          {empGrossPaise !== undefined && empGrossPaise > 0
-                            ? formatPaiseAsINR(empGrossPaise)
-                            : 'No Gross Salary'}
-                        </option>
-                      );
-                    })}
-                </select>
+                  Bulk Payout ({selectableBulkRows.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPayoutMode('individual')}
+                  className={`px-3.5 py-1.5 rounded-lg font-bold transition-colors ${
+                    payoutMode === 'individual'
+                      ? 'bg-[#0F2D52] text-white shadow-soft-xs'
+                      : 'text-[#475569] hover:text-[#0F172A]'
+                  }`}
+                >
+                  Individual Payout
+                </button>
               </div>
-              <div>
-                <label className="font-bold text-[#172033] block mb-1">Payout Month (YYYY-MM)</label>
-                <input
-                  type="month"
-                  value={payoutMonthKey}
-                  onChange={(e) => setPayoutMonthKey(e.target.value)}
-                  className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-mono"
-                />
-              </div>
-              <button
-                type="button"
-                disabled={!payoutEmpId || !payoutMonthKey || compOffBusyKey === 'payout'}
-                onClick={async () => {
-                  setActionBanner(null);
-                  setCompOffBusyKey('payout');
-                  try {
-                    const payout = await generateCompOffPayout(payoutEmpId, payoutMonthKey);
-                    const payoutAmounts = getCompOffPayoutAmountsPaise(payout);
-                    setActionBanner({
-                      type: 'success',
-                      message: `Comp Off payout ${payout.id} generated: ${formatPaiseAsINR(payoutAmounts.totalPayoutPaise)} for ${payout.creditsPaidCount} credit(s).`,
-                    });
-                  } catch (err: any) {
-                    setActionBanner({
-                      type: 'error',
-                      message: err?.message || 'Unable to generate Comp Off payout.',
-                    });
-                  } finally {
-                    setCompOffBusyKey(null);
-                  }
-                }}
-                className="px-4 py-2.5 rounded-xl font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50"
-              >
-                {compOffBusyKey === 'payout' ? 'Processing...' : 'Generate Month-End Payout'}
-              </button>
             </div>
+
+            {payoutMode === 'bulk' ? (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-end justify-between gap-3">
+                  <div>
+                    <label className="font-bold text-[#172033] text-xs block mb-1">Payout Month (YYYY-MM)</label>
+                    <input
+                      type="month"
+                      value={payoutMonthKey}
+                      onChange={(e) => {
+                        setPayoutMonthKey(e.target.value);
+                        setSelectedBulkEmpIds([]);
+                        setPayoutResults([]);
+                      }}
+                      className="px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-mono text-xs"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-xs">
+                    <span className="px-3 py-1.5 rounded-xl bg-[#F8FAFC] border border-[#E4EAF1] font-semibold text-[#172033]">
+                      Selected: <strong className="font-mono">{activeSelectedBulkRows.length}</strong> / {selectableBulkRows.length} employee(s)
+                    </span>
+                    <span className="px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 font-bold text-emerald-800">
+                      Combined Total: <strong className="font-mono">{formatPaiseAsINR(combinedSelectedBulkPaise)}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={activeSelectedBulkRows.length === 0 || isExecutingPayout}
+                      onClick={() =>
+                        setPayoutConfirmState({
+                          mode: 'bulk',
+                          monthKey: payoutMonthKey,
+                          targets: activeSelectedBulkRows,
+                          totalPaise: combinedSelectedBulkPaise,
+                        })
+                      }
+                      className="px-4 py-2 rounded-xl font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      Generate Bulk Payout ({activeSelectedBulkRows.length})
+                    </button>
+                  </div>
+                </div>
+
+                {!isSelectedMonthCompleted ? (
+                  <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                    <strong>Month-end settlement not yet open:</strong> Month-end Comp Off payout for{' '}
+                    <span className="font-mono font-bold">{payoutMonthKey}</span> is allowed only after the month finishes (eligible from{' '}
+                    <span className="font-mono font-bold">{selectedMonthEligibleFrom}</span>). Select a completed previous month to settle unused credits.
+                  </div>
+                ) : eligibleBulkRows.length === 0 ? (
+                  <div className="p-6 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-center text-xs text-[#667085]">
+                    No active employees have eligible unused Comp Off credits for <span className="font-mono font-bold">{payoutMonthKey}</span>.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto rounded-2xl border border-[#E4EAF1]">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#F8FAFC] border-b border-[#E4EAF1] text-[11px] uppercase text-[#667085]">
+                        <tr>
+                          <th className="py-2.5 px-3 w-10">
+                            <input
+                              type="checkbox"
+                              aria-label="Select all eligible employees"
+                              disabled={selectableBulkRows.length === 0}
+                              checked={
+                                selectableBulkRows.length > 0 &&
+                                activeSelectedBulkRows.length === selectableBulkRows.length
+                              }
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  setSelectedBulkEmpIds(selectableBulkRows.map((r) => r.employeeId));
+                                } else {
+                                  setSelectedBulkEmpIds([]);
+                                }
+                              }}
+                              className="rounded border-[#CBD5E1]"
+                            />
+                          </th>
+                          <th className="py-2.5 px-3">Employee</th>
+                          <th className="py-2.5 px-3 text-right">Gross Salary</th>
+                          <th className="py-2.5 px-3 text-center">Eligible Credits</th>
+                          <th className="py-2.5 px-3 text-right">Per-Credit Payout</th>
+                          <th className="py-2.5 px-3 text-right">Total Payout</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E4EAF1]">
+                        {eligibleBulkRows.map((row) => {
+                          const canSelect = row.hasValidSalary && !row.alreadyPaidForMonth;
+                          const checked = selectedBulkEmpIds.includes(row.employeeId);
+                          return (
+                            <tr key={row.employeeId} className={checked ? 'bg-emerald-50/40' : 'hover:bg-[#F8FAFC]'}>
+                              <td className="py-2.5 px-3">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Select ${row.employeeName} (${row.employeeId})`}
+                                  disabled={!canSelect}
+                                  checked={canSelect && checked}
+                                  onChange={(e) => {
+                                    setSelectedBulkEmpIds((prev) =>
+                                      e.target.checked
+                                        ? [...new Set([...prev, row.employeeId])]
+                                        : prev.filter((id) => id !== row.employeeId)
+                                    );
+                                  }}
+                                  className="rounded border-[#CBD5E1]"
+                                />
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <div className="font-bold text-[#172033]">
+                                  {row.employeeName} <span className="font-mono text-[#667085]">({row.employeeId})</span>
+                                </div>
+                                {!row.hasValidSalary && (
+                                  <span className="inline-block mt-0.5 text-[10px] font-bold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                                    Missing Gross Salary
+                                  </span>
+                                )}
+                                {row.alreadyPaidForMonth && (
+                                  <span className="inline-block mt-0.5 text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                    Already Paid ({payoutMonthKey})
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono">
+                                {row.hasValidSalary && row.grossSalaryPaise !== null
+                                  ? formatPaiseAsINR(row.grossSalaryPaise)
+                                  : '--'}
+                              </td>
+                              <td className="py-2.5 px-3 text-center font-mono font-bold text-[#0F2D52]">
+                                {row.eligibleCreditCount}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono">
+                                {row.hasValidSalary ? formatPaiseAsINR(row.perCreditPaise) : '--'}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono font-extrabold text-emerald-700">
+                                {row.hasValidSalary ? formatPaiseAsINR(row.totalPayoutPaise) : '--'}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs items-end">
+                  <div>
+                    <label className="font-bold text-[#172033] block mb-1">Employee</label>
+                    <select
+                      value={payoutEmpId}
+                      onChange={(e) => {
+                        setPayoutEmpId(e.target.value);
+                        setPayoutResults([]);
+                      }}
+                      className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-semibold"
+                    >
+                      <option value="">Select Employee (All Employees Shown Below)...</option>
+                      {employees
+                        .filter((e) => e.role !== 'admin')
+                        .map((emp) => {
+                          const empGrossPaise = getEmployeeGrossSalaryPaise(emp);
+                          return (
+                            <option key={emp.employeeId} value={emp.employeeId}>
+                              {emp.fullName} ({emp.employeeId}) —{' '}
+                              {empGrossPaise !== undefined && empGrossPaise > 0
+                                ? formatPaiseAsINR(empGrossPaise)
+                                : 'No Gross Salary'}
+                            </option>
+                          );
+                        })}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="font-bold text-[#172033] block mb-1">Payout Month (YYYY-MM)</label>
+                    <input
+                      type="month"
+                      value={payoutMonthKey}
+                      onChange={(e) => setPayoutMonthKey(e.target.value)}
+                      className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl font-mono"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={
+                      !individualPreviewRow ||
+                      !individualPreviewRow.hasValidSalary ||
+                      individualPreviewRow.alreadyPaidForMonth ||
+                      isExecutingPayout
+                    }
+                    onClick={() => {
+                      if (!individualPreviewRow) return;
+                      setPayoutConfirmState({
+                        mode: 'individual',
+                        monthKey: payoutMonthKey,
+                        targets: [individualPreviewRow],
+                        totalPaise: individualPreviewRow.totalPayoutPaise,
+                      });
+                    }}
+                    className="px-4 py-2.5 rounded-xl font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    {isExecutingPayout ? 'Processing...' : 'Generate Month-End Payout'}
+                  </button>
+                </div>
+
+                {payoutEmpId && (
+                  <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs flex flex-wrap items-center justify-between gap-2">
+                    {individualPayoutStatus.state === 'month_not_completed' ? (
+                      <>
+                        <span className="text-amber-900">
+                          <strong>Settlement not yet open:</strong> Month-end Comp Off payout for{' '}
+                          <span className="font-mono font-bold">{payoutMonthKey}</span> opens on{' '}
+                          <span className="font-mono font-bold">{individualPayoutStatus.eligibleFromDate}</span> (only completed months can be settled).
+                        </span>
+                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                          Month In Progress
+                        </span>
+                      </>
+                    ) : individualPayoutStatus.state === 'eligible' ? (
+                      <>
+                        <span>
+                          <strong>
+                            {individualPayoutStatus.previewRow.employeeName} ({individualPayoutStatus.previewRow.employeeId})
+                          </strong>{' '}
+                          • <span className="font-mono">{individualPayoutStatus.previewRow.eligibleCreditCount}</span> eligible credit(s) ×{' '}
+                          <span className="font-mono">
+                            {individualPayoutStatus.previewRow.hasValidSalary
+                              ? formatPaiseAsINR(individualPayoutStatus.previewRow.perCreditPaise)
+                              : 'No Gross Salary'}
+                          </span>
+                        </span>
+                        <span className="font-mono font-extrabold text-emerald-700">
+                          {individualPayoutStatus.previewRow.hasValidSalary
+                            ? formatPaiseAsINR(individualPayoutStatus.previewRow.totalPayoutPaise)
+                            : 'Configure Gross Salary First (Button Disabled)'}
+                        </span>
+                      </>
+                    ) : individualPayoutStatus.state === 'already_paid' ? (
+                      <>
+                        <span className="text-indigo-900">
+                          <strong>
+                            Already Paid – {formatPaiseAsINR(individualPayoutStatus.payoutTotalPaise)}
+                          </strong>{' '}
+                          for <span className="font-mono">{payoutMonthKey}</span> • Ref:{' '}
+                          <span className="font-mono font-semibold">{individualPayoutStatus.payout.id}</span>
+                        </span>
+                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                          Paid Out
+                        </span>
+                      </>
+                    ) : individualPayoutStatus.state === 'no_unused_credits' ? (
+                      <>
+                        <span className="text-[#475569]">
+                          <strong>No unused credits available</strong> for{' '}
+                          <strong>{scopedSelectedEmployee?.fullName || payoutEmpId}</strong> in{' '}
+                          <span className="font-mono">{payoutMonthKey}</span> (all recorded credits are already Used, Paid, or Expired).
+                        </span>
+                        <span className="text-[11px] font-semibold text-[#64748B]">Button Disabled</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-[#475569]">
+                          No Comp Off credits exist for{' '}
+                          <strong>{scopedSelectedEmployee?.fullName || payoutEmpId}</strong> — payout button is disabled.
+                        </span>
+                        <span className="text-[11px] font-semibold text-[#64748B]">0 Credits</span>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {payoutResults.length > 0 && (
+              <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase text-[#667085]">
+                    Payout Execution Results ({payoutResults.filter((r) => r.status === 'success').length} succeeded,{' '}
+                    {payoutResults.filter((r) => r.status === 'failed').length} failed)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPayoutResults([])}
+                    className="text-[11px] font-semibold text-[#667085] hover:text-[#172033]"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+                <div className="space-y-1.5">
+                  {payoutResults.map((res) => (
+                    <div
+                      key={res.employeeId}
+                      className={`p-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                        res.status === 'success'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          : 'bg-red-50 border-red-200 text-red-900'
+                      }`}
+                    >
+                      <span>
+                        <strong>{res.employeeName} ({res.employeeId})</strong>:{' '}
+                        {res.status === 'success'
+                          ? `${res.payoutId} — ${res.creditsPaidCount} credit(s)`
+                          : res.error}
+                      </span>
+                      <span className="font-mono font-bold">
+                        {res.status === 'success' && res.totalPayoutPaise !== undefined
+                          ? formatPaiseAsINR(res.totalPayoutPaise)
+                          : 'FAILED'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {compOffHistoryError && (
               <div className="p-3 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-2 text-xs text-red-800">
@@ -1099,86 +1520,304 @@ export const AdminApprovalsPage: React.FC = () => {
               </div>
             )}
 
-            <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#E4EAF1]">
-              <span className="text-[11px] font-bold uppercase text-[#667085]">
-                Employee Comp Off Ledger &amp; Weekly-Off Decisions ({compOffCredits.length} record(s))
-              </span>
-              {!hasLoadedFullCompOffHistory && (
-                <button
-                  type="button"
-                  disabled={isLoadingCompOffHistory}
-                  onClick={() => void loadHistoricalCompOffData()}
-                  className="px-3 py-1.5 rounded-xl text-[11px] font-bold text-[#123B66] bg-[#EAF2FB] hover:bg-[#d8e8fa] border border-[#CBE0F7] disabled:opacity-50"
-                >
-                  {isLoadingCompOffHistory ? 'Loading Full History...' : 'Load Full Comp Off History'}
-                </button>
-              )}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E4EAF1]">
+              <div>
+                <span className="text-[11px] font-bold uppercase text-[#667085] block">
+                  {scopedSelectedEmployee
+                    ? `Comp Off Ledger — ${scopedSelectedEmployee.fullName} (${scopedSelectedEmployee.employeeId})`
+                    : 'Employee Comp Off Ledger & Weekly-Off Decisions — All Employees'}{' '}
+                  •{' '}
+                  {ledgerMonthScope === 'selected_month'
+                    ? `Earned in ${payoutMonthKey} (${scopedCompOffCredits.length} record(s))`
+                    : `All Months (${scopedCompOffCredits.length} record(s))`}
+                </span>
+                <span className="text-[11px] text-[#64748B] font-mono">
+                  Earned: {scopedLedgerSummary.earned} • Available: {scopedLedgerSummary.available} • Used: {scopedLedgerSummary.used} • Paid Out: {scopedLedgerSummary.paidOut} • Expired: {scopedLedgerSummary.expired}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex p-0.5 bg-[#F1F5F9] border border-[#E2E8F0] rounded-lg text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setLedgerMonthScope('selected_month')}
+                    className={`px-2.5 py-1 rounded-md font-bold transition-colors ${
+                      ledgerMonthScope === 'selected_month'
+                        ? 'bg-[#0F2D52] text-white'
+                        : 'text-[#475569] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    Selected Month ({payoutMonthKey})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLedgerMonthScope('all_months')}
+                    className={`px-2.5 py-1 rounded-md font-bold transition-colors ${
+                      ledgerMonthScope === 'all_months'
+                        ? 'bg-[#0F2D52] text-white'
+                        : 'text-[#475569] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    All Months
+                  </button>
+                </div>
+                {!hasLoadedFullCompOffHistory && (
+                  <button
+                    type="button"
+                    disabled={isLoadingCompOffHistory}
+                    onClick={() => void loadHistoricalCompOffData()}
+                    className="px-3 py-1.5 rounded-xl text-[11px] font-bold text-[#123B66] bg-[#EAF2FB] hover:bg-[#d8e8fa] border border-[#CBE0F7] disabled:opacity-50"
+                  >
+                    {isLoadingCompOffHistory ? 'Loading Full History...' : 'Load Full Comp Off History'}
+                  </button>
+                )}
+              </div>
             </div>
 
-            {compOffCredits.length > 0 && (
+            {scopedCompOffCredits.length === 0 ? (
+              <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs text-[#667085]">
+                {scopedSelectedEmployee
+                  ? `No Comp Off credits recorded for ${scopedSelectedEmployee.fullName} (${scopedSelectedEmployee.employeeId}).`
+                  : 'No Comp Off credits recorded yet.'}
+              </div>
+            ) : (
               <div className="space-y-2 text-xs">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                  {compOffCredits.map((c) => (
-                    <div
-                      key={c.id}
-                      className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center justify-between gap-2"
-                    >
-                      <div>
-                        <span className="font-bold text-[#172033]">
-                          {c.employeeName} ({c.employeeId})
-                        </span>
-                        <span className="block text-[11px] text-[#667085] font-mono">
-                          {c.dayName || getDayLabelFromIso(c.earnedDate)}: {c.earnedDate}
-                          {c.usedDate ? ` • Used: ${c.usedDate}` : ''}
-                          {c.payoutMonthKey
-                            ? ` • Paid: ${c.payoutMonthKey} (${formatPaiseAsINR(getCompOffCreditPaidPaise(c))})`
-                            : ''}
-                          {c.status === 'Rejected' && c.rejectionReason ? ` • Rejected: ${c.rejectionReason}` : ''}
-                        </span>
-                      </div>
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
-                          c.status === 'Available'
-                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                            : c.status === 'Used'
-                            ? 'bg-slate-100 text-slate-700 border-slate-200'
-                            : c.status === 'Rejected'
-                            ? 'bg-red-50 text-red-700 border-red-200'
-                            : 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                        }`}
+                  {scopedCompOffCredits.map((c) => {
+                    const awardDate = getCompOffCreditAwardDate(c);
+                    const isLegacy = isLegacyRetrospectiveCompOffCredit(c);
+                    const txRef = c.usedLeaveRequestId || c.payoutId || c.id;
+                    return (
+                      <div
+                        key={c.id}
+                        className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center justify-between gap-2"
                       >
-                        {c.status}
-                      </span>
-                    </div>
-                  ))}
+                        <div className="min-w-0">
+                          <span className="font-bold text-[#172033]">
+                            {c.employeeName} ({c.employeeId})
+                          </span>
+                          <span className="block text-[11px] text-[#667085] font-mono">
+                            {c.dayName || getDayLabelFromIso(c.earnedDate)}: {c.earnedDate}
+                            {awardDate ? ` • Awarded: ${awardDate}` : ''}
+                            {c.usedDate ? ` • Used: ${c.usedDate}` : ''}
+                            {c.payoutMonthKey
+                              ? ` • Paid Out: ${c.payoutMonthKey} (${formatPaiseAsINR(getCompOffCreditPaidPaise(c))})`
+                              : ''}
+                            {c.status === 'Rejected' && c.rejectionReason ? ` • Rejected: ${c.rejectionReason}` : ''}
+                          </span>
+                          <span className="block text-[10px] text-[#64748B] font-mono truncate">
+                            Approver: {c.approvedBy || '--'} • Ref: {txRef}
+                          </span>
+                        </div>
+                        <div className="flex flex-col items-end gap-1 shrink-0">
+                          <span
+                            className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                              c.status === 'Available'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : c.status === 'Used'
+                                ? 'bg-blue-50 text-[#123B66] border-blue-200'
+                                : c.status === 'Paid'
+                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                : c.status === 'Expired'
+                                ? 'bg-slate-100 text-slate-700 border-slate-300'
+                                : 'bg-red-50 text-red-700 border-red-200'
+                            }`}
+                          >
+                            {c.status === 'Paid' ? 'Paid Out' : c.status}
+                          </span>
+                          {isLegacy && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[9px] font-bold">
+                              Legacy Policy
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
 
-            {compOffPayouts.length > 0 && (
-              <div className="pt-3 border-t border-[#E4EAF1] space-y-2 text-xs">
-                <span className="text-[11px] font-bold uppercase text-[#667085] block">
-                  Comp Off Payout History ({compOffPayouts.length})
-                </span>
-                {compOffPayouts.map((p) => {
+            <div className="pt-3 border-t border-[#E4EAF1] space-y-2 text-xs">
+              <span className="text-[11px] font-bold uppercase text-[#667085] block">
+                {scopedSelectedEmployee
+                  ? `Comp Off Payout History — ${scopedSelectedEmployee.fullName} (${scopedSelectedEmployee.employeeId})`
+                  : 'Comp Off Payout History — All Employees'}{' '}
+                •{' '}
+                {ledgerMonthScope === 'selected_month'
+                  ? `Settlement Month ${payoutMonthKey} (${scopedCompOffPayouts.length})`
+                  : `All Months (${scopedCompOffPayouts.length})`}
+              </span>
+              {scopedCompOffPayouts.length === 0 ? (
+                <p className="text-xs text-[#667085]">
+                  {scopedSelectedEmployee
+                    ? `No Comp Off payouts recorded for ${scopedSelectedEmployee.fullName} (${scopedSelectedEmployee.employeeId}).`
+                    : 'No Comp Off payouts recorded yet.'}
+                </p>
+              ) : (
+                scopedCompOffPayouts.map((p) => {
                   const pAmounts = getCompOffPayoutAmountsPaise(p);
                   return (
                     <div
                       key={p.id}
-                      className="p-3 rounded-2xl bg-indigo-50/60 border border-indigo-200 flex flex-wrap items-center justify-between gap-2"
+                      className={`p-3 rounded-2xl border flex flex-wrap items-center justify-between gap-2 ${
+                        p.status === 'Reversed'
+                          ? 'bg-slate-50 border-slate-200 text-slate-600'
+                          : 'bg-indigo-50/60 border-indigo-200'
+                      }`}
                     >
                       <span>
                         <strong>{p.employeeName} ({p.employeeId})</strong> • <span className="font-mono">{p.monthKey}</span> • {p.creditsPaidCount} credit(s) × {formatPaiseAsINR(pAmounts.perDayRatePaise)}
+                        {p.status === 'Reversed' && (
+                          <span className="ml-2 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                            Reversed
+                          </span>
+                        )}
                       </span>
-                      <span className="font-mono font-extrabold text-indigo-700">
+                      <span className={`font-mono font-extrabold ${p.status === 'Reversed' ? 'line-through text-slate-500' : 'text-indigo-700'}`}>
                         {formatPaiseAsINR(pAmounts.totalPayoutPaise)}
                       </span>
                     </div>
                   );
-                })}
-              </div>
-            )}
+                })
+              )}
+            </div>
           </div>
+
+          {payoutConfirmState && (
+            <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-white rounded-3xl p-6 max-w-lg w-full border border-[#E4EAF1] shadow-soft-2xl space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200">
+                      Confirm Comp Off Payout
+                    </span>
+                    <h4 className="text-lg font-extrabold text-[#172033] mt-1.5">
+                      {payoutConfirmState.mode === 'bulk' ? 'Bulk Month-End Payout' : 'Individual Month-End Payout'}
+                    </h4>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isExecutingPayout}
+                    onClick={() => setPayoutConfirmState(null)}
+                    className="p-1.5 rounded-full bg-[#F8FAFC] text-[#667085] hover:bg-[#EAF2FB] disabled:opacity-50"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs space-y-1.5">
+                  <div className="flex justify-between">
+                    <span className="text-[#667085]">Payout Month</span>
+                    <span className="font-mono font-bold text-[#172033]">{payoutConfirmState.monthKey}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#667085]">Selected Employees</span>
+                    <span className="font-mono font-bold text-[#172033]">{payoutConfirmState.targets.length}</span>
+                  </div>
+                  <div className="flex justify-between pt-1.5 border-t border-[#E4EAF1]">
+                    <span className="font-bold text-[#172033]">Total Payout Amount</span>
+                    <span className="font-mono font-extrabold text-emerald-700">
+                      {formatPaiseAsINR(payoutConfirmState.totalPaise)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="max-h-40 overflow-y-auto space-y-1.5 text-xs">
+                  {payoutConfirmState.targets.map((t) => (
+                    <div
+                      key={t.employeeId}
+                      className="px-3 py-2 rounded-xl bg-white border border-[#E4EAF1] flex justify-between items-center"
+                    >
+                      <span>
+                        <strong>{t.employeeName}</strong> ({t.employeeId}) • {t.eligibleCreditCount} credit(s)
+                      </span>
+                      <span className="font-mono font-bold text-[#172033]">
+                        {formatPaiseAsINR(t.totalPayoutPaise)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={isExecutingPayout}
+                    onClick={() => setPayoutConfirmState(null)}
+                    className="px-4 py-2 rounded-xl text-xs font-bold text-[#475569] bg-[#F1F5F9] hover:bg-[#E2E8F0] disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isExecutingPayout}
+                    onClick={async () => {
+                      const snapshot = payoutConfirmState;
+                      if (!snapshot || isExecutingPayout) return;
+                      const execSelectionVersion = payoutSelectionVersionRef.current;
+                      setIsExecutingPayout(true);
+                      setActionBanner(null);
+                      const results: Array<{
+                        employeeId: string;
+                        employeeName: string;
+                        status: 'success' | 'failed';
+                        payoutId?: string;
+                        totalPayoutPaise?: number;
+                        creditsPaidCount?: number;
+                        error?: string;
+                      }> = [];
+                      const succeededIds = new Set<string>();
+
+                      for (const target of snapshot.targets) {
+                        try {
+                          const payout = await generateCompOffPayout(target.employeeId, snapshot.monthKey);
+                          const pAmounts = getCompOffPayoutAmountsPaise(payout);
+                          succeededIds.add(target.employeeId);
+                          results.push({
+                            employeeId: target.employeeId,
+                            employeeName: target.employeeName,
+                            status: 'success',
+                            payoutId: payout.id,
+                            totalPayoutPaise: pAmounts.totalPayoutPaise,
+                            creditsPaidCount: payout.creditsPaidCount,
+                          });
+                        } catch (err: any) {
+                          results.push({
+                            employeeId: target.employeeId,
+                            employeeName: target.employeeName,
+                            status: 'failed',
+                            error: err?.message || 'Unable to generate Comp Off payout.',
+                          });
+                        }
+                      }
+
+                      if (payoutSelectionVersionRef.current === execSelectionVersion) {
+                        setPayoutResults(results);
+                        setSelectedBulkEmpIds((prev) => prev.filter((id) => !succeededIds.has(id)));
+                        const successCount = results.filter((r) => r.status === 'success').length;
+                        const failCount = results.length - successCount;
+                        const succeededTotalPaise = results
+                          .filter((r) => r.status === 'success')
+                          .reduce((sum, r) => sum + (r.totalPayoutPaise || 0), 0);
+
+                        setActionBanner({
+                          type: failCount > 0 ? 'error' : 'success',
+                          message:
+                            failCount === 0
+                              ? `Generated ${successCount} Comp Off payout(s) totaling ${formatPaiseAsINR(succeededTotalPaise)}.`
+                              : `Completed with ${successCount} success(es) (${formatPaiseAsINR(succeededTotalPaise)}) and ${failCount} failure(s). See results below.`,
+                        });
+                      }
+                      setIsExecutingPayout(false);
+                      setPayoutConfirmState(null);
+                    }}
+                    className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    {isExecutingPayout ? 'Executing Payouts...' : 'Confirm & Execute Payout'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

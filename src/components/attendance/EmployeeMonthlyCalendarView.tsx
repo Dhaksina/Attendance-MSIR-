@@ -28,6 +28,7 @@ import { DailyAttendanceRecord, EmployeeDirectoryItem } from '../../types';
 import { useAttendance } from '../../context/AttendanceContext';
 import { useAuth } from '../../context/AuthContext';
 import {
+  CALENDAR_STATUS_STYLES,
   CalendarDayCell,
   CalendarDisplayStatus,
   computeEmployeeMonthCalendar,
@@ -35,6 +36,12 @@ import {
 import { getDaysInMonthUtc, getIstNow } from '../../utils/dateUtils';
 import { dbService } from '../../services/dbService';
 import { mergeQueryBucketsById } from '../../utils/queryHelpers';
+import {
+  getCompOffCreditAwardDate,
+  getCompOffCreditPaidPaise,
+  isLegacyRetrospectiveCompOffCredit,
+  summarizeCompOffCredits,
+} from '../../utils/compOffHelpers';
 import { EmployeeLocationModal } from './EmployeeLocationModal';
 import { UserAvatar } from '../ui';
 
@@ -57,19 +64,28 @@ const WEEKDAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
 const getCardStyle = (status: CalendarDisplayStatus): string => {
   switch (status) {
     case 'Present':
-      return 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100/80';
+      return CALENDAR_STATUS_STYLES.Present;
+    case 'Incomplete':
+      return CALENDAR_STATUS_STYLES.Incomplete;
     case 'Absent':
-      return 'bg-[#F43F3F] text-white hover:bg-red-600 shadow-soft-xs';
+      return CALENDAR_STATUS_STYLES.Absent;
     case 'Half Day Leave':
-      return 'bg-[#F97316] text-white hover:bg-orange-600 shadow-soft-xs';
+      return CALENDAR_STATUS_STYLES.HalfDay;
     case 'Leave':
-      return 'bg-[#F5C542] text-[#172033] hover:bg-[#e5b532] shadow-soft-xs';
+      return CALENDAR_STATUS_STYLES.Leave;
     case 'Weekend':
-      return 'bg-[#EAF2FB] text-[#3D78C5] border border-[#CBE0F7] hover:bg-blue-100/70';
+      return CALENDAR_STATUS_STYLES.Weekend;
+    case 'Weekly Off – Pending Approval':
+      return CALENDAR_STATUS_STYLES.WeeklyOffPending;
+    case 'Weekly Off – Approved':
+      return CALENDAR_STATUS_STYLES.WeeklyOffApproved;
+    case 'Weekly Off – Rejected':
+      return CALENDAR_STATUS_STYLES.WeeklyOffRejected;
     case 'Holiday':
+      return CALENDAR_STATUS_STYLES.Holiday;
     case 'Upcoming':
     default:
-      return 'bg-[#E2E8F0]/75 text-[#334155] border border-slate-300/60 hover:bg-[#E2E8F0]';
+      return CALENDAR_STATUS_STYLES.Upcoming;
   }
 };
 
@@ -175,7 +191,8 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
         leaveRequests,
         regularizationRequests,
         today,
-        attendanceCalendarPolicy
+        attendanceCalendarPolicy,
+        compOffCredits
       ),
     [
       employee,
@@ -186,6 +203,7 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
       regularizationRequests,
       today,
       attendanceCalendarPolicy,
+      compOffCredits,
     ]
   );
 
@@ -233,13 +251,7 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
       .sort((a, b) => (b.monthKey || '').localeCompare(a.monthKey || ''));
   }, [compOffPayouts, employee.employeeId]);
 
-  const compOffStats = useMemo(() => {
-    const available = empCompOffCredits.filter((c) => c.status === 'Available').length;
-    const used = empCompOffCredits.filter((c) => c.status === 'Used').length;
-    const paid = empCompOffCredits.filter((c) => c.status === 'Paid').length;
-    const totalEarned = empCompOffCredits.filter((c) => c.status !== 'Rejected').length;
-    return { available, used, paid, totalEarned };
-  }, [empCompOffCredits]);
+  const compOffStats = useMemo(() => summarizeCompOffCredits(empCompOffCredits), [empCompOffCredits]);
 
   const monthlyPunchRows = useMemo(
     () =>
@@ -513,11 +525,15 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
               {/* Legend */}
               <div className="flex flex-wrap items-center gap-3 text-[11px] font-bold text-[#475569]">
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-3 h-3 rounded bg-emerald-100 border border-emerald-300" />
+                  <span className="w-3 h-3 rounded bg-[#3D78C5]" />
                   Present
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-3 h-3 rounded bg-[#F43F3F]" />
+                  <span className="w-3 h-3 rounded bg-[#D97706]" />
+                  Incomplete
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3 h-3 rounded bg-[#EF4444]" />
                   Absent
                 </span>
                 <span className="inline-flex items-center gap-1.5">
@@ -529,8 +545,16 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
                   Leave
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-3 h-3 rounded bg-[#EAF2FB] border border-[#CBE0F7]" />
-                  Weekend / Off
+                  <span className="w-3 h-3 rounded bg-[#DCE8F5] border border-[#B8CEE6]" />
+                  Weekend
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3 h-3 rounded bg-[#DCFCE7] border border-[#86EFAC]" />
+                  Holiday
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3 h-3 rounded bg-[#E5E7EB] border border-[#D1D5DB]" />
+                  Upcoming
                 </span>
               </div>
             </div>
@@ -954,34 +978,41 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
       {activeTab === 'compoff' && (
         <div className="space-y-5">
           {/* Comp-Off KPIs */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
+            <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-[#667085] block">
+                Earned
+              </span>
+              <p className="text-2xl font-black font-mono text-[#172033] mt-1.5">{compOffStats.earned}</p>
+              <span className="text-[11px] text-[#667085]">Approved weekly-off credits</span>
+            </div>
             <div className="bg-white rounded-2xl p-4 border border-emerald-200 shadow-soft-xs">
               <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700 block">
-                Available Credits
+                Available
               </span>
               <p className="text-2xl font-black font-mono text-emerald-600 mt-1.5">{compOffStats.available}</p>
-              <span className="text-[11px] text-emerald-700">Ready to use or encash</span>
+              <span className="text-[11px] text-emerald-700">Ready for future leave or payout</span>
             </div>
             <div className="bg-white rounded-2xl p-4 border border-[#CBE0F7] shadow-soft-xs">
               <span className="text-[11px] font-bold uppercase tracking-wider text-[#3D78C5] block">
-                Used Credits
+                Used
               </span>
               <p className="text-2xl font-black font-mono text-[#123B66] mt-1.5">{compOffStats.used}</p>
               <span className="text-[11px] text-[#667085]">Redeemed as Comp-Off leave</span>
             </div>
-            <div className="bg-white rounded-2xl p-4 border border-amber-200 shadow-soft-xs">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-amber-700 block">
+            <div className="bg-white rounded-2xl p-4 border border-indigo-200 shadow-soft-xs">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-700 block">
                 Paid Out
               </span>
-              <p className="text-2xl font-black font-mono text-amber-700 mt-1.5">{compOffStats.paid}</p>
-              <span className="text-[11px] text-amber-700">Settled in payouts</span>
+              <p className="text-2xl font-black font-mono text-indigo-700 mt-1.5">{compOffStats.paidOut}</p>
+              <span className="text-[11px] text-indigo-700">Month-end encashed</span>
             </div>
-            <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-[#667085] block">
-                Total Earned
+            <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-soft-xs col-span-2 lg:col-span-1">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600 block">
+                Expired
               </span>
-              <p className="text-2xl font-black font-mono text-[#172033] mt-1.5">{compOffStats.totalEarned}</p>
-              <span className="text-[11px] text-[#667085]">Approved off-day credits</span>
+              <p className="text-2xl font-black font-mono text-slate-700 mt-1.5">{compOffStats.expired}</p>
+              <span className="text-[11px] text-slate-600">Lapsed credits</span>
             </div>
           </div>
 
@@ -1022,51 +1053,69 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
                     <tr className="border-b border-[#E4EAF1] bg-[#F8FAFC] text-[10px] font-bold uppercase tracking-wider text-[#667085]">
-                      <th className="py-2.5 px-3">Earned Date</th>
-                      <th className="py-2.5 px-3">Day</th>
+                      <th className="py-2.5 px-3">Worked Date</th>
+                      <th className="py-2.5 px-3">Awarded Date</th>
                       <th className="py-2.5 px-3">Status</th>
-                      <th className="py-2.5 px-3">Settlement / Usage</th>
-                      <th className="py-2.5 px-3">Approved By</th>
+                      <th className="py-2.5 px-3">Outcome / Settlement</th>
+                      <th className="py-2.5 px-3">Approver &amp; Ref</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E4EAF1]/70">
-                    {empCompOffCredits.map((credit) => (
-                      <tr key={credit.id} className="hover:bg-[#F8FAFC]">
-                        <td className="py-2.5 px-3 font-mono font-bold text-[#172033] whitespace-nowrap">
-                          {credit.earnedDate}
-                        </td>
-                        <td className="py-2.5 px-3 text-[#475569] whitespace-nowrap">
-                          {credit.dayName || 'Weekly Off'}
-                        </td>
-                        <td className="py-2.5 px-3 whitespace-nowrap">
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                              credit.status === 'Available'
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                : credit.status === 'Used'
-                                ? 'bg-blue-50 text-[#123B66] border-blue-200'
-                                : credit.status === 'Paid'
-                                ? 'bg-amber-50 text-amber-700 border-amber-200'
-                                : 'bg-red-50 text-red-700 border-red-200'
-                            }`}
-                          >
-                            {credit.status}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 text-[#475569]">
-                          {credit.status === 'Used'
-                            ? `Used on ${credit.usedDate || '--'}`
-                            : credit.status === 'Paid'
-                            ? `Paid in ${credit.payoutMonthKey || '--'}`
-                            : credit.status === 'Rejected'
-                            ? credit.rejectionReason || 'Rejected'
-                            : 'Available for leave or payout'}
-                        </td>
-                        <td className="py-2.5 px-3 text-[#475569] whitespace-nowrap">
-                          {credit.approvedBy || '--'}
-                        </td>
-                      </tr>
-                    ))}
+                    {empCompOffCredits.map((credit) => {
+                      const awardDate = getCompOffCreditAwardDate(credit);
+                      const isLegacy = isLegacyRetrospectiveCompOffCredit(credit);
+                      const paidRupees = getCompOffCreditPaidPaise(credit) / 100;
+                      const txRef = credit.usedLeaveRequestId || credit.payoutId || credit.id;
+                      return (
+                        <tr key={credit.id} className="hover:bg-[#F8FAFC]">
+                          <td className="py-2.5 px-3 font-mono font-bold text-[#172033] whitespace-nowrap">
+                            {credit.earnedDate} ({credit.dayName || 'Off'})
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-[#475569] whitespace-nowrap">
+                            {awardDate || '--'}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                  credit.status === 'Available'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : credit.status === 'Used'
+                                    ? 'bg-blue-50 text-[#123B66] border-blue-200'
+                                    : credit.status === 'Paid'
+                                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                    : credit.status === 'Expired'
+                                    ? 'bg-slate-100 text-slate-700 border-slate-300'
+                                    : 'bg-red-50 text-red-700 border-red-200'
+                                }`}
+                              >
+                                {credit.status === 'Paid' ? 'Paid Out' : credit.status}
+                              </span>
+                              {isLegacy && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[9px] font-bold">
+                                  Legacy Policy
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-[#475569]">
+                            {credit.status === 'Used'
+                              ? `Leave on ${credit.usedDate || '--'}`
+                              : credit.status === 'Paid'
+                              ? `Paid in ${credit.payoutMonthKey || '--'} (₹${paidRupees.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`
+                              : credit.status === 'Expired'
+                              ? `Expired ${credit.expiredAt ? credit.expiredAt.slice(0, 10) : ''}`
+                              : credit.status === 'Rejected'
+                              ? credit.rejectionReason || 'Rejected'
+                              : 'Available for future leave or payout'}
+                          </td>
+                          <td className="py-2.5 px-3 text-[#475569] whitespace-nowrap">
+                            <span className="block">{credit.approvedBy || '--'}</span>
+                            <span className="text-[10px] font-mono text-[#64748B]">{txRef}</span>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

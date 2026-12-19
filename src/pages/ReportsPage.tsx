@@ -41,6 +41,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
     leaveRequests: operationalLeaves,
     regularizationRequests: operationalRegularizations,
     attendanceHistory: operationalAttendance,
+    compOffCredits,
     attendanceCalendarPolicy,
     addNotification,
   } = useAttendance();
@@ -114,6 +115,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
       employeeId: selectedEmployee,
       systemDate: getCompanyNow(attendanceCalendarPolicy?.timezone),
       calendarPolicy: attendanceCalendarPolicy,
+      compOffCredits,
     });
   }, [
     scopedEmployees,
@@ -125,6 +127,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
     department,
     selectedEmployee,
     attendanceCalendarPolicy,
+    compOffCredits,
   ]);
 
   const filteredSummaries = useMemo(() => {

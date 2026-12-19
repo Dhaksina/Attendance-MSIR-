@@ -19,6 +19,7 @@ import { useAuth } from '../../context/AuthContext';
 import { DEFAULT_COMPANY_HOLIDAYS } from '../../utils/monthlyAttendanceReport';
 import { formatIsoDate, getCompanyNow, getCompanyNowParts, getDaysInMonthUtc, getWeekdayFromIso, normalizeToIsoDateString } from '../../utils/dateUtils';
 import { resolveDailyAttendanceStatus } from '../../utils/attendanceStatusEngine';
+import { CALENDAR_STATUS_STYLES } from '../../utils/employeeCalendarData';
 import { RegularizationModal } from './RegularizationModal';
 
 export const AttendanceCalendar: React.FC = () => {
@@ -26,6 +27,7 @@ export const AttendanceCalendar: React.FC = () => {
     attendanceHistory,
     leaveRequests,
     regularizationRequests,
+    compOffCredits,
     attendanceCalendarPolicy,
     isCheckedIn,
     isCheckedOut,
@@ -95,6 +97,11 @@ export const AttendanceCalendar: React.FC = () => {
         (!empIdLower || (r.employeeId && r.employeeId.trim().toLowerCase() === empIdLower)) &&
         normalizeToIsoDateString(r.date) === formattedDate
     );
+    const compOffCreditsForDate = compOffCredits.filter(
+      (c) =>
+        (!empIdLower || (c.employeeId && c.employeeId.trim().toLowerCase() === empIdLower)) &&
+        normalizeToIsoDateString(c.earnedDate) === formattedDate
+    );
 
     const resolved = resolveDailyAttendanceStatus({
       employee: {
@@ -116,18 +123,24 @@ export const AttendanceCalendar: React.FC = () => {
       attendanceRecord: found || null,
       leavesForDate,
       regularizationsForDate: regsForDate,
+      compOffCreditsForDate,
     });
 
     const mappedStatus: AttendanceStatus =
-      resolved.status === 'Weekly Off' || resolved.status === 'Not Applicable' || resolved.status === 'Upcoming'
-        ? resolved.status === 'Weekly Off'
-          ? 'Weekend'
-          : 'Holiday'
-        : resolved.status === 'Half Day'
-          ? 'Half Day Leave'
-          : resolved.status === 'Not Marked' || resolved.status === 'Regularization Pending'
-            ? 'Holiday'
-            : (resolved.status as AttendanceStatus);
+      resolved.status === 'Weekly Off'
+        ? 'Weekend'
+        : resolved.status === 'Holiday'
+          ? 'Holiday'
+          : resolved.status === 'Half Day'
+            ? 'Half Day Leave'
+            : resolved.status === 'Incomplete'
+              ? 'Incomplete'
+              : resolved.status === 'Upcoming' ||
+                  resolved.status === 'Not Applicable' ||
+                  resolved.status === 'Not Marked' ||
+                  resolved.status === 'Regularization Pending'
+                ? 'Upcoming'
+                : (resolved.status as AttendanceStatus);
 
     if (found && resolved.status !== 'Not Applicable') {
       return { status: mappedStatus, record: { ...found, status: mappedStatus, note: resolved.notes } };
@@ -153,31 +166,41 @@ export const AttendanceCalendar: React.FC = () => {
     };
   };
 
-  // Color mapping:
+  // Color mapping (shared with CALENDAR_STATUS_STYLES):
   // Present = Blue (#3D78C5)
+  // Incomplete = Amber (#D97706)
   // Late & Half Day Leave = Orange (#F97316)
   // Leave = Yellow (#F5C542)
   // Absent = Red (#EF4444)
-  // Holiday = Light Gray (#CBD5E1)
-  // Weekend = Light Blue (#EAF2FB)
+  // Holiday = Neutral Gray (#E5E7EB + #9CA3AF border)
+  // Weekend = Light Blue-Grey (#DCE8F5 + #B8CEE6 border)
   const getStatusColorClasses = (status: AttendanceStatus) => {
     switch (status) {
       case 'Present':
-        return 'bg-[#3D78C5] text-white hover:bg-[#285da6] shadow-soft-xs';
+        return CALENDAR_STATUS_STYLES.Present;
+      case 'Incomplete':
+        return CALENDAR_STATUS_STYLES.Incomplete;
       case 'Late':
       case 'Half Day':
       case 'Half Day Leave':
-        return 'bg-[#F97316] text-white hover:bg-[#ea580c] shadow-soft-xs font-bold';
+        return CALENDAR_STATUS_STYLES.HalfDay;
       case 'Leave':
-        return 'bg-[#F5C542] text-[#172033] hover:bg-[#e0b236] shadow-soft-xs font-bold';
+        return CALENDAR_STATUS_STYLES.Leave;
       case 'Absent':
-        return 'bg-[#EF4444] text-white hover:bg-red-600 shadow-soft-xs';
+        return CALENDAR_STATUS_STYLES.Absent;
       case 'Holiday':
-        return 'bg-[#E2E8F0] text-[#334155] hover:bg-[#CBD5E1] border border-slate-300/70';
+        return CALENDAR_STATUS_STYLES.Holiday;
       case 'Weekend':
-        return 'bg-[#EAF2FB] text-[#3D78C5] hover:bg-blue-100 border border-[#CBE0F7]';
+        return CALENDAR_STATUS_STYLES.Weekend;
+      case 'Weekly Off – Pending Approval':
+        return CALENDAR_STATUS_STYLES.WeeklyOffPending;
+      case 'Weekly Off – Approved':
+        return CALENDAR_STATUS_STYLES.WeeklyOffApproved;
+      case 'Weekly Off – Rejected':
+        return CALENDAR_STATUS_STYLES.WeeklyOffRejected;
+      case 'Upcoming':
       default:
-        return 'bg-slate-50 text-[#667085] hover:bg-slate-100';
+        return CALENDAR_STATUS_STYLES.Upcoming;
     }
   };
 
@@ -236,6 +259,10 @@ export const AttendanceCalendar: React.FC = () => {
               <span className="text-[#172033] font-medium">Present (Blue)</span>
             </div>
             <div className="flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-full bg-[#D97706]" />
+              <span className="text-[#172033] font-medium">Incomplete (Amber)</span>
+            </div>
+            <div className="flex items-center gap-1.5">
               <span className="w-3 h-3 rounded-full bg-[#F97316]" />
               <span className="text-[#172033] font-medium">Late / Half Day (Orange)</span>
             </div>
@@ -248,12 +275,24 @@ export const AttendanceCalendar: React.FC = () => {
               <span className="text-[#172033] font-medium">Absent (Red)</span>
             </div>
             <div className="flex items-center gap-1.5">
-              <span className="w-3 h-3 rounded-full bg-[#CBD5E1]" />
-              <span className="text-[#172033] font-medium">Holiday (Gray)</span>
+              <span className="w-3 h-3 rounded-full bg-[#DCFCE7] border border-[#86EFAC]" />
+              <span className="text-[#172033] font-medium">Holiday (Green)</span>
             </div>
             <div className="flex items-center gap-1.5">
-              <span className="w-3 h-3 rounded-full bg-[#EAF2FB] border border-[#3D78C5]" />
-              <span className="text-[#172033] font-medium">Weekend (Light Blue)</span>
+              <span className="w-3 h-3 rounded-full bg-[#0D9488]" />
+              <span className="text-[#172033] font-medium">WO Approved</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-full bg-[#FEE2E2] border border-[#FCA5A5]" />
+              <span className="text-[#172033] font-medium">WO Rejected</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-full bg-[#DCE8F5] border border-[#B8CEE6]" />
+              <span className="text-[#172033] font-medium">Weekend (Blue-Grey)</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-full bg-[#E5E7EB] border border-[#D1D5DB]" />
+              <span className="text-[#172033] font-medium">Upcoming (Gray)</span>
             </div>
           </div>
 

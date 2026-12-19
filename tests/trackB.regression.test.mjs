@@ -225,7 +225,7 @@ test('CALC-02/03: Real attendance history used for any employeeId, including Hal
 
   // Elapsed Mon-Fri Oct 1..7 excl Oct 2 holiday: Oct 1, 5, 6, 7 = 4 working days
   assert.equal(summary.totalWorkingDays, 4);
-  assert.equal(summary.daysPresent, 2); // Oct 1 & Oct 6
+  assert.equal(summary.daysPresent, 1); // Oct 1 (Oct 6 is Incomplete — missing check-out)
   assert.equal(summary.halfDays, 1); // Oct 5 Half Day Leave
   assert.equal(summary.daysAbsent, 1); // Oct 7 unpunched
   assert.equal(summary.totalCheckIns, 3);
@@ -650,6 +650,13 @@ test('CALC-06: Option A counts worked weekly-off/holiday hours & punches without
     },
   ];
 
+  const approvedSundayCredits = [
+    {
+      employeeId: 'EMP41001',
+      earnedDate: '2026-12-13',
+      status: 'Available',
+    },
+  ];
   const sum1 = monthlyReport.calculateEmployeeMonthlyAttendance(
     emp41001,
     2026,
@@ -658,7 +665,8 @@ test('CALC-06: Option A counts worked weekly-off/holiday hours & punches without
     [],
     emp41001Hist,
     decSystemDate,
-    policy
+    policy,
+    approvedSundayCredits
   );
   assert.equal(sum1.totalWorkingDays, 10);
   assert.equal(sum1.daysPresent, 0, 'Normal Mon-Fri Present Days remain separate under Option A');
@@ -720,7 +728,8 @@ test('CALC-06: Option A counts worked weekly-off/holiday hours & punches without
     [],
     holHist,
     dateUtils.parseIsoDateLocal('2026-12-26'),
-    policy
+    policy,
+    [{ employeeId: 'EMP_HOL', earnedDate: '2026-12-12', status: 'Available' }]
   );
   assert.equal(holSum.daysPresent, 0);
   assert.equal(holSum.workedOffDays, 2);
@@ -743,19 +752,20 @@ test('CALC-06: Option A counts worked weekly-off/holiday hours & punches without
     [],
     [],
     decSystemDate,
-    policy
+    policy,
+    approvedSundayCredits
   );
   assert.equal(cal1.presentDays, 0);
   assert.equal(cal1.workedOffDays, 1);
   assert.equal(cal1.totalWorkingMinutes, 510);
   assert.equal(cal1.totalWorkingHours, '8h 30m');
   const sunCell = cal1.cells.find((c) => c.dateStr === '2026-12-13');
-  assert.equal(sunCell.status, 'Weekend');
+  assert.equal(sunCell.status, 'Weekly Off – Approved');
   assert.equal(sunCell.workedOnOffDay, true);
   assert.equal(sunCell.checkIn, '09:05 AM');
   assert.equal(sunCell.checkOut, '05:35 PM');
   assert.equal(sunCell.workingHours, '8h 30m');
-  assert.equal(sunCell.subLabel, 'Worked • 8h 30m');
+  assert.equal(sunCell.subLabel, 'WO Approved • 8h 30m');
 
   const cal5 = calendarData.computeEmployeeMonthCalendar(
     emp41005,

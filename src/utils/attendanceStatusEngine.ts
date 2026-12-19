@@ -1,4 +1,5 @@
 import {
+  CompOffCredit,
   LeaveRequest,
   RegularizationRequest,
 } from '../types/index.js';
@@ -11,10 +12,14 @@ import {
 export type CanonicalAttendanceStatus =
   | 'Present'
   | 'Half Day'
+  | 'Incomplete'
   | 'Absent'
   | 'Not Marked'
   | 'Leave'
   | 'Weekly Off'
+  | 'Weekly Off – Pending Approval'
+  | 'Weekly Off – Approved'
+  | 'Weekly Off – Rejected'
   | 'Holiday'
   | 'Regularization Pending'
   | 'Upcoming'
@@ -220,6 +225,8 @@ export interface AttendanceStatusRecordInput {
   status?: string | null;
   checkIn?: string | null;
   checkOut?: string | null;
+  checkInTime?: string | null;
+  checkOutTime?: string | null;
   workingMinutes?: number | null;
   workingHours?: string | null;
   breakDuration?: string | null;
@@ -236,10 +243,13 @@ export interface ResolveDailyStatusInput {
   attendanceRecord?: AttendanceStatusRecordInput | null;
   leavesForDate?: LeaveRequest[];
   regularizationsForDate?: RegularizationRequest[];
+  compOffCredit?: CompOffCredit | null;
+  compOffCreditsForDate?: CompOffCredit[];
 }
 
 export interface ResolvedDailyStatusResult {
   status: CanonicalAttendanceStatus;
+  weeklyOffApprovalStatus?: 'Pending' | 'Approved' | 'Rejected';
   checkIn: string | null;
   checkOut: string | null;
   workingMinutes: number;
@@ -465,7 +475,7 @@ export function resolveDailyAttendanceStatus(
     };
   }
 
-  // 3. Holiday or Weekly Off (never Absent; worked off-days become Present)
+  // 3. Holiday or Weekly Off (never Absent; weekly-off work requires Manager approval)
   if (isHoliday || isWeekend) {
     const workedOffPunch =
       effectiveAtt &&
@@ -481,16 +491,64 @@ export function resolveDailyAttendanceStatus(
         checkOut,
         effectiveAtt?.workingMinutes ?? undefined
       );
+
+      if (isHoliday) {
+        return {
+          status: 'Present',
+          checkIn,
+          checkOut,
+          workingMinutes,
+          isLate: false,
+          isHalfDay: false,
+          isWorkedOffDay: true,
+          isWeekend,
+          isHoliday,
+          isRegularized: Boolean(approvedReg),
+          isRegularizationPending: false,
+          isPaidDay: true,
+          isBeforeCutoff,
+          isOutOfEmployment: false,
+          isFuture: false,
+          holidayName: holidayObj?.name,
+          hasPermission: Boolean(approvedPermission),
+          notes: `Worked on Holiday (${holidayObj?.name || 'Public Holiday'})`,
+        };
+      }
+
+      const matchingCredits = [
+        ...(input.compOffCredit ? [input.compOffCredit] : []),
+        ...(input.compOffCreditsForDate || []),
+      ];
+      const weeklyOffApprovalStatus: 'Approved' | 'Rejected' | 'Pending' = matchingCredits.some(
+        (c) =>
+          c.status === 'Available' ||
+          c.status === 'Used' ||
+          c.status === 'Paid' ||
+          c.status === 'Expired'
+      )
+        ? 'Approved'
+        : matchingCredits.some((c) => c.status === 'Rejected')
+          ? 'Rejected'
+          : 'Pending';
+
+      const status: CanonicalAttendanceStatus =
+        weeklyOffApprovalStatus === 'Approved'
+          ? 'Weekly Off – Approved'
+          : weeklyOffApprovalStatus === 'Rejected'
+            ? 'Weekly Off – Rejected'
+            : 'Weekly Off – Pending Approval';
+
       return {
-        status: 'Present',
+        status,
+        weeklyOffApprovalStatus,
         checkIn,
         checkOut,
         workingMinutes,
         isLate: false,
         isHalfDay: false,
-        isWorkedOffDay: true,
+        isWorkedOffDay: weeklyOffApprovalStatus === 'Approved',
         isWeekend,
-        isHoliday,
+        isHoliday: false,
         isRegularized: Boolean(approvedReg),
         isRegularizationPending: false,
         isPaidDay: true,
@@ -499,9 +557,12 @@ export function resolveDailyAttendanceStatus(
         isFuture: false,
         holidayName: holidayObj?.name,
         hasPermission: Boolean(approvedPermission),
-        notes: isHoliday
-          ? `Worked on Holiday (${holidayObj?.name || 'Public Holiday'})`
-          : 'Worked on Weekly Off',
+        notes:
+          weeklyOffApprovalStatus === 'Approved'
+            ? 'Weekly Off – Approved (1 Comp Off Credit)'
+            : weeklyOffApprovalStatus === 'Rejected'
+              ? 'Weekly Off – Rejected (No Comp Off / No Extra Pay)'
+              : 'Weekly Off – Pending Approval',
       };
     }
 
@@ -622,8 +683,143 @@ export function resolveDailyAttendanceStatus(
       };
     }
 
-    const checkIn = effectiveAtt?.checkIn || approvedReg?.requestedCheckIn || null;
-    const checkOut = effectiveAtt?.checkOut || approvedReg?.requestedCheckOut || null;
+    const checkIn = effectiveAtt?.checkIn || effectiveAtt?.checkInTime || approvedReg?.requestedCheckIn || null;
+    const checkOut = effectiveAtt?.checkOut || effectiveAtt?.checkOutTime || approvedReg?.requestedCheckOut || null;
+    const hasCheckIn = Boolean(checkIn && String(checkIn).trim());
+    const hasCheckOut = Boolean(checkOut && String(checkOut).trim());
+
+    // Both punches missing without an approved regularization -> never Present just because a doc exists
+    if (!hasCheckIn && !hasCheckOut && !approvedReg) {
+      if (pendingReg) {
+        return {
+          status: 'Regularization Pending',
+          checkIn: null,
+          checkOut: null,
+          workingMinutes: 0,
+          isLate: false,
+          isHalfDay: false,
+          isWorkedOffDay: false,
+          isWeekend: false,
+          isHoliday: false,
+          isRegularized: false,
+          isRegularizationPending: true,
+          isPaidDay: false,
+          isBeforeCutoff,
+          isOutOfEmployment: false,
+          isFuture: false,
+          hasPermission: Boolean(approvedPermission),
+          notes: `Regularization Pending (${pendingReg.reason})`,
+        };
+      }
+      if (approvedHalfLeave) {
+        const unpaid = isUnpaidLeaveTypeName(approvedHalfLeave.leaveType);
+        return {
+          status: 'Half Day',
+          checkIn: null,
+          checkOut: null,
+          workingMinutes: 0,
+          isLate: false,
+          isHalfDay: true,
+          isWorkedOffDay: false,
+          isWeekend: false,
+          isHoliday: false,
+          isRegularized: false,
+          isRegularizationPending: false,
+          isPaidDay: !unpaid,
+          isBeforeCutoff,
+          isOutOfEmployment: false,
+          isFuture: false,
+          leaveType: approvedHalfLeave.leaveType,
+          hasPermission: Boolean(approvedPermission),
+          notes: unpaid
+            ? 'Approved Unpaid Half Day Leave (No punch for other half)'
+            : 'Approved Paid Half Day Leave (No punch for other half)',
+        };
+      }
+      if (isBeforeCutoff) {
+        return {
+          status: 'Not Marked',
+          checkIn: null,
+          checkOut: null,
+          workingMinutes: 0,
+          isLate: false,
+          isHalfDay: false,
+          isWorkedOffDay: false,
+          isWeekend: false,
+          isHoliday: false,
+          isRegularized: false,
+          isRegularizationPending: false,
+          isPaidDay: false,
+          isBeforeCutoff: true,
+          isOutOfEmployment: false,
+          isFuture: false,
+          hasPermission: Boolean(approvedPermission),
+          notes: pendingLeave
+            ? `Not Marked (Pending Leave: ${pendingLeave.leaveType})`
+            : `Not Marked (Cutoff: ${formatMinutesTo12hClock(absenceCutoffMinutes)})`,
+        };
+      }
+      return {
+        status: 'Absent',
+        checkIn: null,
+        checkOut: null,
+        workingMinutes: 0,
+        isLate: false,
+        isHalfDay: false,
+        isWorkedOffDay: false,
+        isWeekend: false,
+        isHoliday: false,
+        isRegularized: false,
+        isRegularizationPending: false,
+        isPaidDay: false,
+        isBeforeCutoff: false,
+        isOutOfEmployment: false,
+        isFuture: false,
+        hasPermission: Boolean(approvedPermission),
+        notes: 'Absent - No valid punch recorded',
+      };
+    }
+
+    // Partial punch or explicit Incomplete status without an approved regularization:
+    // - Check-out only (missing check-in) is always Incomplete (even on today)
+    // - Check-in only on a past day (not today's active in-progress shift) is Incomplete
+    // - Explicit rawStatus === 'Incomplete' without both valid punches is Incomplete
+    const isPartialOrIncomplete =
+      !approvedReg &&
+      ((rawStatus === 'Incomplete' && !(hasCheckIn && hasCheckOut)) ||
+        (!hasCheckIn && hasCheckOut) ||
+        (!isToday && hasCheckIn && !hasCheckOut));
+
+    if (isPartialOrIncomplete) {
+      const missingLabel =
+        !hasCheckIn && hasCheckOut
+          ? 'Missing Check-In punch'
+          : hasCheckIn && !hasCheckOut
+            ? 'Missing Check-Out punch'
+            : 'Incomplete attendance record';
+      return {
+        status: 'Incomplete',
+        checkIn: hasCheckIn ? checkIn : null,
+        checkOut: hasCheckOut ? checkOut : null,
+        workingMinutes: 0,
+        isLate: false,
+        isHalfDay: false,
+        isWorkedOffDay: false,
+        isWeekend: false,
+        isHoliday: false,
+        isRegularized: false,
+        isRegularizationPending: Boolean(pendingReg),
+        isPaidDay: false,
+        isBeforeCutoff,
+        isOutOfEmployment: false,
+        isFuture: false,
+        hasPermission: Boolean(approvedPermission),
+        notes: pendingReg
+          ? `Incomplete (${missingLabel}) — Regularization Pending`
+          : `Incomplete — ${missingLabel}`,
+      };
+    }
+
     const workingMinutes = computeWorkedMinutesFromPunches(
       checkIn,
       checkOut,

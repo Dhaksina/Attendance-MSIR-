@@ -200,6 +200,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const [isLoadingCompOffHistory, setIsLoadingCompOffHistory] = useState(false);
   const [compOffHistoryError, setCompOffHistoryError] = useState<string | null>(null);
   const [hasLoadedFullCompOffHistory, setHasLoadedFullCompOffHistory] = useState(false);
+  const hasLoadedFullCompOffHistoryRef = useRef(false);
   const policyLoadSeqRef = useRef(0);
   const compOffSeqRef = useRef(0);
   const compOffHistoryAbortRef = useRef<AbortController | null>(null);
@@ -251,10 +252,15 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       const scope = { companyId, role, employeeId: user.employeeId };
       const rollingStartDate = getRollingStartDate(attendanceCalendarPolicy.timezone, 62);
       try {
-        const [credits, payouts] = await Promise.all([
-          dbService.getCompOffLedger(scope, { rollingStartDate, signal }),
-          dbService.getCompOffPayouts(scope, { pageSize: 100, signal }),
-        ]);
+        const [credits, payouts] = hasLoadedFullCompOffHistoryRef.current
+          ? await Promise.all([
+              dbService.getCompOffLedgerHistory(scope, { throwOnError: true, signal }),
+              dbService.getCompOffPayoutsHistory(scope, { throwOnError: true, signal }),
+            ])
+          : await Promise.all([
+              dbService.getCompOffLedger(scope, { rollingStartDate, signal }),
+              dbService.getCompOffPayouts(scope, { pageSize: 100, signal }),
+            ]);
         if (!signal?.aborted && seq === compOffSeqRef.current) {
           setCompOffCredits(credits);
           setCompOffPayouts(payouts);
@@ -285,6 +291,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       if (!controller.signal.aborted && seq === compOffSeqRef.current) {
         setCompOffCredits(allCredits);
         setCompOffPayouts(allPayouts);
+        hasLoadedFullCompOffHistoryRef.current = true;
         setHasLoadedFullCompOffHistory(true);
         setIsLoadingCompOffHistory(false);
         setCompOffHistoryError(null);
@@ -901,7 +908,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       monthKey,
       remarks,
     });
-    void refreshCompOffData();
+    await refreshCompOffData();
     addNotification(
       'Comp Off Payout Generated',
       `Month-end Comp Off cash payout ₹${res.payout.totalPayoutAmount.toFixed(2)} processed for ${employeeId} (${monthKey}).`,
@@ -1096,6 +1103,11 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           (r.employeeId || '').trim().toLowerCase() === empIdLower &&
           normalizeToIsoDateString(r.date) === nowParts.dateStr
       );
+      const compOffCreditsForDate = compOffCredits.filter(
+        (c) =>
+          (c.employeeId || '').trim().toLowerCase() === empIdLower &&
+          normalizeToIsoDateString(c.earnedDate) === nowParts.dateStr
+      );
       return resolveDailyAttendanceStatus({
         employee,
         dateStr: nowParts.dateStr,
@@ -1104,9 +1116,10 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         attendanceRecord: hist || null,
         leavesForDate,
         regularizationsForDate: regsForDate,
+        compOffCreditsForDate,
       });
     },
-    [attendanceHistory, leaveRequests, regularizationRequests, attendanceCalendarPolicy]
+    [attendanceHistory, leaveRequests, regularizationRequests, attendanceCalendarPolicy, compOffCredits]
   );
 
   return (

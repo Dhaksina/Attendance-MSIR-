@@ -15,6 +15,7 @@ import {
   sendJson,
 } from '../_lib/firebaseAdmin.js';
 import { parseIsoDateParts } from '../claims/_shared.js';
+import { isCompOffCreditEligibleForLeave } from '../../src/utils/compOffHelpers.js';
 
 const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const DEFAULT_WEEKLY_OFFS = [0, 6];
@@ -352,9 +353,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               throw err;
             }
           } else if (isCompOff) {
-            if (compOffSnap.size < 1) {
+            const eligibleCompOffs = compOffSnap.docs.filter((d) =>
+              isCompOffCreditEligibleForLeave(d.data() as any, fromDate, ist.dateStr)
+            );
+            if (eligibleCompOffs.length < 1) {
               const err: any = new Error(
-                'Insufficient Comp Off balance (0 Available credits earned from approved Sunday attendance).'
+                `No eligible Comp Off credit for ${fromDate}. Credits must already be awarded, fall in ${fromDate.slice(0, 7)}, and be used only for dates after the credit award date.`
               );
               err.statusCode = 400;
               throw err;
@@ -451,9 +455,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     // submit_regularization
     const date = String(body.date || '').trim();
-    const punchType = String(body.punchType || 'Missed Check In').trim();
-    const requestedCheckIn = String(body.requestedCheckIn || '09:00 AM').trim();
-    const requestedCheckOut = String(body.requestedCheckOut || '05:30 PM').trim();
+    const punchType = String(body.punchType || 'Both (Full Day)').trim();
+    const rawRequestedCheckIn = String(body.requestedCheckIn || '').trim();
+    const rawRequestedCheckOut = String(body.requestedCheckOut || '').trim();
     const regCategory = String(body.category || 'Forgot Punch').trim();
     const reason = String(body.reason || '').trim().slice(0, 600);
 
@@ -465,20 +469,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (reason.length < 3) {
       return sendJson(res, 400, { error: 'Reason (at least 3 characters) is required for regularization.' });
     }
-    const inM = parseClockToMinutes(requestedCheckIn);
-    const outM = parseClockToMinutes(requestedCheckOut);
-    if (inM === null || outM === null || outM <= inM) {
-      return sendJson(res, 400, { error: 'Valid requested check-in and check-out times are required.' });
-    }
 
     const requestId = `REG-${Date.now()}-${crypto.randomInt(100, 999)}`;
     const empRef = db.doc(`companies/${caller.companyId}/employees/${caller.employeeId}`);
+    const attRef = db.doc(`companies/${caller.companyId}/attendance/${caller.employeeId}_${date}`);
     const reqRef = db.doc(`companies/${caller.companyId}/regularization_requests/${requestId}`);
 
     try {
       const created = await db.runTransaction(async (tx) => {
-        const [empSnap, existingSnap, approvedLeavesSnap] = await Promise.all([
+        const [empSnap, attSnap, existingSnap, approvedLeavesSnap] = await Promise.all([
           tx.get(empRef),
+          tx.get(attRef),
           tx.get(
             db
               .collection(`companies/${caller.companyId}/regularization_requests`)
@@ -492,6 +493,66 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               .where('status', '==', 'Approved')
           ),
         ]);
+
+        const existingAtt = attSnap.exists ? attSnap.data()! : null;
+        const existingCheckIn = existingAtt?.checkIn ? String(existingAtt.checkIn).trim() : '';
+        const existingCheckOut = existingAtt?.checkOut ? String(existingAtt.checkOut).trim() : '';
+
+        let finalCheckIn = rawRequestedCheckIn;
+        let finalCheckOut = rawRequestedCheckOut;
+
+        if (punchType === 'Missed Check Out') {
+          finalCheckIn = existingCheckIn || rawRequestedCheckIn;
+          finalCheckOut = rawRequestedCheckOut;
+          if (!finalCheckIn) {
+            const err: any = new Error(
+              `No existing check-in found for ${date}. Please submit "Both (Full Day)" or "Missed Check In" instead.`
+            );
+            err.statusCode = 400;
+            throw err;
+          }
+          const inM = parseClockToMinutes(finalCheckIn);
+          const outM = parseClockToMinutes(finalCheckOut);
+          if (outM === null) {
+            const err: any = new Error('Valid requested check-out time is required.');
+            err.statusCode = 400;
+            throw err;
+          }
+          if (inM !== null && outM <= inM) {
+            const err: any = new Error(
+              `Requested check-out (${finalCheckOut}) must be after existing check-in (${finalCheckIn}).`
+            );
+            err.statusCode = 400;
+            throw err;
+          }
+        } else if (punchType === 'Missed Check In') {
+          finalCheckIn = rawRequestedCheckIn;
+          finalCheckOut = existingCheckOut || rawRequestedCheckOut;
+          const inM = parseClockToMinutes(finalCheckIn);
+          if (inM === null) {
+            const err: any = new Error('Valid requested check-in time is required.');
+            err.statusCode = 400;
+            throw err;
+          }
+          if (finalCheckOut) {
+            const outM = parseClockToMinutes(finalCheckOut);
+            if (outM === null || outM <= inM) {
+              const err: any = new Error(
+                `Check-out (${finalCheckOut}) must be a valid time after requested check-in (${finalCheckIn}).`
+              );
+              err.statusCode = 400;
+              throw err;
+            }
+          }
+        } else {
+          const inM = parseClockToMinutes(finalCheckIn);
+          const outM = parseClockToMinutes(finalCheckOut);
+          if (inM === null || outM === null || outM <= inM) {
+            const err: any = new Error('Valid requested check-in and check-out times (check-out after check-in) are required.');
+            err.statusCode = 400;
+            throw err;
+          }
+        }
 
         const freshEmp = empSnap.exists ? empSnap.data()! : caller.employeeDoc;
         const joiningDate = String(freshEmp.joiningDate || '').trim();
@@ -549,8 +610,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           managerEmployeeId: normalizeOptionalEmployeeId(freshEmp.managerEmployeeId),
           date,
           punchType,
-          requestedCheckIn,
-          requestedCheckOut,
+          requestedCheckIn: finalCheckIn,
+          requestedCheckOut: finalCheckOut,
+          existingCheckInSnapshot: existingCheckIn || null,
+          existingCheckOutSnapshot: existingCheckOut || null,
           category: regCategory,
           reason,
           status: 'Pending',
@@ -568,7 +631,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           targetId: requestId,
           ipAddress: getClientIp(req),
           before: null,
-          after: { status: 'Pending', date, punchType, requestedCheckIn, requestedCheckOut },
+          after: {
+            status: 'Pending',
+            date,
+            punchType,
+            requestedCheckIn: finalCheckIn,
+            requestedCheckOut: finalCheckOut,
+          },
           details: { date, punchType },
         });
         return docPayload;
@@ -792,13 +861,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             err.statusCode = 400;
             throw err;
           }
+          const submissionDateForCheck = String(reqData.appliedDate || ist.dateStr);
           const availableCredits = (compOffSnap?.docs || [])
             .map((d) => ({ ref: d.ref, data: d.data() }))
-            .filter((c) => !c.data.payoutId && !c.data.usedLeaveRequestId)
+            .filter((c) => isCompOffCreditEligibleForLeave(c.data as any, String(reqData.fromDate || ''), submissionDateForCheck))
             .sort((a, b) => String(a.data.earnedDate || '').localeCompare(String(b.data.earnedDate || '')));
           if (availableCredits.length < 1) {
             const err: any = new Error(
-              `Insufficient Comp Off balance for ${targetEmpId} (0 unused credits available).`
+              `No eligible unused Comp Off credit remaining for ${targetEmpId} on ${reqData.fromDate}.`
             );
             err.statusCode = 400;
             throw err;
@@ -886,13 +956,45 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           throw err;
         }
 
-        const inMins = parseClockToMinutes(reqData.requestedCheckIn || '09:00 AM');
-        const outMins = parseClockToMinutes(reqData.requestedCheckOut || '05:30 PM');
-        const workingMinutes =
-          inMins !== null && outMins !== null && outMins > inMins ? outMins - inMins : 510;
-        const workingHours = `${Math.floor(workingMinutes / 60)}h ${workingMinutes % 60}m`;
-
         const existingAtt = attSnap.exists ? attSnap.data()! : {};
+        const regPunchType = String(reqData.punchType || 'Both (Full Day)').trim();
+        const existingCheckIn = existingAtt.checkIn ? String(existingAtt.checkIn).trim() : '';
+        const existingCheckOut = existingAtt.checkOut ? String(existingAtt.checkOut).trim() : '';
+
+        let finalCheckIn: string;
+        let finalCheckOut: string | null;
+        if (regPunchType === 'Missed Check Out') {
+          finalCheckIn = existingCheckIn || String(reqData.requestedCheckIn || '').trim();
+          finalCheckOut = String(reqData.requestedCheckOut || '').trim() || existingCheckOut || null;
+        } else if (regPunchType === 'Missed Check In') {
+          finalCheckIn = String(reqData.requestedCheckIn || '').trim() || existingCheckIn;
+          finalCheckOut = existingCheckOut || String(reqData.requestedCheckOut || '').trim() || null;
+        } else {
+          finalCheckIn = String(reqData.requestedCheckIn || '').trim() || existingCheckIn;
+          finalCheckOut = String(reqData.requestedCheckOut || '').trim() || existingCheckOut || null;
+        }
+
+        const inMins = finalCheckIn ? parseClockToMinutes(finalCheckIn) : null;
+        const outMins = finalCheckOut ? parseClockToMinutes(finalCheckOut) : null;
+        if (inMins !== null && outMins !== null && outMins <= inMins) {
+          const err: any = new Error(
+            `Cannot approve regularization: check-out (${finalCheckOut}) must be after check-in (${finalCheckIn}).`
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const workingMinutes =
+          inMins !== null && outMins !== null && outMins > inMins
+            ? outMins - inMins
+            : typeof existingAtt.workingMinutes === 'number'
+              ? existingAtt.workingMinutes
+              : 0;
+        const workingHours =
+          inMins !== null && outMins !== null && outMins > inMins
+            ? `${Math.floor(workingMinutes / 60)}h ${workingMinutes % 60}m`
+            : existingAtt.workingHours || (finalCheckIn && !finalCheckOut ? 'In Progress' : '0h 0m');
+
         tx.set(attRef, {
           ...existingAtt,
           id: attId,
@@ -902,8 +1004,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           managerEmployeeId: normEmpMgr,
           date: regDate,
           dayName: existingAtt.dayName || getWeekdayNameFromIso(regDate),
-          checkIn: reqData.requestedCheckIn || '09:00 AM',
-          checkOut: reqData.requestedCheckOut || '05:30 PM',
+          checkIn: finalCheckIn,
+          checkOut: finalCheckOut,
           workingMinutes,
           workingHours,
           status: 'Present',
@@ -914,14 +1016,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           tx.update(empRef, {
             todayStatus: 'Present',
             todayDate: ist.dateStr,
-            todayCheckIn: reqData.requestedCheckIn || '09:00 AM',
-            todayCheckOut: reqData.requestedCheckOut || '05:30 PM',
+            todayCheckIn: finalCheckIn,
+            todayCheckOut: finalCheckOut,
             updatedAt: reviewedAt,
           });
         }
 
-        beforeAudit = { status: reqData.status, attendanceStatus: existingAtt.status || null };
-        afterAudit = { status: decision, attendanceStatus: 'Present', date: regDate };
+        beforeAudit = {
+          status: reqData.status,
+          attendanceStatus: existingAtt.status || null,
+          checkIn: existingCheckIn || null,
+          checkOut: existingCheckOut || null,
+        };
+        afterAudit = {
+          status: decision,
+          attendanceStatus: 'Present',
+          date: regDate,
+          checkIn: finalCheckIn,
+          checkOut: finalCheckOut,
+        };
       }
 
       tx.update(reqRef, {
