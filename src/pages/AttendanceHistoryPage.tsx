@@ -16,35 +16,71 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { useAttendance } from '../context/AttendanceContext';
-import { AttendanceStatus, DailyAttendanceRecord } from '../types';
+import { useAuth } from '../context/AuthContext';
+import { AttendanceStatus } from '../types';
 import { RegularizationModal } from '../components/attendance/RegularizationModal';
+import { getIstDateString, normalizeToIsoDateString } from '../utils/dateUtils';
+import { MONTH_NAMES, downloadFileBlob } from '../utils/monthlyAttendanceReport';
+import { sanitizeCsvCell } from '../utils/xlsxBuilder';
+import { PageHeader } from '../components/ui';
 
 export const AttendanceHistoryPage: React.FC = () => {
+  const { user } = useAuth();
   const { attendanceHistory, addNotification } = useAttendance();
   const [isRegModalOpen, setIsRegModalOpen] = useState(false);
 
   // Filter states
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
-  const [dateFilter, setDateFilter] = useState('All Months');
+  const [dateFilter, setDateFilter] = useState('All');
 
   // Pagination states
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 8;
 
-  // Filtered dataset
+  const empIdLower = (user?.employeeId || '').trim().toLowerCase();
+  const myHistory = useMemo(
+    () =>
+      attendanceHistory.filter(
+        (item) => !empIdLower || (item.employeeId && item.employeeId.trim().toLowerCase() === empIdLower)
+      ),
+    [attendanceHistory, empIdLower]
+  );
+
+  const monthOptions = useMemo(() => {
+    const keys = new Set<string>();
+    keys.add(getIstDateString().slice(0, 7));
+    myHistory.forEach((item) => {
+      const iso = normalizeToIsoDateString(item.date);
+      if (iso.length >= 7) keys.add(iso.slice(0, 7));
+    });
+    return Array.from(keys)
+      .sort()
+      .reverse()
+      .map((ym) => {
+        const [yStr, mStr] = ym.split('-');
+        const mLabel = MONTH_NAMES[Number(mStr) - 1] || mStr;
+        return { value: ym, label: `${mLabel} ${yStr}` };
+      });
+  }, [myHistory]);
+
+  // Filtered dataset (search + status + selected month)
   const filteredData = useMemo(() => {
-    return attendanceHistory.filter((item) => {
+    return myHistory.filter((item) => {
+      const normDate = normalizeToIsoDateString(item.date);
+      const q = searchTerm.toLowerCase().trim();
       const matchSearch =
-        item.date.includes(searchTerm) ||
-        item.dayName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        (item.note && item.note.toLowerCase().includes(searchTerm.toLowerCase()));
+        !q ||
+        item.date.includes(q) ||
+        item.dayName.toLowerCase().includes(q) ||
+        (item.note && item.note.toLowerCase().includes(q));
 
       const matchStatus = statusFilter === 'All' ? true : item.status === statusFilter;
+      const matchDate = dateFilter === 'All' ? true : normDate.startsWith(dateFilter);
 
-      return matchSearch && matchStatus;
+      return matchSearch && matchStatus && matchDate;
     });
-  }, [attendanceHistory, searchTerm, statusFilter]);
+  }, [myHistory, searchTerm, statusFilter, dateFilter]);
 
   // Paginated dataset
   const totalPages = Math.ceil(filteredData.length / itemsPerPage) || 1;
@@ -54,9 +90,35 @@ export const AttendanceHistoryPage: React.FC = () => {
   }, [filteredData, currentPage]);
 
   const handleExport = () => {
+    if (filteredData.length === 0) {
+      addNotification('Export Skipped', 'No attendance records match the selected filters.', 'system');
+      return;
+    }
+    const headers = ['Employee ID', 'Date', 'Day', 'Check In', 'Check Out', 'Working Hours', 'Status', 'Location', 'Notes'];
+    const lines = [headers.map(sanitizeCsvCell).join(',')];
+    for (const row of filteredData) {
+      lines.push(
+        [
+          row.employeeId || user?.employeeId || '-',
+          row.date,
+          row.dayName,
+          row.checkIn || '-',
+          row.checkOut || '-',
+          row.workingHours || '-',
+          row.status,
+          row.location || '-',
+          row.note || '-',
+        ]
+          .map(sanitizeCsvCell)
+          .join(',')
+      );
+    }
+    const csvContent = '\uFEFF' + lines.join('\r\n');
+    const filename = `Attendance_History_${user?.employeeId || 'Staff'}_${getIstDateString()}.csv`;
+    downloadFileBlob(csvContent, filename, 'text/csv;charset=utf-8;');
     addNotification(
-      'Export Initiated',
-      `Exported ${filteredData.length} attendance records to CSV/Excel format.`,
+      'Export Complete',
+      `Downloaded ${filteredData.length} attendance record(s) to CSV.`,
       'system'
     );
   };
@@ -104,48 +166,60 @@ export const AttendanceHistoryPage: React.FC = () => {
             Weekend
           </span>
         );
+      case 'Weekly Off – Pending Approval':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 border border-amber-300">
+            Weekly Off – Pending Approval
+          </span>
+        );
+      case 'Weekly Off – Approved':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-teal-50 text-teal-800 border border-teal-200">
+            Weekly Off – Approved
+          </span>
+        );
+      case 'Weekly Off – Rejected':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 text-rose-800 border border-rose-200">
+            Weekly Off – Rejected
+          </span>
+        );
       default:
         return <span>{status}</span>;
     }
   };
 
   return (
-    <div className="space-y-6 animate-fade-in pb-12">
+    <div className="space-y-5 animate-fade-in pb-12">
       {/* Header with Title and Export Button */}
-      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <span className="text-xs font-bold uppercase tracking-wider text-[#3D78C5] bg-[#EAF2FB] px-2.5 py-0.5 rounded-full">
-            Logs & Records
-          </span>
-          <h2 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight mt-1.5">
-            Attendance History
-          </h2>
-          <p className="text-xs sm:text-sm text-[#667085] mt-1">
-            Complete audited logs with biometric timestamps, daily duration, and statuses.
-          </p>
-        </div>
+      <PageHeader
+        title="Attendance History"
+        subtitle="Complete audited logs with punch timestamps, daily working duration, and verified attendance statuses."
+        actions={
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setIsRegModalOpen(true)}
+              className="min-h-[44px] px-4 py-2 rounded-[8px] font-semibold text-xs text-[#0F172A] bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] transition-colors inline-flex items-center justify-center gap-1.5"
+            >
+              <Plus className="w-4 h-4 text-[#0F2D52]" />
+              <span>Apply Regularization</span>
+            </button>
 
-        <div className="flex items-center gap-2.5 flex-wrap self-start sm:self-auto">
-          <button
-            onClick={() => setIsRegModalOpen(true)}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] transition-colors flex items-center justify-center gap-1.5 shadow-soft-xs"
-          >
-            <Plus className="w-4 h-4 text-[#3D78C5]" />
-            <span>Apply Regularization</span>
-          </button>
-
-          <button
-            onClick={handleExport}
-            className="px-4 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#194d82] shadow-soft-xs transition-colors flex items-center justify-center gap-2"
-          >
-            <Download className="w-4 h-4 text-[#F5C542]" />
-            <span>Export History (CSV)</span>
-          </button>
-        </div>
-      </div>
+            <button
+              type="button"
+              onClick={handleExport}
+              className="min-h-[44px] px-4 py-2 rounded-[8px] font-semibold text-xs text-white bg-[#0F2D52] hover:bg-[#163F73] transition-colors inline-flex items-center justify-center gap-2"
+            >
+              <Download className="w-4 h-4" />
+              <span>Export History (CSV)</span>
+            </button>
+          </div>
+        }
+      />
 
       {/* Filter and Search Bar */}
-      <div className="bg-white rounded-3xl p-5 border border-[#E4EAF1] shadow-soft-xs space-y-4">
+      <div className="bg-white rounded-[12px] p-4 border border-[#E2E8F0] space-y-4">
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
           {/* Search */}
           <div className="sm:col-span-6 relative">
@@ -174,6 +248,8 @@ export const AttendanceHistoryPage: React.FC = () => {
             >
               <option value="All">All Statuses</option>
               <option value="Present">Present</option>
+              <option value="Half Day Leave">Half Day Leave</option>
+              <option value="Half Day">Half Day</option>
               <option value="Late">Late</option>
               <option value="Absent">Absent</option>
               <option value="Leave">Leave</option>
@@ -186,12 +262,18 @@ export const AttendanceHistoryPage: React.FC = () => {
           <div className="sm:col-span-3">
             <select
               value={dateFilter}
-              onChange={(e) => setDateFilter(e.target.value)}
+              onChange={(e) => {
+                setDateFilter(e.target.value);
+                setCurrentPage(1);
+              }}
               className="w-full px-3 py-2.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium text-[#172033] focus:outline-none focus:border-[#3D78C5]"
             >
-              <option value="All Months">November 2026 (Current)</option>
-              <option value="Oct 2026">October 2026</option>
-              <option value="Sep 2026">September 2026</option>
+              <option value="All">All Months</option>
+              {monthOptions.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                </option>
+              ))}
             </select>
           </div>
         </div>
@@ -200,11 +282,13 @@ export const AttendanceHistoryPage: React.FC = () => {
           <span>
             Showing <span className="font-bold text-[#172033]">{filteredData.length}</span> recorded logs
           </span>
-          {(searchTerm || statusFilter !== 'All') && (
+          {(searchTerm || statusFilter !== 'All' || dateFilter !== 'All') && (
             <button
               onClick={() => {
                 setSearchTerm('');
                 setStatusFilter('All');
+                setDateFilter('All');
+                setCurrentPage(1);
               }}
               className="text-[#3D78C5] font-semibold hover:underline"
             >

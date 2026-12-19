@@ -7,19 +7,29 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "emulator:start": "node scripts/emulator-dev.mjs start",
+    "emulator:stop": "node scripts/emulator-dev.mjs stop",
+    "emulator:status": "node scripts/emulator-dev.mjs status",
+    "emulator:export": "node scripts/emulator-dev.mjs export",
+    "emulator:restart": "node scripts/emulator-dev.mjs safe-restart",
+    "preview:start": "node scripts/emulator-dev.mjs preview:start",
+    "preview:stop": "node scripts/emulator-dev.mjs preview:stop",
+    "preview:restart": "node scripts/emulator-dev.mjs preview:restart"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.119.0",
     "firebase": "^13.3.0",
+    "firebase-admin": "^14.6.0",
     "lucide-react": "^1.53.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8"
   },
   "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
     "@types/node": "^24.13.3",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.7",
+    "@vercel/node": "^40.0.0",
     "@vitejs/plugin-react": "^6.1.1",
     "autoprefixer": "^10.6.1",
     "oxlint": "^1.81.0",

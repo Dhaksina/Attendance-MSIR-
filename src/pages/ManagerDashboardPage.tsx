@@ -27,7 +27,9 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { PageHeader, StatCard, StateBanner, UserAvatar } from '../components/ui';
 import { useAttendance } from '../context/AttendanceContext';
+import { useClaims } from '../context/ClaimsContext';
 import { PageId, LeaveRequest, RegularizationRequest, EmployeeDirectoryItem } from '../types';
 import {
   isEmployeeAssignedToManager,
@@ -35,7 +37,33 @@ import {
   validateManagerApprovalPermission,
 } from '../utils/managerScope';
 import { EmployeeLocationModal } from '../components/attendance/EmployeeLocationModal';
+import { EmployeeMonthlyCalendarView } from '../components/attendance/EmployeeMonthlyCalendarView';
 import { AttendanceCard } from '../components/attendance/AttendanceCard';
+import { computeEmployeeMonthCalendar } from '../utils/employeeCalendarData';
+import { DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
+import {
+  DEFAULT_WEEKLY_OFF_DAYS,
+  formatIstDisplayDate,
+  getCompanyDateString,
+  getIstDateString,
+  getIstNow,
+  getWeekdayFromIso,
+  IST_TIMEZONE,
+  normalizeToIsoDateString,
+} from '../utils/dateUtils';
+import {
+  getCompOffCreditPaidPaise,
+  getPendingSundayAttendanceApprovals,
+  SundayAttendanceCandidate,
+} from '../utils/compOffHelpers';
+import { formatPaiseAsINR } from '../utils/moneyEngine';
+
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+function getDayLabelFromIso(iso?: string): string {
+  if (!iso) return 'Weekly Off';
+  const dow = getWeekdayFromIso(iso);
+  return dow >= 0 ? WEEKDAY_NAMES[dow] : 'Weekly Off';
+}
 
 interface ManagerDashboardPageProps {
   onNavigate?: (page: PageId) => void;
@@ -46,34 +74,50 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   const { user } = useAuth();
   const {
     employees,
+    attendanceHistory,
     leaveRequests,
     regularizationRequests,
+    attendanceCalendarPolicy,
+    getEmployeeTodayStatus,
+    compOffCredits,
     approveLeave,
     rejectLeave,
     approveRegularization,
     rejectRegularization,
+    awardSundayCompOff,
+    rejectSundayCompOff,
     getEmployeeLeaveBalances,
   } = useAttendance();
+  const { claimsEnabled, claims } = useClaims();
 
-  // Active Manager Name (defaults to current logged-in user name, e.g. "Vikram Anand")
-  const currentManagerName = user?.name || 'Vikram Anand';
+  // Active Manager ID (immutable)
+  const currentManagerId = user?.employeeId || '';
+  const currentManagerName = user?.name || 'Manager';
+  const companyTz = attendanceCalendarPolicy?.timezone || IST_TIMEZONE;
+  const todayDisplayDate = formatIstDisplayDate(getCompanyDateString(companyTz));
 
   // Navigation tab within Manager Dashboard
   const [activeTab, setActiveTab] = useState<'overview' | 'approvals' | 'attendance'>(initialTab || 'overview');
+  const didAutoSelectTabRef = React.useRef(Boolean(initialTab));
 
   React.useEffect(() => {
     if (initialTab) {
+      didAutoSelectTabRef.current = true;
       setActiveTab(initialTab);
     }
   }, [initialTab]);
 
   // Filter states for requests
-  const [requestTypeFilter, setRequestTypeFilter] = useState<'All' | 'Leave' | 'Permission' | 'Regularization'>('All');
+  const [requestTypeFilter, setRequestTypeFilter] = useState<
+    'All' | 'Leave' | 'Permission' | 'Regularization' | 'Sunday Work'
+  >('All');
   const [statusFilter, setStatusFilter] = useState<'All' | 'Pending' | 'Approved' | 'Rejected'>('Pending');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Modals state
+  // Modals & Team Calendar Drilldown state
   const [inspectingLocationEmp, setInspectingLocationEmp] = useState<EmployeeDirectoryItem | null>(null);
+  const [selectedCalendarEmployee, setSelectedCalendarEmployee] = useState<EmployeeDirectoryItem | null>(null);
+  const [teamSearchQuery, setTeamSearchQuery] = useState('');
   const [viewingDetailItem, setViewingDetailItem] = useState<{
     type: 'leave' | 'regularization';
     data: any;
@@ -82,15 +126,65 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   // Approval action confirmation modal state
   const [actionModal, setActionModal] = useState<{
     action: 'approve' | 'reject';
-    type: 'leave' | 'regularization';
+    type: 'leave' | 'regularization' | 'sunday';
     item: any;
   } | null>(null);
   const [actionRemarks, setActionRemarks] = useState('');
+  const [actionModalError, setActionModalError] = useState<string | null>(null);
+  const [isSubmittingAction, setIsSubmittingAction] = useState(false);
+  const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
 
-  // 1. Filter employees strictly assigned to this manager (Requirement 1 & 5)
+  // 1. Filter employees strictly assigned to this manager (by immutable managerEmployeeId)
   const assignedEmployees = useMemo(() => {
-    return getAssignedEmployeesForManager(employees, currentManagerName);
-  }, [employees, currentManagerName]);
+    return getAssignedEmployeesForManager(employees, currentManagerId);
+  }, [employees, currentManagerId]);
+
+  const [currentDate] = useState(() => getIstNow());
+  const getTodayStatusForEmp = (e: EmployeeDirectoryItem) =>
+    getEmployeeTodayStatus(e).status;
+
+  // Quick current-month attendance counts per assigned employee
+  const empMonthCountsMap = useMemo(() => {
+    const y = currentDate.getFullYear();
+    const m = currentDate.getMonth();
+    const map: Record<
+      string,
+      { presentDays: number; workedOffDays: number; absentDays: number; halfDayLeaves: number; totalWorkingDays: number }
+    > = {};
+    assignedEmployees.forEach((emp) => {
+      const res = computeEmployeeMonthCalendar(
+        emp,
+        y,
+        m,
+        attendanceHistory,
+        leaveRequests,
+        regularizationRequests,
+        currentDate,
+        attendanceCalendarPolicy,
+        compOffCredits
+      );
+      map[emp.employeeId] = {
+        presentDays: res.presentDays,
+        workedOffDays: res.workedOffDays,
+        absentDays: res.absentDays,
+        halfDayLeaves: res.halfDayLeaves,
+        totalWorkingDays: res.totalWorkingDays,
+      };
+    });
+    return map;
+  }, [assignedEmployees, attendanceHistory, leaveRequests, regularizationRequests, currentDate, attendanceCalendarPolicy, compOffCredits]);
+
+  const filteredAssignedEmployees = useMemo(() => {
+    const q = teamSearchQuery.trim().toLowerCase();
+    if (!q) return assignedEmployees;
+    return assignedEmployees.filter(
+      (e) =>
+        e.fullName.toLowerCase().includes(q) ||
+        e.employeeId.toLowerCase().includes(q) ||
+        e.designation.toLowerCase().includes(q) ||
+        e.department.toLowerCase().includes(q)
+    );
+  }, [assignedEmployees, teamSearchQuery]);
 
   const assignedEmployeeIds = useMemo(() => {
     return new Set(assignedEmployees.map((e) => e.employeeId.toLowerCase()));
@@ -111,11 +205,19 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
     });
   }, [regularizationRequests, assignedEmployeeIds]);
 
-  // 3. Calculate 7 Summary Card Metrics (Requirement 1)
+  // 3. Calculate Summary Card Metrics using verified IST todayDate
   const totalAssignedCount = assignedEmployees.length;
-  const presentTodayCount = assignedEmployees.filter((e) => e.todayStatus === 'Present').length;
-  const absentTodayCount = assignedEmployees.filter((e) => e.todayStatus === 'Absent').length;
-  const lateArrivalsCount = assignedEmployees.filter((e) => e.todayStatus === 'Late').length;
+  const presentTodayCount = assignedEmployees.filter((e) => {
+    const st = getTodayStatusForEmp(e);
+    return st === 'Present' || st === 'Half Day';
+  }).length;
+  const absentTodayCount = assignedEmployees.filter((e) => getTodayStatusForEmp(e) === 'Absent').length;
+  const unmarkedTodayCount = assignedEmployees.filter((e) => getTodayStatusForEmp(e) === 'Not Marked').length;
+  const absentOrUnmarkedCount = absentTodayCount + unmarkedTodayCount;
+  const lateArrivalsCount = assignedEmployees.filter((e) => {
+    const st = getTodayStatusForEmp(e);
+    return st === 'Half Day';
+  }).length;
 
   const pendingLeaves = assignedLeaveRequests.filter(
     (l) => l.status === 'Pending' && l.category !== 'Permission' && !l.leaveType.toLowerCase().includes('permission')
@@ -128,7 +230,115 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   const pendingLeavesCount = pendingLeaves.length;
   const pendingPermissionsCount = pendingPermissions.length;
   const pendingRegularizationsCount = pendingRegularizations.length;
-  const totalPendingActionCount = pendingLeavesCount + pendingPermissionsCount + pendingRegularizationsCount;
+
+  const employeeMetaById = useMemo(() => {
+    return new Map(
+      employees.map((e) => [
+        e.employeeId.toLowerCase(),
+        { joiningDate: e.joiningDate, relievingDate: e.relievingDate, status: e.status },
+      ])
+    );
+  }, [employees]);
+
+  const pendingSundayApprovals = useMemo(() => {
+    return getPendingSundayAttendanceApprovals({
+      attendanceHistory,
+      compOffCredits,
+      allowedEmployeeIds: assignedEmployeeIds,
+      excludeEmployeeId: currentManagerId,
+      weeklyOffDays: attendanceCalendarPolicy?.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS,
+      holidays: attendanceCalendarPolicy?.holidays ?? DEFAULT_COMPANY_HOLIDAYS,
+      employeeById: employeeMetaById,
+    });
+  }, [
+    attendanceHistory,
+    compOffCredits,
+    assignedEmployeeIds,
+    currentManagerId,
+    attendanceCalendarPolicy,
+    employeeMetaById,
+  ]);
+
+  const sundayApprovalHistory = useMemo(() => {
+    const mgrLower = currentManagerId.toLowerCase();
+    return compOffCredits
+      .filter((c) => {
+        if (!c.employeeId) return false;
+        const empLower = c.employeeId.trim().toLowerCase();
+        if (mgrLower && empLower === mgrLower) return false;
+        return assignedEmployeeIds.has(empLower);
+      })
+      .sort((a, b) => (b.earnedDate || '').localeCompare(a.earnedDate || ''));
+  }, [compOffCredits, assignedEmployeeIds, currentManagerId]);
+
+  const filteredPendingSundays = useMemo(() => {
+    if (requestTypeFilter !== 'All' && requestTypeFilter !== 'Sunday Work') return [];
+    if (statusFilter !== 'All' && statusFilter !== 'Pending') return [];
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return pendingSundayApprovals;
+    return pendingSundayApprovals.filter(
+      (s) =>
+        s.employeeName.toLowerCase().includes(q) ||
+        s.employeeId.toLowerCase().includes(q) ||
+        s.date.includes(q)
+    );
+  }, [pendingSundayApprovals, requestTypeFilter, statusFilter, searchQuery]);
+
+  const filteredSundayHistory = useMemo(() => {
+    if (requestTypeFilter !== 'All' && requestTypeFilter !== 'Sunday Work') return [];
+    const q = searchQuery.trim().toLowerCase();
+    return sundayApprovalHistory.filter((c) => {
+      if (statusFilter === 'Pending') return true; // Keep audit/history visible right below Pending Sunday queue
+      if (statusFilter === 'Approved' && c.status === 'Rejected') return false;
+      if (statusFilter === 'Rejected' && c.status !== 'Rejected') return false;
+      if (!q) return true;
+      return (
+        (c.employeeName || '').toLowerCase().includes(q) ||
+        c.employeeId.toLowerCase().includes(q) ||
+        (c.earnedDate || '').includes(q)
+      );
+    });
+  }, [sundayApprovalHistory, requestTypeFilter, statusFilter, searchQuery]);
+
+  const pendingSundaysCount = pendingSundayApprovals.length;
+  const pendingClaimsCount = useMemo(() => {
+    if (!claimsEnabled) return 0;
+    return claims.filter(
+      (c) =>
+        c.status === 'Submitted' &&
+        c.employeeId &&
+        assignedEmployeeIds.has(c.employeeId.toLowerCase())
+    ).length;
+  }, [claimsEnabled, claims, assignedEmployeeIds]);
+  const totalPendingActionCount =
+    pendingLeavesCount + pendingPermissionsCount + pendingRegularizationsCount + pendingSundaysCount;
+  const totalPendingWithClaims = totalPendingActionCount + pendingClaimsCount;
+
+  // Smart default: if pending approvals exist and no explicit initialTab was requested, open Approvals first
+  React.useEffect(() => {
+    if (didAutoSelectTabRef.current) return;
+    if (totalPendingActionCount > 0) {
+      didAutoSelectTabRef.current = true;
+      setActiveTab('approvals');
+    }
+  }, [totalPendingActionCount]);
+
+  const pendingBreakdownText = useMemo(() => {
+    const parts: string[] = [];
+    if (pendingLeavesCount > 0) parts.push(`${pendingLeavesCount} Leave`);
+    if (pendingPermissionsCount > 0) parts.push(`${pendingPermissionsCount} Perm`);
+    if (pendingRegularizationsCount > 0) parts.push(`${pendingRegularizationsCount} Reg`);
+    if (pendingSundaysCount > 0) parts.push(`${pendingSundaysCount} Comp-Off`);
+    if (claimsEnabled && pendingClaimsCount > 0) parts.push(`${pendingClaimsCount} Claims`);
+    return parts.length > 0 ? parts.join(' · ') : 'All caught up';
+  }, [
+    pendingLeavesCount,
+    pendingPermissionsCount,
+    pendingRegularizationsCount,
+    pendingSundaysCount,
+    claimsEnabled,
+    pendingClaimsCount,
+  ]);
 
   // Unified Request Processing List
   const unifiedRequests = useMemo(() => {
@@ -245,15 +455,21 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
       return;
     }
 
+    const isSunday = item.sourceType === 'sunday';
     const defaultRemark =
       action === 'approve'
-        ? item.isPermission
+        ? isSunday
+          ? `Weekly-off attendance verified (${item.requestDatePeriod}). 1 Comp Off credit awarded by ${currentManagerName}.`
+          : item.isPermission
           ? `Approved by Reporting Manager ${currentManagerName} (${item.permissionTime || 'Permission'}).`
           : item.sourceType === 'leave'
           ? `Leave Approved by Reporting Manager ${currentManagerName}. Deducted from employee quota.`
           : `Attendance regularized to Present by Reporting Manager ${currentManagerName}.`
+        : isSunday
+        ? ''
         : `Request denied by Reporting Manager ${currentManagerName}.`;
 
+    setActionModalError(null);
     setActionModal({
       action,
       type: item.sourceType,
@@ -262,232 +478,248 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
     setActionRemarks(defaultRemark);
   };
 
+  const handleOpenSundayActionModal = (
+    action: 'approve' | 'reject',
+    cand: SundayAttendanceCandidate
+  ) => {
+    handleOpenActionModal(action, {
+      id: cand.key,
+      sourceType: 'sunday',
+      employeeId: cand.employeeId,
+      employeeName: cand.employeeName,
+      date: cand.date,
+      avatarUrl: employees.find((e) => e.employeeId === cand.employeeId)?.avatarUrl,
+      requestTypeLabel: 'Weekly-Off Attendance → Comp Off (1 Credit)',
+      requestDatePeriod: `${cand.dayName || getDayLabelFromIso(cand.date)} ${cand.date}`,
+      submissionDate: `${cand.checkIn} - ${cand.checkOut || 'Open'} (${cand.workingHours})`,
+      reason: `Worked ${cand.dayName || getDayLabelFromIso(cand.date)} punch (${cand.checkIn} to ${cand.checkOut || 'Open'} • ${cand.workingHours})`,
+    });
+  };
+
   // Submit approval/rejection with database/context update, audit tracking, employee notification (Requirement 3)
-  const handleConfirmAction = () => {
+  const handleConfirmAction = async () => {
     if (!actionModal) return;
     const { action, type, item } = actionModal;
     const reviewerTitle = `${currentManagerName} (Reporting Manager)`;
-    const finalRemarks = actionRemarks.trim() || `${action === 'approve' ? 'Approved' : 'Rejected'} by Reporting Manager`;
+    const trimmedRemarks = actionRemarks.trim();
 
-    if (type === 'leave') {
-      if (action === 'approve') {
-        approveLeave(item.id, finalRemarks, reviewerTitle);
-      } else {
-        rejectLeave(item.id, finalRemarks, reviewerTitle);
-      }
-    } else {
-      if (action === 'approve') {
-        approveRegularization(item.id, finalRemarks, reviewerTitle);
-      } else {
-        rejectRegularization(item.id, finalRemarks, reviewerTitle);
-      }
+    if (type === 'sunday' && action === 'reject' && trimmedRemarks.length < 3) {
+      setActionModalError('Rejection reason is required (minimum 3 characters).');
+      return;
     }
 
-    setActionModal(null);
-    setActionRemarks('');
+    const finalRemarks =
+      trimmedRemarks || `${action === 'approve' ? 'Approved' : 'Rejected'} by Reporting Manager`;
+
+    setActionModalError(null);
+    setIsSubmittingAction(true);
+    try {
+      if (type === 'sunday') {
+        if (action === 'approve') {
+          await awardSundayCompOff(item.employeeId, item.date);
+          setFeedbackBanner(
+            `Approved ${getDayLabelFromIso(item.date)} attendance for ${item.employeeName} (${item.date}) and awarded 1 Comp Off credit.`
+          );
+        } else {
+          await rejectSundayCompOff(item.employeeId, item.date, trimmedRemarks);
+          setFeedbackBanner(
+            `Rejected ${getDayLabelFromIso(item.date)} attendance Comp Off request for ${item.employeeName} (${item.date}).`
+          );
+        }
+      } else if (type === 'leave') {
+        if (action === 'approve') {
+          await approveLeave(item.id, finalRemarks, reviewerTitle);
+        } else {
+          await rejectLeave(item.id, finalRemarks, reviewerTitle);
+        }
+        setFeedbackBanner(
+          `${item.employeeName}'s ${type} request was ${action === 'approve' ? 'approved' : 'rejected'}.`
+        );
+      } else {
+        if (action === 'approve') {
+          await approveRegularization(item.id, finalRemarks, reviewerTitle);
+        } else {
+          await rejectRegularization(item.id, finalRemarks, reviewerTitle);
+        }
+        setFeedbackBanner(
+          `${item.employeeName}'s ${type} request was ${action === 'approve' ? 'approved' : 'rejected'}.`
+        );
+      }
+      setActionModal(null);
+      setActionRemarks('');
+    } catch (err: any) {
+      setActionModalError(err?.message || 'Unable to process approval decision.');
+    } finally {
+      setIsSubmittingAction(false);
+    }
   };
 
   return (
-    <div className="space-y-6 sm:space-y-8 animate-fade-in pb-16">
-      {/* 1. Header & Manager Role Identity */}
-      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-white bg-[#123B66] px-2.5 py-0.5 rounded-full flex items-center gap-1">
-              <Shield className="w-3.5 h-3.5 text-[#F5C542]" />
-              Reporting Manager Portal
-            </span>
-            <span className="text-xs font-bold text-[#3D78C5] bg-[#EAF2FB] px-2.5 py-0.5 rounded-full border border-[#3D78C5]/20">
-              Department Oversight
-            </span>
-          </div>
-          <h1 className="text-2xl sm:text-3xl font-black text-[#172033] tracking-tight mt-1.5 flex items-center gap-2">
-            <span>Welcome, {currentManagerName}</span>
-          </h1>
-          <p className="text-xs sm:text-sm text-[#667085] mt-1 max-w-2xl">
-            Monitor real-time attendance, review time-off applications, and process regularization claims for your{' '}
-            <strong className="text-[#123B66] font-bold">{totalAssignedCount} assigned team members</strong>.
-          </p>
-        </div>
+    <div className="space-y-5 animate-fade-in pb-16">
+      {feedbackBanner && (
+        <StateBanner
+          variant="success"
+          message={feedbackBanner}
+          onDismiss={() => setFeedbackBanner(null)}
+        />
+      )}
 
-        {/* Manager Action Strip */}
+      {/* 1. Compact Enterprise PageHeader */}
+      <PageHeader
+        title="Manager Overview"
+        subtitle={`${todayDisplayDate} · ${currentManagerName} · ${totalAssignedCount} assigned team member${
+          totalAssignedCount === 1 ? '' : 's'
+        }`}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                didAutoSelectTabRef.current = true;
+                setActiveTab('approvals');
+              }}
+              className="min-h-[44px] px-4 py-2 rounded-[8px] bg-[#0F2D52] hover:bg-[#163F73] text-white text-xs font-semibold inline-flex items-center gap-2 transition-colors"
+            >
+              <FileCheck2 className="w-4 h-4" />
+              <span>Approvals Hub</span>
+              {totalPendingActionCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-[#EF4444] text-white font-bold tabular-nums">
+                  {totalPendingActionCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                didAutoSelectTabRef.current = true;
+                setSelectedCalendarEmployee(null);
+                setActiveTab('attendance');
+              }}
+              className="min-h-[44px] px-3.5 py-2 rounded-[8px] border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] text-[#0F172A] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Calendar className="w-4 h-4 text-[#0F2D52]" />
+              <span>Team Attendance</span>
+            </button>
+            {claimsEnabled && onNavigate && (
+              <button
+                type="button"
+                onClick={() => onNavigate('claims')}
+                className="min-h-[44px] px-3.5 py-2 rounded-[8px] border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] text-[#0F172A] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+              >
+                <span>Team Claims</span>
+                {pendingClaimsCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-[#1D4ED8] text-white font-bold tabular-nums">
+                    {pendingClaimsCount}
+                  </span>
+                )}
+              </button>
+            )}
+          </div>
+        }
+      />
+
+      {/* 2. Compact Personal Attendance Punch Bar (~72-100px desktop height) */}
+      <AttendanceCard variant="compact" />
+
+      {/* 3. Four Balanced KPI Cards (2-col mobile/tablet, 4-col desktop) */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <StatCard
+          label="Assigned Team"
+          value={totalAssignedCount}
+          meta="Direct reports"
+          icon={<Users className="w-4 h-4" />}
+          tone="info"
+        />
+        <StatCard
+          label="Present Today"
+          value={presentTodayCount}
+          meta={lateArrivalsCount > 0 ? `${lateArrivalsCount} half-day / late` : 'Active on shift'}
+          icon={<CheckCircle2 className="w-4 h-4" />}
+          tone="success"
+        />
+        <StatCard
+          label="Absent / Unmarked"
+          value={absentOrUnmarkedCount}
+          meta={`${absentTodayCount} absent · ${unmarkedTodayCount} unmarked`}
+          icon={<XCircle className="w-4 h-4" />}
+          tone={absentTodayCount > 0 ? 'danger' : unmarkedTodayCount > 0 ? 'warning' : 'neutral'}
+        />
+        <StatCard
+          label="Pending Approvals"
+          value={totalPendingWithClaims}
+          meta={pendingBreakdownText}
+          icon={<FileCheck2 className="w-4 h-4" />}
+          tone={totalPendingWithClaims > 0 ? 'warning' : 'neutral'}
+        />
+      </div>
+
+      {/* 4. Primary Workspace Tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-3">
         <div className="flex flex-wrap items-center gap-2">
           <button
-            onClick={() => setActiveTab('approvals')}
-            className={`px-4 py-2 rounded-2xl text-xs font-bold flex items-center gap-2 shadow-soft-xs transition-colors ${
+            type="button"
+            onClick={() => {
+              didAutoSelectTabRef.current = true;
+              setActiveTab('approvals');
+            }}
+            className={`min-h-[44px] px-4 py-2 rounded-[8px] text-xs font-semibold transition-colors inline-flex items-center gap-2 ${
               activeTab === 'approvals'
-                ? 'bg-[#123B66] text-white'
-                : 'bg-[#F8FAFC] text-[#123B66] hover:bg-[#EAF2FB] border border-[#E4EAF1]'
+                ? 'bg-[#0F2D52] text-white'
+                : 'bg-white border border-[#E2E8F0] text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
             }`}
           >
-            <FileCheck2 className="w-4 h-4 text-[#3D78C5]" />
-            <span>Approvals Hub</span>
+            <FileCheck2 className="w-4 h-4" />
+            <span>Pending Approvals</span>
             {totalPendingActionCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-[#EF4444] text-white font-black animate-pulse">
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums bg-[#EF4444] text-white">
                 {totalPendingActionCount}
               </span>
             )}
           </button>
 
-          {onNavigate && (
-            <button
-              onClick={() => onNavigate('attendance')}
-              className="px-3.5 py-2 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] hover:bg-[#EAF2FB] text-xs font-bold text-[#123B66] flex items-center gap-1.5 transition-colors"
-            >
-              <Clock className="w-4 h-4 text-[#3D78C5]" />
-              <span>Full Attendance View</span>
-            </button>
-          )}
-
-          <div className="px-3 py-2 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs font-medium text-[#172033] flex items-center gap-1.5">
-            <UserCheck className="w-4 h-4 text-[#3D78C5]" />
-            <span>Assigned Team: <strong>{totalAssignedCount} Staff</strong></span>
-          </div>
-        </div>
-      </div>
-
-      {/* 2. Manager Self Attendance Punch Card (Requirement: Manager will also put attendance) */}
-      <div className="space-y-2">
-        <div className="flex items-center justify-between px-1">
-          <div className="flex items-center gap-2">
-            <Clock className="w-4 h-4 text-[#3D78C5]" />
-            <h3 className="text-xs font-extrabold text-[#172033] uppercase tracking-wider">
-              My Manager Attendance & Daily Shift Punch
-            </h3>
-            <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-              Self Service
-            </span>
-          </div>
-          {onNavigate && (
-            <button
-              onClick={() => onNavigate('attendance')}
-              className="text-xs font-bold text-[#3D78C5] hover:underline flex items-center gap-1"
-            >
-              Detailed Attendance & History
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-        <AttendanceCard />
-      </div>
-
-      {/* 3. Seven Summary Cards (Requirement 1) */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
-        {/* Card 1: Total Assigned */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-[#3D78C5] transition-all">
-          <div className="flex items-center justify-between text-[#667085]">
-            <span className="text-[10px] uppercase font-bold tracking-wider">Assigned Team</span>
-            <Users className="w-4 h-4 text-[#3D78C5]" />
-          </div>
-          <p className="text-2xl font-black text-[#172033] mt-2 font-mono">{totalAssignedCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">Direct Reports</span>
-        </div>
-
-        {/* Card 2: Present Today */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-emerald-400 transition-all">
-          <div className="flex items-center justify-between text-emerald-600">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#667085]">Present Today</span>
-            <CheckCircle2 className="w-4 h-4" />
-          </div>
-          <p className="text-2xl font-black text-emerald-600 mt-2 font-mono">{presentTodayCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">Active on Shift</span>
-        </div>
-
-        {/* Card 3: Absent Today */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-red-400 transition-all">
-          <div className="flex items-center justify-between text-red-500">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#667085]">Absent Today</span>
-            <XCircle className="w-4 h-4" />
-          </div>
-          <p className="text-2xl font-black text-red-600 mt-2 font-mono">{absentTodayCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">Unchecked / Absent</span>
-        </div>
-
-        {/* Card 4: Late Arrivals */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-orange-400 transition-all">
-          <div className="flex items-center justify-between text-orange-500">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#667085]">Late Arrivals</span>
-            <Clock className="w-4 h-4" />
-          </div>
-          <p className="text-2xl font-black text-orange-600 mt-2 font-mono">{lateArrivalsCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">Post-Shift Window</span>
-        </div>
-
-        {/* Card 5: Pending Leaves */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-[#3D78C5] transition-all">
-          <div className="flex items-center justify-between text-[#3D78C5]">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#667085]">Pending Leaves</span>
-            <CalendarDays className="w-4 h-4" />
-          </div>
-          <p className="text-2xl font-black text-[#123B66] mt-2 font-mono">{pendingLeavesCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">Time-off Claims</span>
-        </div>
-
-        {/* Card 6: Pending Permissions */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-amber-400 transition-all">
-          <div className="flex items-center justify-between text-amber-600">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#667085]">Permissions</span>
-            <Timer className="w-4 h-4" />
-          </div>
-          <p className="text-2xl font-black text-amber-700 mt-2 font-mono">{pendingPermissionsCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">1-2 Hr Short Exits</span>
-        </div>
-
-        {/* Card 7: Pending Regularizations */}
-        <div className="bg-white rounded-2xl p-4 border border-[#E4EAF1] shadow-soft-xs hover:border-purple-400 transition-all">
-          <div className="flex items-center justify-between text-purple-600">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#667085]">Regularizations</span>
-            <FileCheck2 className="w-4 h-4" />
-          </div>
-          <p className="text-2xl font-black text-purple-700 mt-2 font-mono">{pendingRegularizationsCount}</p>
-          <span className="text-[10px] text-[#667085] mt-0.5 block">Missed / Late Punches</span>
-        </div>
-      </div>
-
-      {/* 3. Navigation View Switcher */}
-      <div className="flex items-center justify-between border-b border-[#E4EAF1] pb-3">
-        <div className="flex items-center gap-2">
           <button
-            onClick={() => setActiveTab('overview')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
+            type="button"
+            onClick={() => {
+              didAutoSelectTabRef.current = true;
+              setActiveTab('attendance');
+            }}
+            className={`min-h-[44px] px-4 py-2 rounded-[8px] text-xs font-semibold transition-colors inline-flex items-center gap-2 ${
+              activeTab === 'attendance'
+                ? 'bg-[#0F2D52] text-white'
+                : 'bg-white border border-[#E2E8F0] text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
+            }`}
+          >
+            <Clock className="w-4 h-4" />
+            <span>Team Attendance</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              didAutoSelectTabRef.current = true;
+              setActiveTab('overview');
+            }}
+            className={`min-h-[44px] px-4 py-2 rounded-[8px] text-xs font-semibold transition-colors inline-flex items-center gap-2 ${
               activeTab === 'overview'
-                ? 'bg-[#123B66] text-white shadow-soft-xs'
-                : 'text-[#667085] hover:bg-[#EAF2FB] hover:text-[#123B66]'
+                ? 'bg-[#0F2D52] text-white'
+                : 'bg-white border border-[#E2E8F0] text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
             }`}
           >
             <Layers className="w-4 h-4" />
-            <span>Dashboard Overview</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('approvals')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
-              activeTab === 'approvals'
-                ? 'bg-[#123B66] text-white shadow-soft-xs'
-                : 'text-[#667085] hover:bg-[#EAF2FB] hover:text-[#123B66]'
-            }`}
-          >
-            <FileCheck2 className="w-4 h-4" />
-            <span>Team Requests & Approvals</span>
-            {totalPendingActionCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-[#EF4444] text-white font-black animate-pulse">
-                {totalPendingActionCount}
-              </span>
-            )}
-          </button>
-
-          <button
-            onClick={() => setActiveTab('attendance')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
-              activeTab === 'attendance'
-                ? 'bg-[#123B66] text-white shadow-soft-xs'
-                : 'text-[#667085] hover:bg-[#EAF2FB] hover:text-[#123B66]'
-            }`}
-          >
-            <Clock className="w-4 h-4" />
-            <span>Attendance Monitoring</span>
+            <span>Team Overview</span>
           </button>
         </div>
+
+        {onNavigate && (
+          <button
+            type="button"
+            onClick={() => onNavigate('reports')}
+            className="min-h-[44px] px-3 py-2 rounded-[8px] text-xs font-semibold text-[#0F2D52] hover:bg-[#F1F5F9] inline-flex items-center gap-1.5 transition-colors"
+          >
+            <span>Team Reports</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        )}
       </div>
 
       {/* VIEW A: OVERVIEW TAB */}
@@ -597,14 +829,17 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                 </thead>
                 <tbody className="divide-y divide-[#E4EAF1]/70">
                   {assignedEmployees.map((emp) => (
-                    <tr key={emp.id} className="hover:bg-[#F8FAFC] transition-colors">
+                    <tr
+                      key={emp.id}
+                      onClick={() => {
+                        setSelectedCalendarEmployee(emp);
+                        setActiveTab('attendance');
+                      }}
+                      className="hover:bg-[#EAF2FB]/45 transition-colors cursor-pointer"
+                    >
                       <td className="py-3 px-3">
                         <div className="flex items-center gap-2.5">
-                          <img
-                            src={emp.avatarUrl}
-                            alt={emp.fullName}
-                            className="w-9 h-9 rounded-xl object-cover border border-[#E4EAF1]"
-                          />
+                          <UserAvatar name={emp.fullName} src={emp.avatarUrl} size="sm" />
                           <div>
                             <span className="font-extrabold text-[#172033] block">{emp.fullName}</span>
                             <span className="text-[10px] text-[#3D78C5] font-mono font-bold">
@@ -617,30 +852,56 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                       <td className="py-3 px-3 text-[#667085]">{emp.designation}</td>
 
                       <td className="py-3 px-3">
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                            emp.todayStatus === 'Present'
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                              : emp.todayStatus === 'Late'
-                              ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                              : 'bg-red-50 text-red-600 border border-red-200'
-                          }`}
-                        >
-                          {emp.todayStatus}
-                        </span>
+                        {(() => {
+                          const effSt = getTodayStatusForEmp(emp);
+                          return (
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                effSt === 'Present'
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : effSt === 'Half Day'
+                                  ? 'bg-orange-50 text-orange-700 border border-orange-200'
+                                  : effSt === 'Leave'
+                                  ? 'bg-yellow-50 text-yellow-800 border border-yellow-200'
+                                  : effSt === 'Absent'
+                                  ? 'bg-red-50 text-red-600 border border-red-200'
+                                  : 'bg-slate-100 text-slate-700 border border-slate-200'
+                              }`}
+                            >
+                              {effSt}
+                            </span>
+                          );
+                        })()}
                       </td>
 
                       <td className="py-3 px-3 font-mono font-bold text-[#172033]">
-                        {emp.todayCheckIn || '--:--'}
+                        {getEmployeeTodayStatus(emp).checkIn || '--:--'}
                       </td>
 
                       <td className="py-3 px-3 text-[#667085]">
-                        <span className="truncate max-w-[150px] block">{emp.todayLocation || 'MSIR HQ Campus'}</span>
+                        <span className="truncate max-w-[150px] block">
+                          {getEmployeeTodayStatus(emp).checkIn && emp.todayLocation ? emp.todayLocation : '-'}
+                        </span>
                       </td>
 
-                      <td className="py-3 px-3 text-right">
+                      <td className="py-3 px-3 text-right whitespace-nowrap space-x-1">
                         <button
-                          onClick={() => setInspectingLocationEmp(emp)}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedCalendarEmployee(emp);
+                            setActiveTab('attendance');
+                          }}
+                          className="px-2.5 py-1 rounded-lg text-xs font-bold text-[#123B66] bg-[#EAF2FB] hover:bg-[#d8e8fa] transition-colors"
+                        >
+                          Calendar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setInspectingLocationEmp(emp);
+                          }}
                           className="px-2.5 py-1 rounded-lg text-xs font-bold text-[#3D78C5] hover:bg-[#EAF2FB] transition-colors"
                         >
                           View Punch
@@ -677,7 +938,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
               <span className="text-[10px] font-bold uppercase tracking-wider text-[#667085] flex items-center gap-1">
                 <Filter className="w-3 h-3" /> Type:
               </span>
-              {(['All', 'Leave', 'Permission', 'Regularization'] as const).map((cat) => (
+              {(['All', 'Leave', 'Permission', 'Regularization', 'Sunday Work'] as const).map((cat) => (
                 <button
                   key={cat}
                   onClick={() => setRequestTypeFilter(cat)}
@@ -710,8 +971,129 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
             </div>
           </div>
 
+          {/* Sunday Attendance Approvals & Comp Off Awarding Queue */}
+          {(requestTypeFilter === 'All' || requestTypeFilter === 'Sunday Work') && (
+            <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#E4EAF1] shadow-soft-xs space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E4EAF1]">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h4 className="font-extrabold text-[#172033] text-base">
+                      Weekly-Off / Sunday Attendance Approvals
+                    </h4>
+                    <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                      {pendingSundaysCount} Pending
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#667085] mt-0.5">
+                    Assigned team members who recorded complete Present punches on configured weekly-off days. Approving awards 1 Comp Off credit.
+                  </p>
+                </div>
+              </div>
+
+              {filteredPendingSundays.length === 0 ? (
+                <p className="text-xs text-[#667085]">
+                  No pending weekly-off Present attendance records awaiting decision for your assigned team.
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {filteredPendingSundays.map((cand) => (
+                    <div
+                      key={cand.key}
+                      className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-extrabold text-sm text-[#172033]">
+                            {cand.employeeName}
+                          </span>
+                          <span className="text-[11px] font-mono font-bold text-[#3D78C5] bg-[#EAF2FB] px-2 py-0.5 rounded-full">
+                            ID: {cand.employeeId}
+                          </span>
+                          <span className="text-[11px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">
+                            {cand.dayName || getDayLabelFromIso(cand.date)} {cand.date}
+                          </span>
+                        </div>
+                        <div className="text-[#667085] font-mono flex flex-wrap items-center gap-3">
+                          <span>Check-In: <strong className="text-[#172033]">{cand.checkIn}</strong></span>
+                          <span>Check-Out: <strong className="text-[#172033]">{cand.checkOut || '--:--'}</strong></span>
+                          <span>Hours: <strong className="text-[#123B66]">{cand.workingHours}</strong></span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenSundayActionModal('reject', cand)}
+                          className="px-3.5 py-2 rounded-xl text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors flex items-center gap-1"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          <span>Reject</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenSundayActionModal('approve', cand)}
+                          className="px-3.5 py-2 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 shadow-soft-xs transition-colors flex items-center gap-1"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Approve &amp; Award 1 Credit</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {filteredSundayHistory.length > 0 && (
+                <div className="pt-3 border-t border-[#E4EAF1] space-y-2 text-xs">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#667085] block">
+                    Team Weekly-Off Approval History &amp; Comp Off Credits ({filteredSundayHistory.length})
+                  </span>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {filteredSundayHistory.map((c) => (
+                      <div
+                        key={c.id}
+                        className="p-3 rounded-2xl bg-white border border-[#E4EAF1] flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-bold text-[#172033] block truncate">
+                            {c.employeeName} ({c.employeeId})
+                          </span>
+                          <span className="text-[11px] font-mono text-[#667085] block">
+                            {c.dayName || getDayLabelFromIso(c.earnedDate)} {c.earnedDate} • Ledger: {c.id}
+                          </span>
+                          <span className="text-[11px] text-[#667085] block truncate">
+                            {c.status === 'Rejected'
+                              ? `Rejected by ${c.rejectedBy || c.approvedBy}: ${c.rejectionReason || '-'}`
+                              : c.status === 'Used'
+                              ? `Used in Leave (${c.usedLeaveRequestId || c.usedDate || '-'})`
+                              : c.status === 'Paid'
+                              ? `Encashed ${c.payoutMonthKey || ''} (${formatPaiseAsINR(getCompOffCreditPaidPaise(c))})`
+                              : `Approved by ${c.approvedBy} • 1 Credit Available`}
+                          </span>
+                        </div>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${
+                            c.status === 'Available'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : c.status === 'Used'
+                              ? 'bg-slate-100 text-slate-700 border-slate-200'
+                              : c.status === 'Rejected'
+                              ? 'bg-red-50 text-red-700 border-red-200'
+                              : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                          }`}
+                        >
+                          {c.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Requests Queue */}
-          {filteredUnifiedRequests.length === 0 ? (
+          {requestTypeFilter !== 'Sunday Work' && filteredUnifiedRequests.length === 0 ? (
             <div className="bg-white rounded-3xl p-12 text-center border border-[#E4EAF1]">
               <CheckCircle2 className="w-12 h-12 text-emerald-500 mx-auto mb-2" />
               <h4 className="font-extrabold text-[#172033] text-base">
@@ -721,7 +1103,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                 All requests from employees reporting to <strong>{currentManagerName}</strong> are up to date.
               </p>
             </div>
-          ) : (
+          ) : requestTypeFilter !== 'Sunday Work' ? (
             <div className="space-y-4">
               {filteredUnifiedRequests.map((item) => {
                 const empBalances = getEmployeeLeaveBalances(item.employeeId);
@@ -737,14 +1119,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                     {/* Top Row: Employee Profile + Status Badge + Actions */}
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#E4EAF1]">
                       <div className="flex items-center gap-3.5">
-                        <img
-                          src={
-                            item.avatarUrl ||
-                            'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80'
-                          }
-                          alt={item.employeeName}
-                          className="w-12 h-12 rounded-2xl object-cover border border-[#E4EAF1]"
-                        />
+                        <UserAvatar name={item.employeeName} src={item.avatarUrl} size="lg" />
                         <div>
                           <div className="flex items-center gap-2">
                             <h4 className="font-extrabold text-sm sm:text-base text-[#172033]">
@@ -909,121 +1284,225 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                 );
               })}
             </div>
-          )}
+          ) : null}
         </div>
       )}
 
-      {/* VIEW C: ATTENDANCE MONITORING (Requirement 4) */}
+      {/* VIEW C: MANAGER TEAM ATTENDANCE VIEW & DRILLDOWN CALENDAR */}
       {activeTab === 'attendance' && (
-        <div className="bg-white rounded-3xl p-6 border border-[#E4EAF1] shadow-soft-xs space-y-4">
-          <div>
-            <h3 className="text-lg font-black text-[#172033] tracking-tight">
-              Assigned Team Attendance Monitoring
-            </h3>
-            <p className="text-xs text-[#667085]">
-              Full attendance records, check-in/out times, working hours, and physical GPS verification for staff reporting to <strong>{currentManagerName}</strong>.
-            </p>
-          </div>
+        selectedCalendarEmployee ? (
+          <EmployeeMonthlyCalendarView
+            employee={selectedCalendarEmployee}
+            onBack={() => setSelectedCalendarEmployee(null)}
+          />
+        ) : (
+          <div className="bg-white rounded-3xl p-6 border border-[#E4EAF1] shadow-soft-xs space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-black text-[#172033] tracking-tight">
+                  Assigned Employees — Monthly Attendance View
+                </h3>
+                <p className="text-xs text-[#667085] mt-0.5">
+                  Click any assigned employee below to inspect their full monthly attendance calendar and daily punch logs.
+                </p>
+              </div>
 
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-[#E4EAF1] text-[#667085] font-bold text-[10px] uppercase tracking-wider bg-[#F8FAFC]">
-                  <th className="py-3 px-3">Employee Details</th>
-                  <th className="py-3 px-3">Shift & Department</th>
-                  <th className="py-3 px-3">Attendance Status</th>
-                  <th className="py-3 px-3">Punch In</th>
-                  <th className="py-3 px-3">Punch Out</th>
-                  <th className="py-3 px-3">Est. Working Hours</th>
-                  <th className="py-3 px-3">Geofence Location</th>
-                  <th className="py-3 px-3 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E4EAF1]/70">
-                {assignedEmployees.map((emp) => {
-                  const isPresent = emp.todayStatus === 'Present';
-                  const isLate = emp.todayStatus === 'Late';
-                  const isAbsent = emp.todayStatus === 'Absent';
+              <div className="relative w-full sm:w-64">
+                <Search className="w-4 h-4 text-[#667085] absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  placeholder="Search assigned staff..."
+                  value={teamSearchQuery}
+                  onChange={(e) => setTeamSearchQuery(e.target.value)}
+                  className="w-full pl-9 pr-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs focus:outline-none focus:border-[#3D78C5]"
+                />
+              </div>
+            </div>
 
-                  return (
-                    <tr key={emp.id} className="hover:bg-[#F8FAFC] transition-colors">
-                      <td className="py-3 px-3">
-                        <div className="flex items-center gap-2.5">
-                          <img
-                            src={emp.avatarUrl}
-                            alt={emp.fullName}
-                            className="w-10 h-10 rounded-xl object-cover border border-[#E4EAF1]"
-                          />
-                          <div>
-                            <span className="font-extrabold text-[#172033] block">{emp.fullName}</span>
-                            <span className="text-[10px] text-[#3D78C5] font-mono font-bold">
-                              ID: {emp.employeeId}
-                            </span>
+            {filteredAssignedEmployees.length === 0 ? (
+              <div className="p-8 text-center text-xs text-[#667085] bg-[#F8FAFC] rounded-2xl border border-[#E4EAF1]">
+                No assigned employees found for your team filter.
+              </div>
+            ) : (
+              <>
+                {/* Mobile Responsive Cards */}
+                <div className="grid grid-cols-1 gap-3 md:hidden">
+                  {filteredAssignedEmployees.map((emp) => {
+                    const counts = empMonthCountsMap[emp.employeeId] || {
+                      presentDays: 0,
+                      workedOffDays: 0,
+                      absentDays: 0,
+                      halfDayLeaves: 0,
+                      totalWorkingDays: 0,
+                    };
+                    return (
+                      <div
+                        key={emp.id}
+                        onClick={() => setSelectedCalendarEmployee(emp)}
+                        className="p-4 rounded-2xl border border-[#E4EAF1] bg-[#F8FAFC] hover:bg-[#EAF2FB]/60 hover:border-[#3D78C5] transition-all cursor-pointer space-y-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <UserAvatar name={emp.fullName} src={emp.avatarUrl} size="md" />
+                            <div className="min-w-0">
+                              <p className="font-extrabold text-sm text-[#172033] truncate">
+                                {emp.fullName}
+                              </p>
+                              <p className="text-[11px] text-[#3D78C5] font-mono font-bold">
+                                {emp.employeeId} • {emp.designation}
+                              </p>
+                            </div>
                           </div>
+                          <ArrowRight className="w-4 h-4 text-[#3D78C5] shrink-0" />
                         </div>
-                      </td>
 
-                      <td className="py-3 px-3">
-                        <span className="font-bold text-[#172033] block">{emp.designation}</span>
-                        <span className="text-[10px] text-[#667085]">{emp.department}</span>
-                      </td>
-
-                      <td className="py-3 px-3">
-                        <span
-                          className={`px-2.5 py-1 rounded-full text-[10px] font-bold inline-flex items-center gap-1 ${
-                            isPresent
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                              : isLate
-                              ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                              : 'bg-red-50 text-red-600 border border-red-200'
-                          }`}
-                        >
-                          {isPresent && <CheckCircle2 className="w-3 h-3 text-emerald-600" />}
-                          {isLate && <Clock className="w-3 h-3 text-amber-600" />}
-                          {isAbsent && <XCircle className="w-3 h-3 text-red-600" />}
-                          {emp.todayStatus}
-                        </span>
-                      </td>
-
-                      <td className="py-3 px-3 font-mono font-bold text-[#172033]">
-                        {emp.todayCheckIn || '--:--'}
-                      </td>
-
-                      <td className="py-3 px-3 font-mono text-[#667085]">
-                        {isPresent ? '05:30 PM (Est)' : '--:--'}
-                      </td>
-
-                      <td className="py-3 px-3 font-mono font-bold text-[#123B66]">
-                        {isPresent ? '8h 30m' : isLate ? '7h 45m' : '0h 0m'}
-                      </td>
-
-                      <td className="py-3 px-3">
-                        <div className="flex items-center gap-1 text-[11px] text-[#172033]">
-                          <MapPin className="w-3.5 h-3.5 text-[#3D78C5] flex-shrink-0" />
-                          <span className="truncate max-w-[140px]">
-                            {emp.todayLocation || 'MSIR HQ Campus'}
+                        <div className="flex items-center justify-between text-[11px] pt-2 border-t border-[#E4EAF1]">
+                          <span className="text-[#667085]">{emp.department}</span>
+                          <span className="font-mono font-bold text-[#123B66]">
+                            {counts.presentDays}P{counts.workedOffDays > 0 ? ` (+${counts.workedOffDays}WO)` : ''} / {counts.halfDayLeaves}HD / {counts.absentDays}A
                           </span>
                         </div>
-                        <span className="text-[10px] text-[#667085] block mt-0.5">
-                          {emp.geofenceEnabled === false ? 'Policy Exempted' : '2km Campus Perimeter'}
-                        </span>
-                      </td>
+                      </div>
+                    );
+                  })}
+                </div>
 
-                      <td className="py-3 px-3 text-right">
-                        <button
-                          onClick={() => setInspectingLocationEmp(emp)}
-                          className="px-3 py-1.5 rounded-xl text-xs font-bold text-white bg-[#123B66] hover:bg-[#1c4b7d] transition-colors"
-                        >
-                          Inspect Punch
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                {/* Desktop Table */}
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-[#E4EAF1] text-[#667085] font-bold text-[10px] uppercase tracking-wider bg-[#F8FAFC]">
+                        <th className="py-3 px-3">Employee Details</th>
+                        <th className="py-3 px-3">Role &amp; Department</th>
+                        <th className="py-3 px-3">Today Status</th>
+                        <th className="py-3 px-3">Month Attendance Count</th>
+                        <th className="py-3 px-3">Today Punch / Location</th>
+                        <th className="py-3 px-3 text-right">Monthly Calendar</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E4EAF1]/70">
+                      {filteredAssignedEmployees.map((emp) => {
+                        const effStatus = getTodayStatusForEmp(emp);
+                        const isPresent = effStatus === 'Present';
+                        const isHalfOrLate = effStatus === 'Half Day';
+                        const isLeave = effStatus === 'Leave';
+                        const counts = empMonthCountsMap[emp.employeeId] || {
+                          presentDays: 0,
+                          absentDays: 0,
+                          halfDayLeaves: 0,
+                          totalWorkingDays: 0,
+                        };
+
+                        return (
+                          <tr
+                            key={emp.id}
+                            onClick={() => setSelectedCalendarEmployee(emp)}
+                            className="hover:bg-[#EAF2FB]/45 transition-colors cursor-pointer group"
+                          >
+                            <td className="py-3.5 px-3">
+                              <div className="flex items-center gap-2.5">
+                                <UserAvatar name={emp.fullName} src={emp.avatarUrl} size="md" />
+                                <div>
+                                  <span className="font-extrabold text-[#172033] block group-hover:text-[#123B66]">
+                                    {emp.fullName}
+                                  </span>
+                                  <span className="text-[10px] text-[#3D78C5] font-mono font-bold">
+                                    ID: {emp.employeeId}
+                                  </span>
+                                </div>
+                              </div>
+                            </td>
+
+                            <td className="py-3.5 px-3">
+                              <span className="font-bold text-[#172033] block">{emp.designation}</span>
+                              <span className="text-[11px] text-[#667085]">{emp.department}</span>
+                            </td>
+
+                            <td className="py-3.5 px-3">
+                              <span
+                                className={`px-2.5 py-1 rounded-full text-[10px] font-bold inline-flex items-center gap-1 ${
+                                  isPresent
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : isHalfOrLate
+                                    ? 'bg-orange-50 text-orange-700 border border-orange-200'
+                                    : isLeave
+                                    ? 'bg-yellow-50 text-yellow-800 border border-yellow-200'
+                                    : 'bg-red-50 text-red-600 border border-red-200'
+                                }`}
+                              >
+                                {isPresent && <CheckCircle2 className="w-3 h-3 text-emerald-600" />}
+                                {isHalfOrLate && <Clock className="w-3 h-3 text-orange-600" />}
+                                {!isPresent && !isHalfOrLate && !isLeave && (
+                                  <XCircle className="w-3 h-3 text-red-600" />
+                                )}
+                                {effStatus}
+                              </span>
+                            </td>
+
+                            <td className="py-3.5 px-3">
+                              <div className="flex items-center gap-1.5 font-mono text-[11px] font-bold">
+                                <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                  {counts.presentDays}P
+                                </span>
+                                {counts.workedOffDays > 0 && (
+                                  <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                    +{counts.workedOffDays}WO
+                                  </span>
+                                )}
+                                <span className="px-2 py-0.5 rounded bg-orange-50 text-orange-700 border border-orange-200">
+                                  {counts.halfDayLeaves}HD
+                                </span>
+                                <span className="px-2 py-0.5 rounded bg-red-50 text-red-600 border border-red-200">
+                                  {counts.absentDays}A
+                                </span>
+                                <span className="text-[#667085] font-normal">
+                                  / {counts.totalWorkingDays}d
+                                </span>
+                              </div>
+                            </td>
+
+                            <td className="py-3.5 px-3">
+                              <span className="font-mono font-bold text-[#172033] block">
+                                {emp.todayCheckIn || '--:--'}
+                              </span>
+                              <span className="text-[10px] text-[#667085] truncate max-w-[150px] block">
+                                {emp.todayLocation || 'No active GPS punch'}
+                              </span>
+                            </td>
+
+                            <td className="py-3.5 px-3 text-right whitespace-nowrap space-x-1.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setInspectingLocationEmp(emp);
+                                }}
+                                className="px-2.5 py-1.5 rounded-xl text-xs font-bold text-[#3D78C5] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] transition-colors"
+                              >
+                                GPS Punch
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedCalendarEmployee(emp);
+                                }}
+                                className="px-3 py-1.5 rounded-xl text-xs font-bold text-white bg-[#123B66] hover:bg-[#1c4b7d] transition-colors inline-flex items-center gap-1"
+                              >
+                                <Calendar className="w-3.5 h-3.5 text-[#F5C542]" />
+                                <span>Open Calendar</span>
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
           </div>
-        </div>
+        )
       )}
 
       {/* CONFIRMATION ACTION MODAL (Requirement 3: Confirm before completing, allow remarks, audit identity) */}
@@ -1063,11 +1542,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
 
             {/* Employee Particulars Strip */}
             <div className="mt-4 p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center gap-3">
-              <img
-                src={actionModal.item.avatarUrl || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80'}
-                alt={actionModal.item.employeeName}
-                className="w-11 h-11 rounded-2xl object-cover border border-[#E4EAF1]"
-              />
+              <UserAvatar name={actionModal.item.employeeName} src={actionModal.item.avatarUrl} size="md" />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <h4 className="font-extrabold text-sm text-[#172033] truncate">
@@ -1100,7 +1575,11 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                 rows={3}
                 value={actionRemarks}
                 onChange={(e) => setActionRemarks(e.target.value)}
-                placeholder="Enter remarks for the audit trail and employee notification..."
+                placeholder={
+                  actionModal.type === 'sunday' && actionModal.action === 'reject'
+                    ? 'Enter mandatory rejection reason (minimum 3 characters)...'
+                    : 'Enter remarks for the audit trail and employee notification...'
+                }
                 className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs text-[#172033] focus:outline-none focus:border-[#3D78C5] font-medium"
               />
               <p className="text-[10px] text-[#667085] mt-1">
@@ -1108,19 +1587,31 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
               </p>
             </div>
 
+            {actionModalError && (
+              <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2 text-xs text-red-700">
+                <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+                <span className="font-semibold">{actionModalError}</span>
+              </div>
+            )}
+
             {/* Modal Actions */}
             <div className="flex items-center justify-end gap-2.5 mt-5 pt-3 border-t border-[#E4EAF1]">
               <button
                 type="button"
-                onClick={() => setActionModal(null)}
-                className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC] transition-colors"
+                disabled={isSubmittingAction}
+                onClick={() => {
+                  setActionModalError(null);
+                  setActionModal(null);
+                }}
+                className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC] transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isSubmittingAction}
                 onClick={handleConfirmAction}
-                className={`px-5 py-2.5 rounded-xl text-xs font-extrabold text-white shadow-soft-md transition-all flex items-center gap-1.5 ${
+                className={`px-5 py-2.5 rounded-xl text-xs font-extrabold text-white shadow-soft-md transition-all flex items-center gap-1.5 disabled:opacity-50 ${
                   actionModal.action === 'approve'
                     ? 'bg-emerald-600 hover:bg-emerald-700'
                     : 'bg-red-600 hover:bg-red-700'
@@ -1128,7 +1619,9 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
               >
                 {actionModal.action === 'approve' ? <Check className="w-4 h-4" /> : <X className="w-4 h-4" />}
                 <span>
-                  Confirm {actionModal.action === 'approve' ? 'Approval' : 'Rejection'}
+                  {isSubmittingAction
+                    ? 'Submitting...'
+                    : `Confirm ${actionModal.action === 'approve' ? 'Approval' : 'Rejection'}`}
                 </span>
               </button>
             </div>

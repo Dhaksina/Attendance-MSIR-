@@ -14,7 +14,8 @@ import {
   Compass,
 } from 'lucide-react';
 import { EmployeeDirectoryItem } from '../../types';
-import { verifyGeofence, OFFICE_GEOFENCE } from '../../utils/geofence';
+import { verifyGeofence } from '../../utils/geofence';
+import { useAuth } from '../../context/AuthContext';
 
 interface EmployeeLocationModalProps {
   isOpen: boolean;
@@ -27,33 +28,67 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
   onClose,
   employee,
 }) => {
+  const { companyBranding } = useAuth();
+  const [activePin, setActivePin] = React.useState<'check-in' | 'check-out'>('check-in');
+
+  React.useEffect(() => {
+    setActivePin('check-in');
+  }, [isOpen, employee?.employeeId]);
+
   if (!isOpen || !employee) return null;
 
-  const [activePin, setActivePin] = React.useState<'check-in' | 'check-out'>('check-in');
-  const hasCheckOutLocation = Boolean(employee.todayCheckOutLocation);
+  const hasFiniteCoords = (coords?: { lat?: number; lng?: number } | null): coords is { lat: number; lng: number } =>
+    Boolean(
+      coords &&
+        typeof coords.lat === 'number' &&
+        Number.isFinite(coords.lat) &&
+        typeof coords.lng === 'number' &&
+        Number.isFinite(coords.lng)
+    );
 
-  const checkInLat = employee.todayCoordinates?.lat || OFFICE_GEOFENCE.latitude;
-  const checkInLng = employee.todayCoordinates?.lng || OFFICE_GEOFENCE.longitude;
-  const checkInGeo = verifyGeofence(checkInLat, checkInLng);
-  const checkInAddress = employee.todayLocation || OFFICE_GEOFENCE.address;
-  const checkInMapsUrl = employee.todayMapsUrl || `https://www.google.com/maps?q=${checkInLat},${checkInLng}`;
+  const hasCheckInCoords = hasFiniteCoords(employee.todayCoordinates);
+  const hasCheckOutCoords = hasFiniteCoords(employee.todayCheckOutCoordinates);
+  const hasCheckOutLocation = Boolean(employee.todayCheckOutLocation || hasCheckOutCoords);
 
-  const checkOutLat = employee.todayCheckOutCoordinates?.lat || OFFICE_GEOFENCE.latitude;
-  const checkOutLng = employee.todayCheckOutCoordinates?.lng || OFFICE_GEOFENCE.longitude;
-  const checkOutGeo = verifyGeofence(checkOutLat, checkOutLng);
-  const checkOutAddress = employee.todayCheckOutLocation || OFFICE_GEOFENCE.address;
-  const checkOutMapsUrl = employee.todayCheckOutMapsUrl || `https://www.google.com/maps?q=${checkOutLat},${checkOutLng}`;
+  const checkInLat = hasCheckInCoords ? employee.todayCoordinates!.lat : null;
+  const checkInLng = hasCheckInCoords ? employee.todayCoordinates!.lng : null;
+  const checkInGeo =
+    checkInLat !== null && checkInLng !== null ? verifyGeofence(checkInLat, checkInLng) : null;
+  const checkInAddress =
+    employee.todayLocation || (hasCheckInCoords ? 'GPS Coordinate Captured' : 'GPS Coordinates Unavailable / Not Captured');
+  const checkInMapsUrl =
+    employee.todayMapsUrl ||
+    (checkInLat !== null && checkInLng !== null
+      ? `https://www.google.com/maps?q=${checkInLat},${checkInLng}`
+      : null);
 
-  const currentLat = activePin === 'check-out' && hasCheckOutLocation ? checkOutLat : checkInLat;
-  const currentLng = activePin === 'check-out' && hasCheckOutLocation ? checkOutLng : checkInLng;
-  const currentGeo = activePin === 'check-out' && hasCheckOutLocation ? checkOutGeo : checkInGeo;
-  const currentAddress = activePin === 'check-out' && hasCheckOutLocation ? checkOutAddress : checkInAddress;
-  const currentMapsUrl = activePin === 'check-out' && hasCheckOutLocation ? checkOutMapsUrl : checkInMapsUrl;
+  const checkOutLat = hasCheckOutCoords ? employee.todayCheckOutCoordinates!.lat : null;
+  const checkOutLng = hasCheckOutCoords ? employee.todayCheckOutCoordinates!.lng : null;
+  const checkOutGeo =
+    checkOutLat !== null && checkOutLng !== null ? verifyGeofence(checkOutLat, checkOutLng) : null;
+  const checkOutAddress =
+    employee.todayCheckOutLocation ||
+    (hasCheckOutCoords ? 'GPS Coordinate Captured' : 'GPS Coordinates Unavailable / Not Captured');
+  const checkOutMapsUrl =
+    employee.todayCheckOutMapsUrl ||
+    (checkOutLat !== null && checkOutLng !== null
+      ? `https://www.google.com/maps?q=${checkOutLat},${checkOutLng}`
+      : null);
+
+  const showingCheckOut = activePin === 'check-out' && hasCheckOutLocation;
+  const currentLat = showingCheckOut ? checkOutLat : checkInLat;
+  const currentLng = showingCheckOut ? checkOutLng : checkInLng;
+  const currentHasCoords = currentLat !== null && currentLng !== null;
+  const currentGeo = showingCheckOut ? checkOutGeo : checkInGeo;
+  const currentAddress = showingCheckOut ? checkOutAddress : checkInAddress;
+  const currentMapsUrl = showingCheckOut ? checkOutMapsUrl : checkInMapsUrl;
   const locationType = (activePin === 'check-out' && employee.todayCheckOutLocationType)
     ? employee.todayCheckOutLocationType
     : (employee.todayLocationType || 'Office');
 
-  const mapEmbedUrl = `https://www.openstreetmap.org/export/embed.html?bbox=${currentLng - 0.007}%2C${currentLat - 0.007}%2C${currentLng + 0.007}%2C${currentLat + 0.007}&layer=mapnik&marker=${currentLat}%2C${currentLng}`;
+  const mapEmbedUrl = currentHasCoords
+    ? `https://www.openstreetmap.org/export/embed.html?bbox=${currentLng! - 0.007}%2C${currentLat! - 0.007}%2C${currentLng! + 0.007}%2C${currentLat! + 0.007}&layer=mapnik&marker=${currentLat}%2C${currentLng}`
+    : null;
 
   const getTypeIcon = () => {
     switch (locationType) {
@@ -180,34 +215,48 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
               </span>
               <span
                 className={`text-[11px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1 ${
-                  employee.geofenceEnabled === false
+                  !currentHasCoords
+                    ? 'bg-slate-100 text-slate-700 border border-slate-300'
+                    : employee.geofenceEnabled === false
                     ? 'bg-purple-50 text-purple-700 border border-purple-200'
-                    : currentGeo.isWithin
+                    : currentGeo?.isWithin
                     ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                     : 'bg-amber-50 text-amber-700 border border-amber-200'
                 }`}
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
-                {employee.geofenceEnabled === false
+                {!currentHasCoords
+                  ? 'GPS Unavailable'
+                  : employee.geofenceEnabled === false
                   ? 'Geofence Exempted'
-                  : `${currentGeo.badgeLabel} (${currentGeo.distance}m)`}
+                  : `${currentGeo!.badgeLabel} (${currentGeo!.distance}m)`}
               </span>
             </div>
             <p className="text-sm font-bold text-[#172033] leading-snug">{currentAddress}</p>
             <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-[#667085] font-mono border-t border-[#E4EAF1]/70">
-              <span>{currentLat.toFixed(4)}° N, {currentLng.toFixed(4)}° E</span>
+              <span>
+                {currentHasCoords
+                  ? `${currentLat!.toFixed(4)}° N, ${currentLng!.toFixed(4)}° E`
+                  : 'Coordinates not captured'}
+              </span>
               <span>•</span>
               <span className="text-[#123B66] font-sans font-medium">
-                {employee.geofenceEnabled === false
+                {!currentHasCoords
+                  ? 'No GPS fix recorded for this punch'
+                  : employee.geofenceEnabled === false
                   ? `Assigned: ${employee.assignedGeofence || 'Flexible / Exempted'}`
-                  : `Permitted Office Geofence: ≤ ${currentGeo.permittedRadius}m`}
+                  : `Permitted Office Geofence: ≤ ${currentGeo!.permittedRadius}m`}
               </span>
-              <span>•</span>
-              <span className="font-sans font-medium">
-                {employee.geofenceEnabled === false
-                  ? 'Exempted from physical campus boundary'
-                  : currentGeo.description}
-              </span>
+              {currentHasCoords && (
+                <>
+                  <span>•</span>
+                  <span className="font-sans font-medium">
+                    {employee.geofenceEnabled === false
+                      ? 'Exempted from physical campus boundary'
+                      : currentGeo!.description}
+                  </span>
+                </>
+              )}
             </div>
           </div>
 
@@ -218,25 +267,39 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
                 <Navigation className="w-3.5 h-3.5 text-[#3D78C5]" />
                 Employee's Position on Map
               </span>
-              <a
-                href={currentMapsUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-xs font-bold text-[#3D78C5] hover:text-[#123B66] flex items-center gap-1"
-              >
-                <span>Open in Google Maps</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
+              {currentMapsUrl && (
+                <a
+                  href={currentMapsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-xs font-bold text-[#3D78C5] hover:text-[#123B66] flex items-center gap-1"
+                >
+                  <span>Open in Google Maps</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
             </div>
 
-            <div className="relative w-full h-52 rounded-2xl overflow-hidden border border-[#E4EAF1] shadow-soft-inner bg-slate-100">
-              <iframe
-                title="Employee Location Map"
-                src={mapEmbedUrl}
-                className="w-full h-full border-0 pointer-events-auto"
-                loading="lazy"
-              />
-            </div>
+            {mapEmbedUrl ? (
+              <div className="relative w-full h-52 rounded-2xl overflow-hidden border border-[#E4EAF1] shadow-soft-inner bg-slate-100">
+                <iframe
+                  title="Employee Location Map"
+                  src={mapEmbedUrl}
+                  className="w-full h-full border-0 pointer-events-auto"
+                  loading="lazy"
+                />
+              </div>
+            ) : (
+              <div className="w-full h-52 rounded-2xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] flex flex-col items-center justify-center text-center p-5 gap-2">
+                <MapPin className="w-7 h-7 text-[#94A3B8]" />
+                <p className="text-xs font-bold text-[#172033]">
+                  Location Coordinates Unavailable
+                </p>
+                <p className="text-[11px] text-[#667085] max-w-xs">
+                  No GPS coordinates were captured for this punch, so a fallback HQ pin is intentionally hidden.
+                </p>
+              </div>
+            )}
           </div>
         </div>
 
@@ -244,7 +307,7 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
         <div className="p-4 bg-[#F8FAFC] border-t border-[#E4EAF1] flex items-center justify-between">
           <span className="text-xs text-[#667085] flex items-center gap-1">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-            MSIR India Calibration Workforce Suite
+            {companyBranding?.displayName ? `${companyBranding.displayName} • AtomSI` : 'AtomSI Workforce Suite'}
           </span>
           <button
             type="button"

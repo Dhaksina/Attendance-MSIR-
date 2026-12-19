@@ -1,249 +1,183 @@
 import React, { useState } from 'react';
-import {
-  LayoutDashboard,
-  Clock,
-  CalendarDays,
-  User,
-  Power,
-  ShieldAlert,
-  Users,
-  BarChart3,
-  Settings,
-  X,
-  CalendarCheck,
-} from 'lucide-react';
+import { AlertCircle, MoreHorizontal, Power, X } from 'lucide-react';
 import { PageId } from '../../types';
 import { useAttendance } from '../../context/AttendanceContext';
 import { useAuth } from '../../context/AuthContext';
+import {
+  getRoleMobileBarItems,
+  isNavItemActive,
+  NavItemConfig,
+} from '../../config/navigation';
+import { activateNavItem, useActiveSubTabs, useNavigationBadges } from './Sidebar';
 
 interface MobileNavProps {
   currentPage: PageId;
   onNavigate: (page: PageId) => void;
+  onOpenMoreMenu?: () => void;
 }
 
-export const MobileNav: React.FC<MobileNavProps> = ({ currentPage, onNavigate }) => {
-  const { isCheckedIn, isCheckedOut, checkIn, checkOut } = useAttendance();
+export const MobileNav: React.FC<MobileNavProps> = ({
+  currentPage,
+  onNavigate,
+  onOpenMoreMenu,
+}) => {
+  const { isCheckedIn, isCheckedOut, isTrackingLocation, checkIn, checkOut } = useAttendance();
   const { role } = useAuth();
-  const [showMoreDrawer, setShowMoreDrawer] = useState<boolean>(false);
+  const badges = useNavigationBadges();
+  const { activeSaasTab, activeSettingsTab } = useActiveSubTabs();
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  const handleCenterAction = () => {
-    if (!isCheckedIn) {
-      checkIn();
-    } else if (!isCheckedOut) {
-      checkOut();
-    } else {
-      // already completed day
-      onNavigate('attendance');
+  const mobileBar = getRoleMobileBarItems(role);
+
+  const handleCenterAction = async () => {
+    if (isTrackingLocation) return;
+    setActionError(null);
+    try {
+      if (!isCheckedIn) {
+        await checkIn();
+      } else if (!isCheckedOut) {
+        await checkOut();
+      } else {
+        onNavigate('attendance');
+      }
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to record attendance.');
     }
+  };
+
+  const renderTabButton = (item: NavItemConfig) => {
+    const Icon = item.icon;
+    const isActive = isNavItemActive(item, currentPage, activeSaasTab, activeSettingsTab);
+    const badgeCount = item.badgeKey ? Number(badges[item.badgeKey] || 0) : 0;
+
+    return (
+      <button
+        key={item.id}
+        type="button"
+        aria-current={isActive ? 'page' : undefined}
+        onClick={() => activateNavItem(item, onNavigate)}
+        className={`relative min-w-[48px] min-h-[44px] flex flex-col items-center justify-center px-1.5 py-1 rounded-[8px] transition-colors ${
+          isActive ? 'text-[#0F2D52] font-semibold' : 'text-[#5B6B7F] hover:text-[#0F172A]'
+        }`}
+      >
+        <span className="relative">
+          <Icon className="w-5 h-5" />
+          {badgeCount > 0 && (
+            <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-[#B91C1C] text-white text-[9px] font-bold flex items-center justify-center tabular-nums">
+              {badgeCount > 99 ? '99+' : badgeCount}
+            </span>
+          )}
+        </span>
+        <span className="text-[10px] leading-tight mt-0.5 truncate max-w-[64px]">{item.label}</span>
+      </button>
+    );
   };
 
   return (
     <>
-      {/* Mobile Bottom Navigation Bar */}
-      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#E4EAF1] px-2 py-1.5 shadow-[0_-4px_20px_rgba(18,59,102,0.06)]">
-        <div className="flex items-center justify-around relative">
-          {/* Home */}
-          <button
-            onClick={() => onNavigate('dashboard')}
-            className={`flex flex-col items-center justify-center py-1 px-2.5 rounded-xl transition-colors ${
-              currentPage === 'dashboard' ? 'text-[#3D78C5]' : 'text-[#667085] hover:text-[#123B66]'
-            }`}
-          >
-            <LayoutDashboard className="w-5 h-5" />
-            <span className="text-[10px] font-semibold mt-0.5">Home</span>
-          </button>
-
-          {/* Attendance */}
-          <button
-            onClick={() => onNavigate('attendance')}
-            className={`flex flex-col items-center justify-center py-1 px-2.5 rounded-xl transition-colors ${
-              currentPage === 'attendance' ? 'text-[#3D78C5]' : 'text-[#667085] hover:text-[#123B66]'
-            }`}
-          >
-            <Clock className="w-5 h-5" />
-            <span className="text-[10px] font-semibold mt-0.5">Attend</span>
-          </button>
-
-          {/* Center Prominent Check In / Check Out Floating Action */}
-          <div className="-mt-6 flex flex-col items-center">
-            <button
-              onClick={handleCenterAction}
-              className={`w-13 h-13 w-12 h-12 rounded-full flex items-center justify-center text-white shadow-soft-lg transform active:scale-95 transition-all duration-200 border-3 border-white ${
-                !isCheckedIn
-                  ? 'bg-gradient-to-tr from-[#123B66] to-[#3D78C5] ring-4 ring-brand-100'
-                  : !isCheckedOut
-                  ? 'bg-gradient-to-tr from-amber-600 to-amber-500 ring-4 ring-amber-100'
-                  : 'bg-gradient-to-tr from-emerald-600 to-emerald-500 ring-4 ring-emerald-100'
-              }`}
-              title={
-                !isCheckedIn ? 'Tap to Check In' : !isCheckedOut ? 'Tap to Check Out' : 'Day Completed'
-              }
-            >
-              <Power className="w-6 h-6 stroke-[2.5]" />
-            </button>
-            <span className="text-[10px] font-bold text-[#123B66] mt-0.5">
-              {!isCheckedIn ? 'Check In' : !isCheckedOut ? 'Check Out' : 'Done'}
-            </span>
+      {actionError && (
+        <div
+          role="alert"
+          className="md:hidden fixed bottom-20 left-3 right-3 z-50 bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] px-3.5 py-2.5 rounded-[12px] shadow-soft-lg flex items-center justify-between gap-2 text-xs"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span className="font-semibold truncate">{actionError}</span>
           </div>
-
-          {/* Leave */}
           <button
-            onClick={() => onNavigate('leave')}
-            className={`flex flex-col items-center justify-center py-1 px-2.5 rounded-xl transition-colors ${
-              currentPage === 'leave' ? 'text-[#3D78C5]' : 'text-[#667085] hover:text-[#123B66]'
-            }`}
+            type="button"
+            aria-label="Dismiss error"
+            onClick={() => setActionError(null)}
+            className="min-w-[44px] min-h-[44px] -mr-2 inline-flex items-center justify-center rounded-[8px] hover:bg-red-100 shrink-0"
           >
-            <CalendarDays className="w-5 h-5" />
-            <span className="text-[10px] font-semibold mt-0.5">Leave</span>
+            <X className="w-4 h-4" />
           </button>
-
-          {/* More Drawer Trigger */}
-          <button
-            onClick={() => setShowMoreDrawer(true)}
-            className={`flex flex-col items-center justify-center py-1 px-2.5 rounded-xl transition-colors ${
-              showMoreDrawer ||
-              currentPage === 'profile' ||
-              currentPage === 'admin-dashboard' ||
-              currentPage === 'settings'
-                ? 'text-[#3D78C5]'
-                : 'text-[#667085] hover:text-[#123B66]'
-            }`}
-          >
-            <User className="w-5 h-5" />
-            <span className="text-[10px] font-semibold mt-0.5">More</span>
-          </button>
-        </div>
-      </nav>
-
-      {/* More / Additional Features Drawer */}
-      {showMoreDrawer && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex flex-col justify-end animate-fade-in lg:hidden">
-          <div className="bg-white rounded-t-3xl max-h-[80vh] overflow-y-auto p-5 pb-8 shadow-soft-xl border-t border-[#E4EAF1]">
-            <div className="flex items-center justify-between pb-3 border-b border-[#E4EAF1]">
-              <div className="flex items-center gap-2">
-                <img
-                  src="/msir-logo.png"
-                  alt="MSIR INDIA Calibration"
-                  className="h-8 w-auto object-contain rounded-md"
-                />
-              </div>
-              <button
-                onClick={() => setShowMoreDrawer(false)}
-                className="p-1 rounded-full bg-[#F8FAFC] text-[#667085] hover:bg-[#EAF2FB]"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="py-3">
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  onClick={() => {
-                    setShowMoreDrawer(false);
-                    onNavigate('profile');
-                  }}
-                  className="flex items-center gap-3 p-3 rounded-xl border border-[#E4EAF1] bg-white hover:bg-[#EAF2FB] text-left transition-colors"
-                >
-                  <User className="w-5 h-5 text-[#3D78C5]" />
-                  <div>
-                    <p className="text-xs font-bold text-[#172033]">My Profile</p>
-                    <p className="text-[10px] text-[#667085]">Personal details</p>
-                  </div>
-                </button>
-
-                <button
-                  onClick={() => {
-                    setShowMoreDrawer(false);
-                    onNavigate('attendance-history');
-                  }}
-                  className="flex items-center gap-3 p-3 rounded-xl border border-[#E4EAF1] bg-white hover:bg-[#EAF2FB] text-left transition-colors"
-                >
-                  <CalendarCheck className="w-5 h-5 text-[#3D78C5]" />
-                  <div>
-                    <p className="text-xs font-bold text-[#172033]">History</p>
-                    <p className="text-[10px] text-[#667085]">Past records</p>
-                  </div>
-                </button>
-
-
-                {role === 'admin' && (
-                  <>
-                    <button
-                      onClick={() => {
-                        setShowMoreDrawer(false);
-                        onNavigate('admin-approvals');
-                      }}
-                      className="flex items-center gap-3 p-3 rounded-xl border border-amber-200 bg-amber-50/50 hover:bg-amber-100 text-left transition-colors"
-                    >
-                      <ShieldAlert className="w-5 h-5 text-amber-600" />
-                      <div>
-                        <p className="text-xs font-bold text-[#172033]">Approvals Hub</p>
-                        <p className="text-[10px] text-amber-700">Missed attendance</p>
-                      </div>
-                    </button>
-
-                    <button
-                      onClick={() => {
-                        setShowMoreDrawer(false);
-                        onNavigate('admin-dashboard');
-                      }}
-                      className="flex items-center gap-3 p-3 rounded-xl border border-[#E4EAF1] bg-white hover:bg-[#EAF2FB] text-left transition-colors"
-                    >
-                      <ShieldAlert className="w-5 h-5 text-[#3D78C5]" />
-                      <div>
-                        <p className="text-xs font-bold text-[#172033]">HR Admin</p>
-                        <p className="text-[10px] text-[#667085]">Management</p>
-                      </div>
-                    </button>
-
-                    <button
-                      onClick={() => {
-                        setShowMoreDrawer(false);
-                        onNavigate('employee-management');
-                      }}
-                      className="flex items-center gap-3 p-3 rounded-xl border border-[#E4EAF1] bg-white hover:bg-[#EAF2FB] text-left transition-colors"
-                    >
-                      <Users className="w-5 h-5 text-[#3D78C5]" />
-                      <div>
-                        <p className="text-xs font-bold text-[#172033]">Employees</p>
-                        <p className="text-[10px] text-[#667085]">Directory</p>
-                      </div>
-                    </button>
-                  </>
-                )}
-
-                <button
-                  onClick={() => {
-                    setShowMoreDrawer(false);
-                    onNavigate('reports');
-                  }}
-                  className="flex items-center gap-3 p-3 rounded-xl border border-[#E4EAF1] bg-white hover:bg-[#EAF2FB] text-left transition-colors"
-                >
-                  <BarChart3 className="w-5 h-5 text-[#3D78C5]" />
-                  <div>
-                    <p className="text-xs font-bold text-[#172033]">Reports</p>
-                    <p className="text-[10px] text-[#667085]">Exports & trends</p>
-                  </div>
-                </button>
-
-                <button
-                  onClick={() => {
-                    setShowMoreDrawer(false);
-                    onNavigate('settings');
-                  }}
-                  className="flex items-center gap-3 p-3 rounded-xl border border-[#E4EAF1] bg-white hover:bg-[#EAF2FB] text-left transition-colors col-span-2"
-                >
-                  <Settings className="w-5 h-5 text-[#3D78C5]" />
-                  <div>
-                    <p className="text-xs font-bold text-[#172033]">Settings</p>
-                    <p className="text-[10px] text-[#667085]">Policy, preferences and security</p>
-                  </div>
-                </button>
-              </div>
-            </div>
-          </div>
         </div>
       )}
+
+      {/* Mobile-only bottom bar (<768px); Tablet (768px-1023px) uses SlideOverDrawer */}
+      <nav
+        aria-label="Mobile navigation"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#E2E8F0] px-2 pt-1.5 pb-safe shadow-[0_-2px_12px_rgba(15,23,42,0.06)]"
+      >
+        {mobileBar.mode === 'five-tab' ? (
+          <div className="grid grid-cols-5 items-center gap-0.5 pb-1">
+            {mobileBar.items.map(renderTabButton)}
+          </div>
+        ) : (
+          <div className="grid grid-cols-5 items-center pb-1">
+            {renderTabButton(mobileBar.items[0])}
+            {renderTabButton(mobileBar.items[1])}
+
+            {/* Center Check In / Check Out Action — STRICTLY Employee & Manager ONLY.
+                Context-aware: flat secondary button when Dashboard hero/punch bar is already visible,
+                elevated primary FAB on all other pages so there is never a duplicate primary CTA. */}
+            {(() => {
+              const isDashboardHeroVisible =
+                currentPage === 'dashboard' || currentPage === 'manager-dashboard';
+              return (
+                <div
+                  className={
+                    isDashboardHeroVisible
+                      ? 'flex flex-col items-center justify-center'
+                      : '-mt-5 flex flex-col items-center justify-center'
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => void handleCenterAction()}
+                    disabled={isTrackingLocation}
+                    aria-label={
+                      !isCheckedIn ? 'Quick Check In' : !isCheckedOut ? 'Quick Check Out' : 'Attendance completed'
+                    }
+                    className={
+                      isDashboardHeroVisible
+                        ? `min-w-[44px] min-h-[44px] px-2 py-1 rounded-[8px] flex flex-col items-center justify-center transition-colors disabled:opacity-60 ${
+                            !isCheckedIn
+                              ? 'text-[#0F2D52] bg-[#F1F5F9] border border-[#CBD5E1]'
+                              : !isCheckedOut
+                              ? 'text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A]'
+                              : 'text-[#047857] bg-[#ECFDF5] border border-[#A7F3D0]'
+                          }`
+                        : `w-12 h-12 rounded-full flex items-center justify-center text-white shadow-soft-md active:scale-95 transition-transform border-2 border-white disabled:opacity-60 ${
+                            !isCheckedIn
+                              ? 'bg-[#0F2D52]'
+                              : !isCheckedOut
+                              ? 'bg-[#92400E]'
+                              : 'bg-[#047857]'
+                          }`
+                    }
+                  >
+                    <Power className={isDashboardHeroVisible ? 'w-4 h-4' : 'w-5 h-5 stroke-[2.25]'} />
+                    {isDashboardHeroVisible && (
+                      <span className="text-[9px] font-semibold leading-tight mt-0.5">
+                        {!isCheckedIn ? 'Punch' : !isCheckedOut ? 'Out' : 'Done'}
+                      </span>
+                    )}
+                  </button>
+                  {!isDashboardHeroVisible && (
+                    <span className="text-[10px] font-semibold text-[#0F2D52] mt-0.5 leading-tight">
+                      {!isCheckedIn ? 'Check In' : !isCheckedOut ? 'Check Out' : 'Done'}
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
+
+            {renderTabButton(mobileBar.items[2])}
+
+            <button
+              type="button"
+              onClick={() => onOpenMoreMenu?.()}
+              aria-label="Open more navigation options"
+              className="min-w-[48px] min-h-[44px] flex flex-col items-center justify-center px-1.5 py-1 rounded-[8px] text-[#5B6B7F] hover:text-[#0F172A] transition-colors"
+            >
+              <MoreHorizontal className="w-5 h-5" />
+              <span className="text-[10px] leading-tight mt-0.5">More</span>
+            </button>
+          </div>
+        )}
+      </nav>
     </>
   );
 };

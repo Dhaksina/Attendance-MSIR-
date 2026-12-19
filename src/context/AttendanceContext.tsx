@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   DailyAttendanceRecord,
   AttendanceStatus,
@@ -11,22 +11,56 @@ import {
   RegularizationRequest,
   CheckInLocation,
   EmployeeLeaveBalanceBreakdown,
+  CompOffCredit,
+  CompOffPayout,
 } from '../types';
 import {
-  initialAttendanceHistory,
   initialLeaveBalances,
-  initialLeaveRequests,
   initialTasks,
   initialNotifications,
-  employeeDirectoryMock,
-  initialRegularizationRequests,
 } from '../data/mockData';
-import { verifyGeofence, OFFICE_GEOFENCE } from '../utils/geofence';
+import { verifyGeofence } from '../utils/geofence';
 import { useAuth } from './AuthContext';
 import { dbService } from '../services/dbService';
+import {
+  adminEmployeesApi,
+  approvalActionApi,
+  cancelLeaveRequestApi,
+  compOffActionApi,
+  punchAttendanceApi,
+  submitLeaveRequestApi,
+  submitRegularizationApi,
+} from '../services/authApi';
+import {
+  AttendanceCalendarPolicyConfig,
+  DEFAULT_COMPANY_HOLIDAYS,
+} from '../utils/monthlyAttendanceReport';
+import {
+  DEFAULT_WEEKLY_OFF_DAYS,
+  getCompanyDateString,
+  getCompanyNowParts,
+  getIstNowParts,
+  normalizeToIsoDateString,
+} from '../utils/dateUtils';
+import { getRollingStartDate } from '../utils/queryHelpers';
+import {
+  formatLateCutoffLabel,
+  formatMinutesTo12hClock,
+  parseHhMmToMinutes,
+  resolveDailyAttendanceStatus,
+  ResolvedDailyStatusResult,
+} from '../utils/attendanceStatusEngine';
+
+export const getIstDateString = (d: Date = new Date()): string => {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d);
+};
 
 interface AttendanceContextType {
-  // Today's Status
   isCheckedIn: boolean;
   isCheckedOut: boolean;
   checkInTime: string | null;
@@ -35,421 +69,270 @@ interface AttendanceContextType {
   checkOutLocation: CheckInLocation | null;
   isTrackingLocation: boolean;
   locationError: string | null;
-  workingDuration: string; // e.g. "8h 12m 45s"
+  workingDuration: string;
   workingDurationSeconds: number;
   todayStatus: 'Not Checked In' | 'Present' | 'Day Completed';
-  
-  // Actions
+
   checkIn: (manualLocation?: Partial<CheckInLocation>) => Promise<CheckInLocation>;
   refreshLocation: () => Promise<CheckInLocation>;
   checkOut: (manualLocation?: Partial<CheckInLocation>) => Promise<CheckInLocation>;
   resetDay: () => void;
-  
-  // Timeline
+
   timelineItems: WorkingTimelineItem[];
   addTimelineNote: (title: string, description: string) => void;
-  
-  // History
+
   attendanceHistory: DailyAttendanceRecord[];
-  
-  // Leaves & Permissions
+
   leaveBalances: LeaveBalance[];
   leaveRequests: LeaveRequest[];
   getEmployeeLeaveBalances: (employeeId?: string) => EmployeeLeaveBalanceBreakdown;
-  applyLeave: (request: Omit<LeaveRequest, 'id' | 'status' | 'appliedDate'>) => void;
-  cancelLeaveRequest: (id: string) => void;
-  approveLeave: (id: string, adminRemarks?: string, reviewerName?: string) => void;
-  rejectLeave: (id: string, adminRemarks?: string, reviewerName?: string) => void;
+  applyLeave: (request: Omit<LeaveRequest, 'id' | 'status' | 'appliedDate'>) => Promise<void>;
+  cancelLeaveRequest: (id: string) => Promise<void>;
+  approveLeave: (id: string, adminRemarks?: string, reviewerName?: string) => Promise<void>;
+  rejectLeave: (id: string, adminRemarks?: string, reviewerName?: string) => Promise<void>;
 
-  // Missed Attendance Regularization (Employee applies, Manager/Admin approves)
   regularizationRequests: RegularizationRequest[];
   pendingRegularizationCount: number;
   applyRegularization: (
     req: Omit<RegularizationRequest, 'id' | 'status' | 'appliedDate' | 'reviewedBy' | 'reviewedAt' | 'adminRemarks'>
-  ) => void;
-  approveRegularization: (id: string, adminRemarks?: string, reviewerName?: string) => void;
-  rejectRegularization: (id: string, adminRemarks?: string, reviewerName?: string) => void;
-  
-  // Tasks
+  ) => Promise<void>;
+  approveRegularization: (id: string, adminRemarks?: string, reviewerName?: string) => Promise<void>;
+  rejectRegularization: (id: string, adminRemarks?: string, reviewerName?: string) => Promise<void>;
+
+  compOffCredits: CompOffCredit[];
+  compOffPayouts: CompOffPayout[];
+  isLoadingCompOffHistory: boolean;
+  compOffHistoryError: string | null;
+  hasLoadedFullCompOffHistory: boolean;
+  loadHistoricalCompOffData: () => Promise<void>;
+  awardSundayCompOff: (employeeId: string, date: string) => Promise<CompOffCredit>;
+  rejectSundayCompOff: (employeeId: string, date: string, rejectionReason: string) => Promise<CompOffCredit>;
+  generateCompOffPayout: (employeeId: string, monthKey: string, remarks?: string) => Promise<CompOffPayout>;
+  attendanceCalendarPolicy: AttendanceCalendarPolicyConfig;
+  isPolicyReady: boolean;
+  policyLoadError: string | null;
+  retryAttendancePolicyLoad: () => Promise<void>;
+  refreshAttendanceSettings: () => Promise<void>;
+  getEmployeeTodayStatus: (employee: EmployeeDirectoryItem) => ResolvedDailyStatusResult;
+
   tasks: TaskItem[];
   toggleTaskStatus: (id: string) => void;
   addTask: (task: Omit<TaskItem, 'id'>) => void;
-  
-  // Notifications
+
   notifications: NotificationItem[];
   unreadNotificationCount: number;
   markNotificationAsRead: (id: string) => void;
   markAllNotificationsAsRead: () => void;
   addNotification: (title: string, message: string, type?: NotificationItem['type']) => void;
-  
-  // Employee Directory (Admin)
+
   employees: EmployeeDirectoryItem[];
-  addEmployee: (emp: Omit<EmployeeDirectoryItem, 'id'>) => void;
-  updateEmployee: (id: string, updates: Partial<EmployeeDirectoryItem>) => void;
-  deleteEmployee: (id: string) => void;
-  toggleEmployeeStatus: (id: string) => void;
-  importEmployees: (newEmployees: EmployeeDirectoryItem[]) => void;
+  addEmployee: (emp: any) => Promise<{ employee: EmployeeDirectoryItem; tempPassword: string }>;
+  updateEmployee: (idOrEmpId: string, updates: any) => Promise<void>;
+  deleteEmployee: (
+    idOrEmpId: string,
+    options?: { relievingDate?: string; relieveReason?: string; relieveNotes?: string }
+  ) => Promise<void>;
+  toggleEmployeeStatus: (idOrEmpId: string) => Promise<void>;
+  toggleEmployeeGeofence: (idOrEmpId: string) => Promise<void>;
+  resetEmployeePassword: (empId: string) => Promise<{
+    tempPassword: string;
+    claimsSyncPending?: boolean;
+    warning?: string;
+  }>;
+  importEmployees: (rows: any[]) => Promise<{
+    created: Array<{ employeeId: string; fullName: string; tempPassword: string }>;
+    errors: Array<{ employeeId: string; reason: string }>;
+  }>;
   clearAllData: () => void;
 }
 
 const AttendanceContext = createContext<AttendanceContextType | undefined>(undefined);
 
+const DEFAULT_BALANCES: EmployeeLeaveBalanceBreakdown = {
+  casualLeave: { available: 12, total: 12, used: 0 },
+  sickLeave: { available: 8, total: 8, used: 0 },
+  earnedLeave: { available: 18, total: 18, used: 0 },
+  permissionsRemaining: 2,
+  permissionsTotal: 2,
+};
+
 export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user } = useAuth();
+  const { user, role, companyId, isAuthenticated } = useAuth();
 
-  // Helper storage key scoped per employee
-  const getEmpStorageKey = (empId: string) => `msir_att_${empId}`;
-
-  // Today's attendance state - defaults to false (Check In option available upon entering application)
   const [isCheckedIn, setIsCheckedIn] = useState<boolean>(false);
   const [isCheckedOut, setIsCheckedOut] = useState<boolean>(false);
   const [checkInTime, setCheckInTime] = useState<string | null>(null);
   const [checkOutTime, setCheckOutTime] = useState<string | null>(null);
   const [workingDurationSeconds, setWorkingDurationSeconds] = useState<number>(0);
 
-  // Real-time Check-In Location state
   const [checkInLocation, setCheckInLocation] = useState<CheckInLocation | null>(null);
   const [checkOutLocation, setCheckOutLocation] = useState<CheckInLocation | null>(null);
   const [isTrackingLocation, setIsTrackingLocation] = useState<boolean>(false);
   const [locationError, setLocationError] = useState<string | null>(null);
 
-  // Timeline items
-  const [timelineItems, setTimelineItems] = useState<WorkingTimelineItem[]>(() => {
-    try {
-      const checkedIn = sessionStorage.getItem('msir_checked_in') === 'true';
-      const cTime = sessionStorage.getItem('msir_checkin_time');
-      if (checkedIn && cTime) {
-        return [
-          {
-            id: 'tl-1',
-            time: cTime,
-            title: 'Check In',
-            description: `GPS Verified at ${OFFICE_GEOFENCE.name}, Chromepet, Tambaram`,
-            type: 'check-in',
-            completed: true,
-            location: OFFICE_GEOFENCE.address,
-            mapsUrl: `https://www.google.com/maps?q=${OFFICE_GEOFENCE.latitude},${OFFICE_GEOFENCE.longitude}`,
-          },
-          {
-            id: 'tl-2',
-            time: '01:00 PM',
-            title: 'Lunch Break (Scheduled)',
-            description: 'Standard 45-minute meal break',
-            type: 'break-start',
-            completed: false,
-          },
-          {
-            id: 'tl-3',
-            time: '01:45 PM',
-            title: 'Back to Work',
-            description: 'Resumed workstation activity',
-            type: 'break-end',
-            completed: false,
-          },
-          {
-            id: 'tl-4',
-            time: '05:30 PM',
-            title: 'Check Out',
-            description: 'Scheduled end of day shift (05:30 PM)',
-            type: 'check-out',
-            completed: false,
-          },
-        ];
-      }
-    } catch {}
-    return [
-      {
-        id: 'tl-1',
-        time: '09:00 AM',
-        title: 'Check In (Scheduled)',
-        description: 'General Shift (09:00 AM - 05:30 PM • Cutoff: 09:10 AM). Awaiting entry punch.',
-        type: 'check-in',
-        completed: false,
-      },
-      {
-        id: 'tl-2',
-        time: '01:00 PM',
-        title: 'Lunch Break (Scheduled)',
-        description: 'Standard 45-minute meal break',
-        type: 'break-start',
-        completed: false,
-      },
-      {
-        id: 'tl-3',
-        time: '01:45 PM',
-        title: 'Back to Work',
-        description: 'Resumed workstation activity',
-        type: 'break-end',
-        completed: false,
-      },
-      {
-        id: 'tl-4',
-        time: '05:30 PM',
-        title: 'Check Out',
-        description: 'Scheduled end of day shift (05:30 PM)',
-        type: 'check-out',
-        completed: false,
-      },
-    ];
-  });
-
-  // History state
-  const [attendanceHistory, setAttendanceHistory] = useState<DailyAttendanceRecord[]>(() => {
-    try {
-      const saved = localStorage.getItem('msir_attendance_history');
-      if (saved) return JSON.parse(saved);
-    } catch {}
-    return initialAttendanceHistory;
-  });
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('msir_attendance_history', JSON.stringify(attendanceHistory));
-    } catch {}
-  }, [attendanceHistory]);
-  
-  // Leaves state
-  const [leaveBalances, setLeaveBalances] = useState<LeaveBalance[]>(initialLeaveBalances);
-  const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>(() => {
-    try {
-      const saved = localStorage.getItem('msir_leave_requests');
-      if (saved) return JSON.parse(saved);
-    } catch {}
-    return initialLeaveRequests;
-  });
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('msir_leave_requests', JSON.stringify(leaveRequests));
-    } catch {}
-  }, [leaveRequests]);
-
-  // Per-employee leave balances registry with persistence
-  const [employeeBalancesMap, setEmployeeBalancesMap] = useState<Record<string, EmployeeLeaveBalanceBreakdown>>(() => {
-    try {
-      const saved = localStorage.getItem('msir_employee_leave_balances');
-      if (saved) {
-        return JSON.parse(saved);
-      }
-    } catch {}
-    return {};
-  });
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('msir_employee_leave_balances', JSON.stringify(employeeBalancesMap));
-    } catch {}
-  }, [employeeBalancesMap]);
-
-  const getEmployeeLeaveBalances = (employeeId?: string): EmployeeLeaveBalanceBreakdown => {
-    const id = employeeId || user?.employeeId || 'ADMIN';
-    if (employeeBalancesMap[id]) {
-      return employeeBalancesMap[id];
-    }
-    return {
-      casualLeave: { available: 12, total: 12, used: 0 },
-      sickLeave: { available: 8, total: 8, used: 0 },
-      earnedLeave: { available: 18, total: 18, used: 0 },
-      permissionsRemaining: 2,
-      permissionsTotal: 2,
-    };
-  };
-  
-  // Regularization requests state (missed attendance)
-  const [regularizationRequests, setRegularizationRequests] = useState<RegularizationRequest[]>(() => {
-    try {
-      const saved = localStorage.getItem('msir_regularization_requests');
-      if (saved) return JSON.parse(saved);
-    } catch {}
-    return initialRegularizationRequests;
-  });
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('msir_regularization_requests', JSON.stringify(regularizationRequests));
-    } catch {}
-  }, [regularizationRequests]);
-
-  // Tasks state
+  const [timelineItems, setTimelineItems] = useState<WorkingTimelineItem[]>([]);
+  const [attendanceHistory, setAttendanceHistory] = useState<DailyAttendanceRecord[]>([]);
+  const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
+  const [employeeBalancesMap, setEmployeeBalancesMap] = useState<
+    Record<string, EmployeeLeaveBalanceBreakdown>
+  >({});
+  const [regularizationRequests, setRegularizationRequests] = useState<RegularizationRequest[]>([]);
+  const [compOffCredits, setCompOffCredits] = useState<CompOffCredit[]>([]);
+  const [compOffPayouts, setCompOffPayouts] = useState<CompOffPayout[]>([]);
+  const [attendanceCalendarPolicy, setAttendanceCalendarPolicy] =
+    useState<AttendanceCalendarPolicyConfig>({
+      holidays: DEFAULT_COMPANY_HOLIDAYS,
+      weeklyOffDays: DEFAULT_WEEKLY_OFF_DAYS,
+      shiftStart: '09:00',
+      shiftEnd: '17:30',
+      gracePeriodMinutes: 10,
+      absenceProcessingDelayMinutes: 30,
+      attendanceGoLiveDate: null,
+      attendanceCycleStartDay: 1,
+      timezone: 'Asia/Kolkata',
+      policyVersions: [],
+    });
   const [tasks, setTasks] = useState<TaskItem[]>(initialTasks);
-  
-  // Notifications state
   const [notifications, setNotifications] = useState<NotificationItem[]>(initialNotifications);
+  const [employees, setEmployees] = useState<EmployeeDirectoryItem[]>([]);
+  const [isPolicyReady, setIsPolicyReady] = useState(false);
+  const [policyLoadError, setPolicyLoadError] = useState<string | null>(null);
+  const [isLoadingCompOffHistory, setIsLoadingCompOffHistory] = useState(false);
+  const [compOffHistoryError, setCompOffHistoryError] = useState<string | null>(null);
+  const [hasLoadedFullCompOffHistory, setHasLoadedFullCompOffHistory] = useState(false);
+  const hasLoadedFullCompOffHistoryRef = useRef(false);
+  const policyLoadSeqRef = useRef(0);
+  const compOffSeqRef = useRef(0);
+  const compOffHistoryAbortRef = useRef<AbortController | null>(null);
 
-  // Employees state (for Admin) with localStorage persistence
-  const [employees, setEmployees] = useState<EmployeeDirectoryItem[]>(() => {
+  const addNotification = useCallback(
+    (title: string, message: string, type: NotificationItem['type'] = 'system') => {
+      const newNotif: NotificationItem = {
+        id: `NOTIF-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        title,
+        message,
+        time: 'Just now',
+        type,
+        read: false,
+      };
+      setNotifications((prev) => [newNotif, ...prev]);
+    },
+    []
+  );
+
+  const refreshAttendanceSettings = useCallback(async () => {
+    if (!companyId) return;
+    const seq = ++policyLoadSeqRef.current;
+    setPolicyLoadError(null);
     try {
-      const saved = localStorage.getItem('msir_employees_directory');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          return parsed;
-        }
+      const mergedPolicy = await dbService.loadMergedAttendancePolicy(companyId);
+      if (seq === policyLoadSeqRef.current) {
+        setAttendanceCalendarPolicy(mergedPolicy);
+        setIsPolicyReady(true);
+        setPolicyLoadError(null);
       }
-    } catch {}
-    return employeeDirectoryMock;
-  });
+    } catch (err: any) {
+      console.warn('Attendance settings policy load notice:', err);
+      if (seq === policyLoadSeqRef.current) {
+        setPolicyLoadError(
+          err?.message || 'Unable to load company attendance policy. Please retry.'
+        );
+      }
+    }
+  }, [companyId]);
 
-  // Real-time synchronization across laptops & cloud database
-  useEffect(() => {
-    // 1. Initial full fetch
-    const syncFromCloud = async () => {
+  const retryAttendancePolicyLoad = useCallback(async () => {
+    await refreshAttendanceSettings();
+  }, [refreshAttendanceSettings]);
+
+  const refreshCompOffData = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!isAuthenticated || !companyId || !user?.employeeId) return;
+      const seq = ++compOffSeqRef.current;
+      const scope = { companyId, role, employeeId: user.employeeId };
+      const rollingStartDate = getRollingStartDate(attendanceCalendarPolicy.timezone, 62);
       try {
-        const cloudEmps = await dbService.getEmployees();
-        if (cloudEmps && cloudEmps.length > 0) {
-          setEmployees(cloudEmps);
+        const [credits, payouts] = hasLoadedFullCompOffHistoryRef.current
+          ? await Promise.all([
+              dbService.getCompOffLedgerHistory(scope, { throwOnError: true, signal }),
+              dbService.getCompOffPayoutsHistory(scope, { throwOnError: true, signal }),
+            ])
+          : await Promise.all([
+              dbService.getCompOffLedger(scope, { rollingStartDate, signal }),
+              dbService.getCompOffPayouts(scope, { pageSize: 100, signal }),
+            ]);
+        if (!signal?.aborted && seq === compOffSeqRef.current) {
+          setCompOffCredits(credits);
+          setCompOffPayouts(payouts);
         }
-        const cloudAtt = await dbService.getAttendanceRecords();
-        if (cloudAtt && cloudAtt.length > 0) {
-          setAttendanceHistory(cloudAtt);
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          console.warn('Comp Off sync warning:', err);
         }
-        const cloudLeaves = await dbService.getLeaveRequests();
-        if (cloudLeaves && cloudLeaves.length > 0) {
-          setLeaveRequests(cloudLeaves);
-        }
-        const cloudRegs = await dbService.getRegularizationRequests();
-        if (cloudRegs && cloudRegs.length > 0) {
-          setRegularizationRequests(cloudRegs);
-        }
-      } catch (err) {
-        console.warn('Initial cloud sync notice:', err);
       }
-    };
-    syncFromCloud();
+    },
+    [isAuthenticated, companyId, role, user?.employeeId, attendanceCalendarPolicy.timezone]
+  );
 
-    // 2. Real-time Firebase listeners (instantly sync across all laptops!)
-    const unsubLeaves = dbService.subscribeToLeaveRequests((leaves) => {
-      if (Array.isArray(leaves)) {
-        setLeaveRequests(leaves);
+  const loadHistoricalCompOffData = useCallback(async () => {
+    if (!isAuthenticated || !companyId || !user?.employeeId) return;
+    compOffHistoryAbortRef.current?.abort();
+    const controller = new AbortController();
+    compOffHistoryAbortRef.current = controller;
+    const seq = ++compOffSeqRef.current;
+    const scope = { companyId, role, employeeId: user.employeeId };
+    setIsLoadingCompOffHistory(true);
+    setCompOffHistoryError(null);
+    try {
+      const [allCredits, allPayouts] = await Promise.all([
+        dbService.getCompOffLedgerHistory(scope, { throwOnError: true, signal: controller.signal }),
+        dbService.getCompOffPayoutsHistory(scope, { throwOnError: true, signal: controller.signal }),
+      ]);
+      if (!controller.signal.aborted && seq === compOffSeqRef.current) {
+        setCompOffCredits(allCredits);
+        setCompOffPayouts(allPayouts);
+        hasLoadedFullCompOffHistoryRef.current = true;
+        setHasLoadedFullCompOffHistory(true);
+        setIsLoadingCompOffHistory(false);
+        setCompOffHistoryError(null);
       }
-    });
+    } catch (err: any) {
+      if (controller.signal.aborted || err?.name === 'AbortError' || seq !== compOffSeqRef.current) return;
+      setIsLoadingCompOffHistory(false);
+      setCompOffHistoryError(err?.message || 'Unable to load full Comp Off history. Please retry.');
+    }
+  }, [isAuthenticated, companyId, role, user?.employeeId]);
 
-    const unsubRegs = dbService.subscribeToRegularizations((regs) => {
-      if (Array.isArray(regs)) {
-        setRegularizationRequests(regs);
-      }
-    });
-
-    const unsubEmps = dbService.subscribeToEmployees((emps) => {
-      if (Array.isArray(emps) && emps.length > 0) {
-        setEmployees(emps);
-      }
-    });
-
-    const unsubAtt = dbService.subscribeToAttendance((records) => {
-      if (Array.isArray(records) && records.length > 0) {
-        setAttendanceHistory(records);
-      }
-    });
-
-    // 3. Periodic background poll (every 4 seconds) as bulletproof safety net
-    const pollInterval = setInterval(() => {
-      syncFromCloud();
-    }, 4000);
-
-    return () => {
-      unsubLeaves();
-      unsubRegs();
-      unsubEmps();
-      unsubAtt();
-      clearInterval(pollInterval);
-    };
-  }, []);
-
-  // Sync employees to localStorage whenever updated
+  // Clear state cleanly when logged out, hydrate ONLY scoped data when authenticated
   useEffect(() => {
-    try {
-      localStorage.setItem('msir_employees_directory', JSON.stringify(employees));
-    } catch {}
-  }, [employees]);
-
-  // Synchronize attendance status per active logged-in employee
-  useEffect(() => {
-    // Purge legacy un-scoped session keys so they never cross-contaminate any user
-    try {
-      sessionStorage.removeItem('msir_checked_in');
-      sessionStorage.removeItem('msir_checked_out');
-      sessionStorage.removeItem('msir_checkin_time');
-      sessionStorage.removeItem('msir_checkout_time');
-      sessionStorage.removeItem('msir_checkin_location');
-      localStorage.removeItem('msir_checkin_location');
-    } catch {}
-
-    const empId = user?.employeeId || 'EMP41001';
-    const userId = user?.id;
-
-    // 1. Check if this specific employee has an active session
-    try {
-      const saved = sessionStorage.getItem(getEmpStorageKey(empId));
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        setIsCheckedIn(Boolean(parsed.isCheckedIn));
-        setIsCheckedOut(Boolean(parsed.isCheckedOut));
-        setCheckInTime(parsed.checkInTime || null);
-        setCheckOutTime(parsed.checkOutTime || null);
-        setCheckInLocation(parsed.checkInLocation || null);
-        setCheckOutLocation(parsed.checkOutLocation || null);
-        setWorkingDurationSeconds(parsed.workingDurationSeconds || 0);
-        return;
-      }
-    } catch {}
-
-    // 2. Otherwise check from employees directory
-    const empRecord = employees.find(
-      (e) => (empId && e.employeeId === empId) || (userId && e.id === userId)
-    );
-
-    if (
-      empRecord &&
-      empRecord.todayCheckIn &&
-      (empRecord.todayStatus === 'Present' ||
-        empRecord.todayStatus === 'Half Day Leave' ||
-        empRecord.todayStatus === 'Half Day' ||
-        empRecord.todayStatus === 'Late')
-    ) {
-      setIsCheckedIn(true);
-      setIsCheckedOut(Boolean(empRecord.todayCheckOut));
-      setCheckInTime(empRecord.todayCheckIn);
-      setCheckOutTime(empRecord.todayCheckOut || null);
-      setWorkingDurationSeconds(0);
-      if (empRecord.todayLocation) {
-        setCheckInLocation({
-          latitude: empRecord.todayCoordinates?.lat || OFFICE_GEOFENCE.latitude,
-          longitude: empRecord.todayCoordinates?.lng || OFFICE_GEOFENCE.longitude,
-          accuracy: 12,
-          address: empRecord.todayLocation,
-          city: 'Chromepet, Tambaram',
-          locationType: (empRecord.todayLocationType as any) || 'Office',
-          source: 'Office Geofence',
-          timestamp: empRecord.todayCheckIn,
-          mapsUrl: empRecord.todayMapsUrl || `https://www.google.com/maps?q=${empRecord.todayCoordinates?.lat || OFFICE_GEOFENCE.latitude},${empRecord.todayCoordinates?.lng || OFFICE_GEOFENCE.longitude}`,
-          isWithinGeofence: empRecord.isWithinGeofence !== false,
-          geofenceDistance: empRecord.geofenceDistance,
-          permittedRadius: OFFICE_GEOFENCE.permittedRadiusMeters,
-        });
-      } else {
-        setCheckInLocation(null);
-      }
-
-      if (empRecord.todayCheckOutLocation) {
-        setCheckOutLocation({
-          latitude: empRecord.todayCheckOutCoordinates?.lat || OFFICE_GEOFENCE.latitude,
-          longitude: empRecord.todayCheckOutCoordinates?.lng || OFFICE_GEOFENCE.longitude,
-          accuracy: 12,
-          address: empRecord.todayCheckOutLocation,
-          city: 'Chromepet, Tambaram',
-          locationType: (empRecord.todayCheckOutLocationType as any) || 'Office',
-          source: 'GPS (High Accuracy)',
-          timestamp: empRecord.todayCheckOut || '',
-          mapsUrl: empRecord.todayCheckOutMapsUrl || `https://www.google.com/maps?q=${empRecord.todayCheckOutCoordinates?.lat || OFFICE_GEOFENCE.latitude},${empRecord.todayCheckOutCoordinates?.lng || OFFICE_GEOFENCE.longitude}`,
-          isWithinGeofence: true,
-          permittedRadius: OFFICE_GEOFENCE.permittedRadiusMeters,
-        });
-      } else {
-        setCheckOutLocation(null);
-      }
-    } else {
-      // Default: Employee has NOT checked in yet today!
+    if (!isAuthenticated || !companyId || !user?.employeeId) {
+      policyLoadSeqRef.current += 1;
+      compOffSeqRef.current += 1;
+      compOffHistoryAbortRef.current?.abort();
+      setIsPolicyReady(false);
+      setPolicyLoadError(null);
+      setIsLoadingCompOffHistory(false);
+      setCompOffHistoryError(null);
+      setHasLoadedFullCompOffHistory(false);
+      setEmployees([]);
+      setAttendanceHistory([]);
+      setLeaveRequests([]);
+      setRegularizationRequests([]);
+      setCompOffCredits([]);
+      setCompOffPayouts([]);
+      setAttendanceCalendarPolicy({
+        holidays: DEFAULT_COMPANY_HOLIDAYS,
+        weeklyOffDays: DEFAULT_WEEKLY_OFF_DAYS,
+        shiftStart: '09:00',
+        shiftEnd: '17:30',
+        gracePeriodMinutes: 10,
+        absenceProcessingDelayMinutes: 30,
+        attendanceGoLiveDate: null,
+        attendanceCycleStartDay: 1,
+        timezone: 'Asia/Kolkata',
+        policyVersions: [],
+      });
+      setEmployeeBalancesMap({});
       setIsCheckedIn(false);
       setIsCheckedOut(false);
       setCheckInTime(null);
@@ -457,523 +340,414 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       setCheckInLocation(null);
       setCheckOutLocation(null);
       setWorkingDurationSeconds(0);
+      setTimelineItems([]);
+      return;
     }
-  }, [user?.employeeId, user?.id]);
 
-  // Live working timer effect
+    const scope = { companyId, role, employeeId: user.employeeId };
+    let cancelled = false;
+
+    const loadInitial = async () => {
+      const seq = ++policyLoadSeqRef.current;
+      setIsPolicyReady(false);
+      setPolicyLoadError(null);
+      try {
+        const mergedPolicy = await dbService.loadMergedAttendancePolicy(companyId);
+        if (!cancelled && seq === policyLoadSeqRef.current) {
+          setAttendanceCalendarPolicy(mergedPolicy);
+          setIsPolicyReady(true);
+          setPolicyLoadError(null);
+        }
+      } catch (policyErr: any) {
+        if (!cancelled && seq === policyLoadSeqRef.current) {
+          setIsPolicyReady(false);
+          setPolicyLoadError(
+            policyErr?.message ||
+              'Unable to load company attendance policy. Please retry before marking or reviewing attendance.'
+          );
+        }
+      }
+    };
+
+    void loadInitial();
+
+    const unsubEmps = dbService.subscribeToEmployees(
+      scope,
+      (emps) => {
+        if (!cancelled) setEmployees(emps);
+      },
+      {
+        onError: (err) => console.warn('Employees listener error:', err),
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      unsubEmps();
+    };
+  }, [isAuthenticated, companyId, role, user?.employeeId]);
+
+  // Attach bounded operational listeners ONLY after company policy (timezone) is ready
   useEffect(() => {
-    let interval: ReturnType<typeof setInterval> | null = null;
+    if (!isAuthenticated || !companyId || !user?.employeeId || !isPolicyReady) {
+      return;
+    }
+
+    const scope = { companyId, role, employeeId: user.employeeId };
+    const rollingStartDate = getRollingStartDate(attendanceCalendarPolicy.timezone, 62);
+    let cancelled = false;
+    const compOffController = new AbortController();
+    void refreshCompOffData(compOffController.signal);
+
+    const handleListenerError = (label: string) => (err: Error) => {
+      if (!cancelled) {
+        console.warn(`${label}:`, err);
+      }
+    };
+
+    const todayOnlyDate =
+      role === 'admin' ? getRollingStartDate(attendanceCalendarPolicy.timezone, 0) : undefined;
+    const unsubAtt = dbService.subscribeToAttendance(
+      scope,
+      (records) => {
+        if (!cancelled) setAttendanceHistory(records);
+      },
+      {
+        rollingStartDate,
+        todayOnlyDate,
+        onError: handleListenerError('Attendance listener error'),
+      }
+    );
+    const unsubLeaves = dbService.subscribeToLeaveRequests(
+      scope,
+      (leaves) => {
+        if (!cancelled) setLeaveRequests(leaves);
+      },
+      { rollingStartDate, onError: handleListenerError('Leave requests listener error') }
+    );
+    const unsubRegs = dbService.subscribeToRegularizations(
+      scope,
+      (regs) => {
+        if (!cancelled) setRegularizationRequests(regs);
+      },
+      { rollingStartDate, onError: handleListenerError('Regularizations listener error') }
+    );
+
+    return () => {
+      cancelled = true;
+      compOffController.abort();
+      unsubAtt();
+      unsubLeaves();
+      unsubRegs();
+    };
+  }, [isAuthenticated, companyId, role, user?.employeeId, isPolicyReady, attendanceCalendarPolicy.timezone, refreshCompOffData]);
+
+  const managerTeamIdsSignature = useMemo(
+    () =>
+      role === 'manager'
+        ? employees
+            .map((e) => e.employeeId)
+            .filter(Boolean)
+            .sort()
+            .join(',')
+        : '',
+    [role, employees]
+  );
+
+  // Hydrate non-realtime leave_balances once role scope (and manager's team IDs) are available
+  useEffect(() => {
+    if (!isAuthenticated || !companyId || !user?.employeeId) {
+      return;
+    }
+    if (role === 'manager' && !managerTeamIdsSignature) {
+      return;
+    }
+    let cancelled = false;
+    const teamIds = role === 'manager' ? managerTeamIdsSignature.split(',').filter(Boolean) : [];
+    void dbService
+      .getLeaveBalances(companyId, role, user.employeeId, teamIds)
+      .then((balances) => {
+        if (!cancelled) setEmployeeBalancesMap(balances);
+      })
+      .catch((err) => console.warn('Leave balances sync warning:', err));
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, companyId, role, user?.employeeId, managerTeamIdsSignature]);
+
+  // Synchronize today's punch UI strictly from server-verified company-timezone today record
+  useEffect(() => {
+    if (!user?.employeeId || !isPolicyReady) return;
+    const todayCompanyDate = getCompanyDateString(attendanceCalendarPolicy?.timezone);
+    const todayRecord = attendanceHistory.find(
+      (r) =>
+        r.date === todayCompanyDate &&
+        r.employeeId?.toLowerCase() === user.employeeId.toLowerCase()
+    );
+
+    if (todayRecord && todayRecord.checkIn) {
+      setIsCheckedIn(true);
+      setCheckInTime(todayRecord.checkIn);
+      setCheckInLocation(todayRecord.locationData || null);
+
+      if (todayRecord.checkOut) {
+        setIsCheckedOut(true);
+        setCheckOutTime(todayRecord.checkOut);
+        setCheckOutLocation(todayRecord.checkOutLocationData || null);
+        setWorkingDurationSeconds((todayRecord.workingMinutes || 0) * 60);
+      } else {
+        setIsCheckedOut(false);
+        setCheckOutTime(null);
+        setCheckOutLocation(null);
+        const startMs = (todayRecord as any).checkInTimestampMs;
+        if (typeof startMs === 'number') {
+          setWorkingDurationSeconds(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+        }
+      }
+
+      setTimelineItems([
+        {
+          id: 'tl-in',
+          time: todayRecord.checkIn,
+          title: `Checked In (${todayRecord.status})`,
+          description: todayRecord.location || 'Verified location',
+          type: 'check-in',
+          completed: true,
+          location: todayRecord.location,
+          mapsUrl: todayRecord.mapsUrl,
+        },
+        {
+          id: 'tl-out',
+          time: todayRecord.checkOut || '05:30 PM',
+          title: todayRecord.checkOut ? 'Checked Out' : 'Check Out (Scheduled)',
+          description: todayRecord.checkOut
+            ? todayRecord.checkOutLocation || 'Shift completed'
+            : 'Expected shift end: 05:30 PM',
+          type: 'check-out',
+          completed: Boolean(todayRecord.checkOut),
+          location: todayRecord.checkOutLocation,
+          mapsUrl: todayRecord.checkOutMapsUrl,
+        },
+      ]);
+    } else {
+      setIsCheckedIn(false);
+      setIsCheckedOut(false);
+      setCheckInTime(null);
+      setCheckOutTime(null);
+      setCheckInLocation(null);
+      setCheckOutLocation(null);
+      setWorkingDurationSeconds(0);
+      const startLabel = formatMinutesTo12hClock(
+        parseHhMmToMinutes(attendanceCalendarPolicy.shiftStart) ?? 9 * 60
+      );
+      const endLabel = formatMinutesTo12hClock(
+        parseHhMmToMinutes(attendanceCalendarPolicy.shiftEnd) ?? 17 * 60 + 30
+      );
+      const cutoffLabel = formatLateCutoffLabel(attendanceCalendarPolicy);
+      setTimelineItems([
+        {
+          id: 'tl-in',
+          time: startLabel,
+          title: 'Check In (Scheduled)',
+          description: `Office shift starts ${startLabel} (grace cutoff ${cutoffLabel})`,
+          type: 'check-in',
+          completed: false,
+        },
+        {
+          id: 'tl-out',
+          time: endLabel,
+          title: 'Check Out (Scheduled)',
+          description: 'Standard shift end',
+          type: 'check-out',
+          completed: false,
+        },
+      ]);
+    }
+  }, [attendanceHistory, user?.employeeId, attendanceCalendarPolicy, isPolicyReady]);
+
+  // Live ticker while checked in
+  useEffect(() => {
+    let interval: ReturnType<typeof setInterval>;
     if (isCheckedIn && !isCheckedOut) {
       interval = setInterval(() => {
         setWorkingDurationSeconds((prev) => prev + 1);
       }, 1000);
     }
-    return () => {
-      if (interval) clearInterval(interval);
-    };
+    return () => clearInterval(interval);
   }, [isCheckedIn, isCheckedOut]);
 
-  // Format seconds into readable format "Xh Ym Zs"
-  const formatDuration = (totalSec: number) => {
-    const hours = Math.floor(totalSec / 3600);
-    const minutes = Math.floor((totalSec % 3600) / 60);
-    const seconds = totalSec % 60;
-    return `${hours}h ${minutes}m ${seconds}s`;
+  const formatDuration = (totalSecs: number) => {
+    const hrs = Math.floor(totalSecs / 3600);
+    const mins = Math.floor((totalSecs % 3600) / 60);
+    const secs = totalSecs % 60;
+    return `${hrs}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
   };
-
-  const workingDuration = formatDuration(workingDurationSeconds);
 
   const todayStatus: 'Not Checked In' | 'Present' | 'Day Completed' = !isCheckedIn
     ? 'Not Checked In'
-    : isCheckedOut
-    ? 'Day Completed'
-    : 'Present';
+    : !isCheckedOut
+    ? 'Present'
+    : 'Day Completed';
 
-  // Acquire location via browser HTML5 Geolocation with reverse geocoding
-  const acquireLocation = async (manualLocation?: Partial<CheckInLocation>): Promise<CheckInLocation> => {
+  // Real browser geolocation WITHOUT silent office fallback on error
+  const acquireLocation = (manualLocation?: Partial<CheckInLocation>): Promise<CheckInLocation> => {
+    return new Promise((resolve, reject) => {
+      if (
+        manualLocation &&
+        typeof manualLocation.latitude === 'number' &&
+        typeof manualLocation.longitude === 'number' &&
+        Number.isFinite(manualLocation.latitude) &&
+        Number.isFinite(manualLocation.longitude) &&
+        !(manualLocation.latitude === 0 && manualLocation.longitude === 0)
+      ) {
+        const geo = verifyGeofence(manualLocation.latitude, manualLocation.longitude);
+        if (!geo.isValid) {
+          const msg = 'Valid live GPS coordinates are required.';
+          setLocationError(msg);
+          reject(new Error(msg));
+          return;
+        }
+        resolve({
+          latitude: manualLocation.latitude,
+          longitude: manualLocation.longitude,
+          accuracy: manualLocation.accuracy || 15,
+          address: manualLocation.address || 'Live GPS Location',
+          city: manualLocation.city || 'Chennai',
+          locationType: manualLocation.locationType || 'Office',
+          siteName: manualLocation.siteName,
+          notes: manualLocation.notes,
+          source:
+            manualLocation.source === 'Browser Geolocation'
+              ? 'Browser Geolocation'
+              : 'GPS (High Accuracy)',
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }),
+          mapsUrl: `https://www.google.com/maps?q=${manualLocation.latitude},${manualLocation.longitude}`,
+          isWithinGeofence: geo.isWithin,
+          geofenceDistance: geo.distance,
+          permittedRadius: geo.permittedRadius,
+        });
+        return;
+      }
+
+      if (typeof navigator === 'undefined' || !navigator.geolocation) {
+        const msg = 'Geolocation is not supported by this browser. Enable GPS to mark attendance.';
+        setLocationError(msg);
+        reject(new Error(msg));
+        return;
+      }
+
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          const lat = position.coords.latitude;
+          const lng = position.coords.longitude;
+          const geo = verifyGeofence(lat, lng);
+          resolve({
+            latitude: lat,
+            longitude: lng,
+            accuracy: Math.round(position.coords.accuracy || 20),
+            address: `Lat ${lat.toFixed(5)}, Lng ${lng.toFixed(5)}`,
+            city: 'GPS Fix',
+            locationType: 'Office',
+            source: 'GPS (High Accuracy)',
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }),
+            mapsUrl: `https://www.google.com/maps?q=${lat},${lng}`,
+            isWithinGeofence: user?.geofenceEnabled === false ? true : geo.isWithin,
+            geofenceDistance: geo.distance,
+            permittedRadius: geo.permittedRadius,
+          });
+        },
+        (err) => {
+          const msg =
+            err?.code === 1
+              ? 'Location permission denied. Enable GPS access to mark attendance.'
+              : 'Unable to acquire live GPS location. Retry with GPS enabled.';
+          setLocationError(msg);
+          reject(new Error(msg));
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+      );
+    });
+  };
+
+  const checkIn = async (manualLocation?: Partial<CheckInLocation>): Promise<CheckInLocation> => {
     setIsTrackingLocation(true);
     setLocationError(null);
-
-    const chosenType = manualLocation?.locationType || 'Office';
-
-    const geo = verifyGeofence(
-      manualLocation?.latitude || OFFICE_GEOFENCE.latitude,
-      manualLocation?.longitude || OFFICE_GEOFENCE.longitude
-    );
-
-    // If manual coordinates passed
-    if (manualLocation && manualLocation.latitude && manualLocation.longitude) {
-      const manualGeo = verifyGeofence(manualLocation.latitude, manualLocation.longitude);
-      const loc: CheckInLocation = {
-        latitude: manualLocation.latitude,
-        longitude: manualLocation.longitude,
-        accuracy: manualLocation.accuracy || 15,
-        address: manualLocation.address || 'Verified Workplace Perimeter',
-        city: manualLocation.city || 'Chennai',
-        locationType: chosenType,
-        siteName: manualLocation.siteName,
-        notes: manualLocation.notes,
-        source: manualLocation.source || 'Manual Pinpoint',
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }),
-        mapsUrl: `https://www.google.com/maps?q=${manualLocation.latitude},${manualLocation.longitude}`,
-        isWithinGeofence: manualGeo.isWithin,
-        geofenceDistance: manualGeo.distance,
-        permittedRadius: manualGeo.permittedRadius,
-      };
-      setIsTrackingLocation(false);
-      return loc;
-    }
-
-    // Try HTML5 Geolocation
-    if (typeof window !== 'undefined' && 'geolocation' in navigator) {
-      try {
-        const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
-          navigator.geolocation.getCurrentPosition(resolve, reject, {
-            enableHighAccuracy: true,
-            timeout: 9000,
-            maximumAge: 0,
-          });
-        });
-
-        const lat = Number(pos.coords.latitude.toFixed(5));
-        const lng = Number(pos.coords.longitude.toFixed(5));
-        const acc = Math.round(pos.coords.accuracy || 15);
-        const liveGeo = verifyGeofence(lat, lng);
-
-        let address = `Coordinates: ${lat}° N, ${lng}° E`;
-        let city = 'Chennai';
-
-        try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 3500);
-          const res = await fetch(
-            `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1`,
-            { signal: controller.signal }
-          );
-          clearTimeout(timer);
-          if (res.ok) {
-            const data = await res.json();
-            const addr = data.address || {};
-            const place = addr.suburb || addr.neighbourhood || addr.road || addr.industrial || addr.commercial || '';
-            const cityPart = addr.city || addr.town || addr.county || addr.state_district || 'Chennai';
-            city = cityPart;
-            if (place && cityPart) {
-              address = `${place}, ${cityPart}`;
-            } else if (data.display_name) {
-              const parts = data.display_name.split(',').map((p: string) => p.trim());
-              address = parts.slice(0, 3).join(', ');
-            }
-          }
-        } catch {
-          address = `GPS Location (${lat}° N, ${lng}° E)`;
-        }
-
-        const loc: CheckInLocation = {
-          latitude: lat,
-          longitude: lng,
-          accuracy: acc,
-          address: manualLocation?.address || address,
-          city,
-          locationType: chosenType,
-          siteName: manualLocation?.siteName,
-          notes: manualLocation?.notes,
-          source: 'GPS (High Accuracy)',
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }),
-          mapsUrl: `https://www.google.com/maps?q=${lat},${lng}`,
-          isWithinGeofence: liveGeo.isWithin,
-          geofenceDistance: liveGeo.distance,
-          permittedRadius: liveGeo.permittedRadius,
-        };
-
-        setIsTrackingLocation(false);
-        return loc;
-      } catch (err: any) {
-        let errMsg = 'Location permission unavailable or timed out.';
-        if (err?.code === 1) {
-          errMsg = 'Location permission was denied in browser. Defaulted to Office Geofence.';
-        } else if (err?.code === 2) {
-          errMsg = 'GPS coordinates unavailable. Defaulted to Office Geofence.';
-        } else if (err?.code === 3) {
-          errMsg = 'Location request timed out. Defaulted to Office Geofence.';
-        }
-        setLocationError(errMsg);
-      }
-    } else {
-      setLocationError('Geolocation is not supported by your browser. Defaulted to Office Geofence.');
-    }
-
-    // Default fallback geofence for Science & Industrial Resources
-    const fallbackLoc: CheckInLocation = {
-      latitude: OFFICE_GEOFENCE.latitude,
-      longitude: OFFICE_GEOFENCE.longitude,
-      accuracy: 12,
-      address: manualLocation?.address || OFFICE_GEOFENCE.address,
-      city: 'Chromepet, Tambaram',
-      locationType: chosenType,
-      siteName: manualLocation?.siteName || OFFICE_GEOFENCE.name,
-      notes: manualLocation?.notes,
-      source: 'Office Geofence',
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }),
-      mapsUrl: `https://www.google.com/maps?q=${OFFICE_GEOFENCE.latitude},${OFFICE_GEOFENCE.longitude}`,
-      isWithinGeofence: geo.isWithin,
-      geofenceDistance: geo.distance,
-      permittedRadius: geo.permittedRadius,
-    };
-
-    setIsTrackingLocation(false);
-    return fallbackLoc;
-  };
-
-  // Check In action with real-time location tracking
-  const checkIn = async (manualLocation?: Partial<CheckInLocation>) => {
-    const loc = await acquireLocation(manualLocation);
-    const now = new Date();
-    const formatted = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
-
-    const empId = user?.employeeId || 'EMP41001';
-    const userId = user?.id;
-
-    setIsCheckedIn(true);
-    setIsCheckedOut(false);
-    setCheckInTime(formatted);
-    setCheckInLocation(loc);
-    setWorkingDurationSeconds(0);
-
     try {
-      sessionStorage.setItem(
-        getEmpStorageKey(empId),
-        JSON.stringify({
-          isCheckedIn: true,
-          isCheckedOut: false,
-          checkInTime: formatted,
-          checkOutTime: null,
-          checkInLocation: loc,
-          workingDurationSeconds: 0,
-        })
-      );
-      sessionStorage.removeItem('msir_checked_in');
-      sessionStorage.removeItem('msir_checked_out');
-      sessionStorage.removeItem('msir_checkin_time');
-      sessionStorage.removeItem('msir_checkout_time');
-      sessionStorage.removeItem('msir_checkin_location');
-      localStorage.setItem('msir_checkin_location', JSON.stringify(loc));
-    } catch {}
-
-    setTimelineItems((prev) => [
-      {
-        id: `tl-${Date.now()}`,
-        time: formatted,
-        title: 'Check In',
-        description: `GPS Verified at ${loc.address} (${loc.latitude}° N, ${loc.longitude}° E • ±${loc.accuracy}m)`,
-        type: 'check-in',
-        completed: true,
-        location: loc.address,
-        mapsUrl: loc.mapsUrl,
-      },
-      ...prev.filter((i) => i.type !== 'check-in'),
-    ]);
-
-    // Office timings: 09:00 AM to 05:30 PM.
-    // Grace cutoff: 09:10 AM. Punches after 09:10 AM are automatically marked as Half Day Leave.
-    const currentMinutes = now.getHours() * 60 + now.getMinutes();
-    const cutoffMinutes = 9 * 60 + 10; // 09:10 AM = 550 minutes
-    const isAfterCutoff = currentMinutes > cutoffMinutes;
-    const punchStatus: AttendanceStatus = isAfterCutoff ? 'Half Day Leave' : 'Present';
-
-    const todayStr = now.toISOString().split('T')[0];
-    const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-
-    // Update history record today
-    const newRecord: DailyAttendanceRecord = {
-      id: `ATT-${Date.now()}`,
-      date: todayStr,
-      dayName: dayNames[now.getDay()],
-      checkIn: formatted,
-      checkOut: null,
-      workingHours: 'In Progress',
-      workingMinutes: 0,
-      breakDuration: '-',
-      status: punchStatus,
-      location: loc.address,
-      mapsUrl: loc.mapsUrl,
-      locationData: loc,
-      note: isAfterCutoff
-        ? `Late check-in at ${formatted} (after 09:10 AM grace cutoff) • Marked as Half Day Leave`
-        : `On-time check-in at ${formatted} • Shift 09:00 AM - 05:30 PM`,
-    };
-
-    setAttendanceHistory((prev) => {
-      const filtered = prev.filter((rec) => rec.date !== todayStr);
-      return [newRecord, ...filtered];
-    });
-
-    // Save attendance punch to cloud database
-    dbService.saveAttendanceRecord(newRecord);
-
-    // Update employees directory so Admin and Manager see real-time status & location
-    setEmployees((prev) =>
-      prev.map((emp) => {
-        if (emp.employeeId === empId || emp.id === userId || (empId === 'EMP41001' && emp.id === 'EMP-01')) {
-          const updatedEmp: EmployeeDirectoryItem = {
-            ...emp,
-            todayStatus: punchStatus,
-            todayCheckIn: formatted,
-            todayLocation: loc.address,
-            todayLocationType: loc.locationType,
-            todayCoordinates: { lat: loc.latitude, lng: loc.longitude },
-            todayMapsUrl: loc.mapsUrl,
-          };
-          dbService.saveEmployee(updatedEmp);
-          return updatedEmp;
-        }
-        return emp;
-      })
-    );
-
-    if (isAfterCutoff) {
+      const loc = await acquireLocation(manualLocation);
+      const res = await punchAttendanceApi<{ record: DailyAttendanceRecord }>({
+        action: 'check-in',
+        location: loc,
+      });
+      const rec = res.record;
+      setAttendanceHistory((prev) => {
+        const filtered = prev.filter((r) => r.id !== rec.id);
+        return [rec, ...filtered];
+      });
       addNotification(
-        'Check-In: Half Day Leave Marked',
-        `Checked in at ${formatted} (past 09:10 AM cutoff). Office shift is 09:00 AM - 05:30 PM. Attendance marked as Half Day Leave.`,
+        rec.status === 'Half Day Leave' ? 'Check-In: Half Day Leave Marked' : 'Attendance Marked (On Time)',
+        `Server verified check-in at ${rec.checkIn} (${rec.status}).`,
         'attendance'
       );
-    } else {
-      addNotification(
-        'Attendance Marked (On Time)',
-        `Checked in on time at ${formatted} from ${loc.address} (Shift 09:00 AM - 05:30 PM).`,
-        'attendance'
-      );
+      return (rec.locationData as CheckInLocation) || loc;
+    } catch (err: any) {
+      const msg = err?.message || 'Check-in failed.';
+      setLocationError(msg);
+      addNotification('Check-In Blocked', msg, 'attendance');
+      throw err;
+    } finally {
+      setIsTrackingLocation(false);
     }
-
-    return loc;
   };
 
-  const refreshLocation = async () => {
+  const refreshLocation = async (): Promise<CheckInLocation> => {
     const loc = await acquireLocation();
     setCheckInLocation(loc);
-    try {
-      const empId = user?.employeeId || 'EMP41001';
-      sessionStorage.setItem(
-        getEmpStorageKey(empId),
-        JSON.stringify({
-          isCheckedIn,
-          isCheckedOut,
-          checkInTime,
-          checkOutTime,
-          checkInLocation: loc,
-          workingDurationSeconds,
-        })
-      );
-      localStorage.setItem('msir_checkin_location', JSON.stringify(loc));
-    } catch {}
     return loc;
   };
 
-  // Check Out action with GPS location tracking
-  const checkOut = async (manualLocation?: Partial<CheckInLocation>) => {
+  const checkOut = async (manualLocation?: Partial<CheckInLocation>): Promise<CheckInLocation> => {
     setIsTrackingLocation(true);
     setLocationError(null);
-
-    const loc = await acquireLocation(manualLocation);
-    const now = new Date();
-    const formatted = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
-    const empId = user?.employeeId || 'EMP41001';
-    const userId = user?.id;
-
-    setIsCheckedOut(true);
-    setCheckOutTime(formatted);
-    setCheckOutLocation(loc);
-    setIsTrackingLocation(false);
-
     try {
-      sessionStorage.setItem(
-        getEmpStorageKey(empId),
-        JSON.stringify({
-          isCheckedIn: true,
-          isCheckedOut: true,
-          checkInTime: checkInTime || formatted,
-          checkOutTime: formatted,
-          checkInLocation,
-          checkOutLocation: loc,
-          workingDurationSeconds,
-        })
+      const loc = await acquireLocation(manualLocation);
+      const res = await punchAttendanceApi<{ record: DailyAttendanceRecord }>({
+        action: 'check-out',
+        location: loc,
+      });
+      const rec = res.record;
+      setAttendanceHistory((prev) => prev.map((r) => (r.id === rec.id ? rec : r)));
+      addNotification(
+        'Check-Out Recorded',
+        `Shift completed at ${rec.checkOut} (${rec.workingHours} worked).`,
+        'attendance'
       );
-      sessionStorage.removeItem('msir_checked_in');
-      sessionStorage.removeItem('msir_checked_out');
-      sessionStorage.removeItem('msir_checkin_time');
-      sessionStorage.removeItem('msir_checkout_time');
-      sessionStorage.removeItem('msir_checkin_location');
-      localStorage.setItem('msir_checkout_location', JSON.stringify(loc));
-    } catch {}
-
-    // Update check out in timeline
-    setTimelineItems((prev) =>
-      prev.map((item) =>
-        item.type === 'check-out'
-          ? {
-              ...item,
-              time: formatted,
-              completed: true,
-              description: `Shift completed & GPS verified checkout at ${loc.address} (${loc.latitude.toFixed(4)}° N, ${loc.longitude.toFixed(4)}° E • ±${loc.accuracy}m)`,
-              location: loc.address,
-              mapsUrl: loc.mapsUrl,
-            }
-          : item
-      )
-    );
-
-    // Update history today record
-    const hours = Math.floor(workingDurationSeconds / 3600);
-    const minutes = Math.floor((workingDurationSeconds % 3600) / 60);
-    const formattedHours = `${hours}h ${minutes}m`;
-
-    let updatedHistoryRecord: DailyAttendanceRecord | null = null;
-    setAttendanceHistory((prev) =>
-      prev.map((item, idx) => {
-        if (idx === 0) {
-          updatedHistoryRecord = {
-            ...item,
-            checkOut: formatted,
-            workingHours: formattedHours,
-            workingMinutes: Math.floor(workingDurationSeconds / 60),
-            checkOutLocation: loc.address,
-            checkOutLocationData: loc,
-            checkOutMapsUrl: loc.mapsUrl,
-          };
-          return updatedHistoryRecord;
-        }
-        return item;
-      })
-    );
-
-    if (updatedHistoryRecord) {
-      dbService.saveAttendanceRecord(updatedHistoryRecord);
+      return (rec.checkOutLocationData as CheckInLocation) || loc;
+    } catch (err: any) {
+      const msg = err?.message || 'Check-out failed.';
+      setLocationError(msg);
+      addNotification('Check-Out Blocked', msg, 'attendance');
+      throw err;
+    } finally {
+      setIsTrackingLocation(false);
     }
-
-    // Update employees directory for THIS employee
-    setEmployees((prev) =>
-      prev.map((emp) => {
-        if (emp.employeeId === empId || emp.id === userId || (empId === 'EMP41001' && emp.id === 'EMP-01')) {
-          const updatedEmp: EmployeeDirectoryItem = {
-            ...emp,
-            todayCheckOut: formatted,
-            todayCheckOutLocation: loc.address,
-            todayCheckOutCoordinates: { lat: loc.latitude, lng: loc.longitude },
-            todayCheckOutMapsUrl: loc.mapsUrl,
-            todayCheckOutLocationType: loc.locationType,
-            todayCheckOutLocationData: loc,
-          };
-          dbService.saveEmployee(updatedEmp);
-          return updatedEmp;
-        }
-        return emp;
-      })
-    );
-
-    addNotification(
-      'Check Out Recorded with Location',
-      `Shift ended at ${formatted} from ${loc.address} (${loc.locationType}). Total duration: ${formattedHours}. Rest well!`,
-      'attendance'
-    );
-
-    return loc;
   };
 
   const resetDay = () => {
-    const empId = user?.employeeId || 'EMP41001';
-    const userId = user?.id;
-
-    setIsCheckedIn(false);
-    setIsCheckedOut(false);
-    setCheckInTime(null);
-    setCheckOutTime(null);
-    setCheckInLocation(null);
-    setCheckOutLocation(null);
-    setWorkingDurationSeconds(0);
-    try {
-      sessionStorage.removeItem(getEmpStorageKey(empId));
-      sessionStorage.removeItem('msir_checked_in');
-      sessionStorage.removeItem('msir_checked_out');
-      sessionStorage.removeItem('msir_checkin_time');
-      sessionStorage.removeItem('msir_checkout_time');
-      sessionStorage.removeItem('msir_checkin_location');
-      localStorage.removeItem('msir_checkin_location');
-      localStorage.removeItem('msir_checkout_location');
-    } catch {}
-
-    setTimelineItems([
-      {
-        id: 'tl-1',
-        time: '09:00 AM',
-        title: 'Check In (Scheduled)',
-        description: 'General Shift (09:00 AM - 05:30 PM • Cutoff: 09:10 AM). Awaiting entry punch.',
-        type: 'check-in',
-        completed: false,
-      },
-      {
-        id: 'tl-2',
-        time: '01:00 PM',
-        title: 'Lunch Break (Scheduled)',
-        description: 'Standard 45-minute meal break',
-        type: 'break-start',
-        completed: false,
-      },
-      {
-        id: 'tl-3',
-        time: '01:45 PM',
-        title: 'Back to Work',
-        description: 'Resumed workstation activity',
-        type: 'break-end',
-        completed: false,
-      },
-      {
-        id: 'tl-4',
-        time: '05:30 PM',
-        title: 'Check Out',
-        description: 'Scheduled end of day shift (05:30 PM)',
-        type: 'check-out',
-        completed: false,
-      },
-    ]);
-
-    setAttendanceHistory((prev) =>
-      prev.map((rec, idx) =>
-        idx === 0
-          ? {
-              ...rec,
-              checkIn: null,
-              checkOut: null,
-              workingHours: '-',
-              workingMinutes: 0,
-              status: 'Absent',
-              note: 'Scheduled General Shift (09:00 AM - 05:30 PM)',
-            }
-          : rec
-      )
-    );
-
-    setEmployees((prev) =>
-      prev.map((emp) =>
-        emp.employeeId === empId || emp.id === userId || (empId === 'EMP41001' && emp.id === 'EMP-01')
-          ? {
-              ...emp,
-              todayStatus: 'Absent' as any,
-              todayCheckIn: undefined,
-              todayCheckOut: undefined,
-              todayLocation: undefined,
-            }
-          : emp
-      )
+    addNotification(
+      'Protected Record',
+      'Attendance punches are server-locked. Submit a Regularization Request for corrections.',
+      'system'
     );
   };
 
   const addTimelineNote = (title: string, description: string) => {
     const now = new Date();
-    const formatted = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
     setTimelineItems((prev) => [
       ...prev,
       {
         id: `tl-${Date.now()}`,
-        time: formatted,
+        time: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }),
         title,
         description,
         type: 'meeting',
@@ -982,449 +756,371 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     ]);
   };
 
-  // Apply Leave
-  const applyLeave = (req: Omit<LeaveRequest, 'id' | 'status' | 'appliedDate'>) => {
-    const newReq: LeaveRequest = {
-      ...req,
-      id: `LR-${Math.floor(1000 + Math.random() * 9000)}`,
-      status: 'Pending',
-      appliedDate: new Date().toISOString().split('T')[0],
-    };
-    setLeaveRequests((prev) => [newReq, ...prev]);
-    dbService.saveLeaveRequest(newReq);
+  const getEmployeeLeaveBalances = (employeeId?: string): EmployeeLeaveBalanceBreakdown => {
+    const id = employeeId || user?.employeeId || '';
+    return employeeBalancesMap[id] || DEFAULT_BALANCES;
+  };
 
-    // Update available balance preview
-    setLeaveBalances((prev) =>
-      prev.map((bal) =>
-        bal.type === req.leaveType
-          ? { ...bal, available: Math.max(0, bal.available - req.days), used: bal.used + req.days }
-          : bal
-      )
-    );
+  const personalBreakdown = getEmployeeLeaveBalances(user?.employeeId);
+  const leaveBalances: LeaveBalance[] = [
+    { type: 'Casual Leave', ...personalBreakdown.casualLeave, color: initialLeaveBalances[0].color },
+    { type: 'Sick Leave', ...personalBreakdown.sickLeave, color: initialLeaveBalances[1].color },
+    { type: 'Earned Leave', ...personalBreakdown.earnedLeave, color: initialLeaveBalances[2].color },
+  ];
 
+  const applyLeave = async (request: Omit<LeaveRequest, 'id' | 'status' | 'appliedDate'>) => {
+    if (!companyId || !user?.employeeId) return;
+    const res = await submitLeaveRequestApi<{ success: boolean; request: LeaveRequest }>({
+      category: request.category,
+      leaveType: request.leaveType,
+      fromDate: request.fromDate,
+      toDate: request.toDate,
+      permissionTime: request.permissionTime,
+      days: request.days,
+      reason: request.reason,
+      attachmentName: request.attachmentName,
+    });
+    if (res.request) {
+      setLeaveRequests((prev) => [res.request, ...prev.filter((r) => r.id !== res.request.id)]);
+    }
     addNotification(
-      'Leave Request Submitted',
-      `Your request for ${req.leaveType} (${req.days} days) is pending manager review.`,
+      request.category === 'Permission' ? 'Permission Request Sent' : 'Leave Application Submitted',
+      `Your ${request.leaveType} request (${request.fromDate}) is pending review.`,
       'leave'
     );
   };
 
-  const cancelLeaveRequest = (id: string) => {
+  const cancelLeaveRequest = async (id: string) => {
+    if (!companyId) return;
+    await cancelLeaveRequestApi(id);
     setLeaveRequests((prev) => prev.filter((r) => r.id !== id));
-    dbService.deleteLeaveRequest(id);
-    addNotification('Leave Request Cancelled', 'The pending leave request was removed.', 'leave');
+    addNotification('Leave Request Cancelled', 'Your pending leave application was cancelled.', 'leave');
   };
 
-  // Admin Leave & Permission Approvals
-  const approveLeave = (
-    id: string,
-    adminRemarks: string = 'Approved by HR Administrator',
-    reviewerName: string = 'HR Administrator'
-  ) => {
-    const reviewedAt = new Date().toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
-    const targetReq = leaveRequests.find((l) => l.id === id);
-
-    if (targetReq && targetReq.status !== 'Approved') {
-      const empId = targetReq.employeeId || 'EMP41001';
-      const isPermission =
-        targetReq.category === 'Permission' ||
-        targetReq.leaveType.toLowerCase().includes('permission');
-
-      setEmployeeBalancesMap((prev) => {
-        const current = prev[empId] || {
-          casualLeave: { available: 8, total: 12, used: 4 },
-          sickLeave: { available: 5, total: 8, used: 3 },
-          earnedLeave: { available: 12, total: 18, used: 6 },
-          permissionsRemaining: 2,
-          permissionsTotal: 2,
-        };
-
-        if (isPermission) {
-          return {
-            ...prev,
-            [empId]: {
-              ...current,
-              permissionsRemaining: Math.max(0, current.permissionsRemaining - 1),
-            },
-          };
-        }
-
-        const days = targetReq.days || 1;
-        const leaveKey: 'casualLeave' | 'sickLeave' | 'earnedLeave' =
-          targetReq.leaveType === 'Sick Leave'
-            ? 'sickLeave'
-            : targetReq.leaveType === 'Earned Leave'
-            ? 'earnedLeave'
-            : 'casualLeave';
-
-        const updatedCat = {
-          ...current[leaveKey],
-          available: Math.max(0, current[leaveKey].available - days),
-          used: current[leaveKey].used + days,
-        };
-
-        return {
-          ...prev,
-          [empId]: {
-            ...current,
-            [leaveKey]: updatedCat,
-          },
-        };
-      });
-
-      // If approved request is for logged-in user, also sync leaveBalances state
-      if ((empId === 'EMP41001' || empId === '015212' || empId === 'E12345') && !isPermission) {
-        setLeaveBalances((prev) =>
-          prev.map((bal) =>
-            bal.type === targetReq.leaveType
-              ? {
-                  ...bal,
-                  available: Math.max(0, bal.available - targetReq.days),
-                  used: bal.used + targetReq.days,
-                }
-              : bal
-          )
-        );
-      }
+  const approveLeave = async (id: string, adminRemarks?: string) => {
+    await approvalActionApi({
+      entity: 'leave',
+      requestId: id,
+      decision: 'Approved',
+      remarks: adminRemarks,
+    });
+    if (companyId && user?.employeeId) {
+      const updated = await dbService.getLeaveBalances(
+        companyId,
+        role,
+        user.employeeId,
+        employees.map((e) => e.employeeId)
+      );
+      setEmployeeBalancesMap(updated);
     }
-
-    setLeaveRequests((prev) => {
-      const updatedList = prev.map((l) =>
-        l.id === id
-          ? {
-              ...l,
-              status: 'Approved' as const,
-              reviewedBy: reviewerName || 'HR Administrator',
-              reviewedAt,
-              adminRemarks,
-            }
-          : l
-      );
-      const updatedItem = updatedList.find((l) => l.id === id);
-      if (updatedItem) dbService.saveLeaveRequest(updatedItem);
-      return updatedList;
-    });
-    addNotification('Leave / Permission Approved', `Request ${id} was approved by ${reviewerName || 'HR Administrator'}.`, 'leave');
+    void refreshCompOffData();
+    addNotification('Leave Approved', `Leave request ${id} approved securely.`, 'leave');
   };
 
-  const rejectLeave = (
-    id: string,
-    adminRemarks: string = 'Rejected by HR Administrator',
-    reviewerName: string = 'HR Administrator'
-  ) => {
-    const reviewedAt = new Date().toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
-    setLeaveRequests((prev) => {
-      const updatedList = prev.map((l) =>
-        l.id === id
-          ? {
-              ...l,
-              status: 'Rejected' as const,
-              reviewedBy: reviewerName || 'HR Administrator',
-              reviewedAt,
-              adminRemarks,
-            }
-          : l
-      );
-      const updatedItem = updatedList.find((l) => l.id === id);
-      if (updatedItem) dbService.saveLeaveRequest(updatedItem);
-      return updatedList;
+  const rejectLeave = async (id: string, adminRemarks?: string) => {
+    await approvalActionApi({
+      entity: 'leave',
+      requestId: id,
+      decision: 'Rejected',
+      remarks: adminRemarks,
     });
-    addNotification('Leave / Permission Rejected', `Request ${id} was rejected by ${reviewerName || 'Administrator'}: ${adminRemarks}`, 'leave');
+    addNotification('Leave Rejected', `Leave request ${id} rejected.`, 'leave');
   };
 
-  // Attendance Regularization (Missed Attendance Application)
-  const applyRegularization = (
+  const applyRegularization = async (
     req: Omit<RegularizationRequest, 'id' | 'status' | 'appliedDate' | 'reviewedBy' | 'reviewedAt' | 'adminRemarks'>
   ) => {
-    const newReq: RegularizationRequest = {
-      ...req,
-      id: `REG-${Math.floor(2050 + Math.random() * 9000)}`,
-      status: 'Pending',
-      appliedDate: new Date().toISOString().split('T')[0],
-    };
+    if (!companyId || !user?.employeeId) return;
 
-    setRegularizationRequests((prev) => [newReq, ...prev]);
-    dbService.saveRegularizationRequest(newReq);
+    const duplicate = regularizationRequests.find(
+      (r) =>
+        r.employeeId === user.employeeId &&
+        r.date === req.date &&
+        (r.status === 'Pending' || r.status === 'Approved')
+    );
+    if (duplicate) {
+      throw new Error(`A ${duplicate.status} regularization request already exists for ${req.date}.`);
+    }
 
+    const res = await submitRegularizationApi<{ success: boolean; request: RegularizationRequest }>({
+      date: req.date,
+      punchType: req.punchType,
+      requestedCheckIn: req.requestedCheckIn,
+      requestedCheckOut: req.requestedCheckOut,
+      category: req.category,
+      reason: req.reason,
+    });
+    if (res.request) {
+      setRegularizationRequests((prev) => [res.request, ...prev.filter((r) => r.id !== res.request.id)]);
+    }
     addNotification(
       'Regularization Submitted',
-      `Missed attendance request for ${req.date} submitted. Attendance will be marked after Manager/Admin approval.`,
+      `Attendance correction request for ${req.date} submitted for review.`,
       'attendance'
     );
   };
 
-  // Manager or Admin approves regularization: Only then the attendance is granted & marked Present
-  const approveRegularization = (
-    id: string,
-    adminRemarks: string = 'Approved by HR Administrator',
-    reviewerName: string = 'HR Administrator'
-  ) => {
-    const target = regularizationRequests.find((r) => r.id === id);
-    if (!target) return;
-
-    const reviewedAt = new Date().toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
-
-    // 1. Update regularization request state to Approved & sync to DB
-    setRegularizationRequests((prev) => {
-      const updatedList = prev.map((r) =>
-        r.id === id
-          ? {
-              ...r,
-              status: 'Approved' as const,
-              adminRemarks,
-              reviewedBy: reviewerName || 'HR Administrator',
-              reviewedAt,
-            }
-          : r
-      );
-      const updated = updatedList.find((r) => r.id === id);
-      if (updated) dbService.saveRegularizationRequest(updated);
-      return updatedList;
-    });
-
-    // 2. Automatically regularize the attendance history record: change status to 'Present'
-    setAttendanceHistory((prev) => {
-      const exists = prev.find((item) => item.date === target.date);
-      if (exists) {
-        const updated = prev.map((item) =>
-          item.date === target.date
-            ? {
-                ...item,
-                checkIn: target.requestedCheckIn,
-                checkOut: target.requestedCheckOut,
-                workingHours: '8h 30m',
-                workingMinutes: 510,
-                status: 'Present' as const,
-                note: `Regularized by ${reviewerName || 'Admin'}: ${adminRemarks}`,
-              }
-            : item
-        );
-        const record = updated.find((item) => item.date === target.date);
-        if (record) dbService.saveAttendanceRecord(record);
-        return updated;
-      } else {
-        const dateObj = new Date(target.date);
-        const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-        const newRecord: DailyAttendanceRecord = {
-          id: `ATT-REG-${Date.now()}`,
-          date: target.date,
-          dayName: dayNames[dateObj.getDay()] || 'Weekday',
-          checkIn: target.requestedCheckIn,
-          checkOut: target.requestedCheckOut,
-          workingHours: '8h 30m',
-          workingMinutes: 510,
-          breakDuration: '45m',
-          status: 'Present',
-          note: `Regularized by ${reviewerName || 'Admin'}: ${adminRemarks}`,
-        };
-        dbService.saveAttendanceRecord(newRecord);
-        return [newRecord, ...prev];
-      }
-    });
-
-    // 3. Update employee directory status if matched
-    setEmployees((prev) =>
-      prev.map((emp) =>
-        emp.employeeId === target.employeeId
-          ? { ...emp, todayStatus: 'Present', todayCheckIn: target.requestedCheckIn }
-          : emp
-      )
-    );
-
-    // 4. Send official notification
-    addNotification(
-      'Regularization Approved',
-      `Attendance for ${target.employeeName} on ${target.date} has been regularized and confirmed as Present by ${reviewerName || 'Administrator'}.`,
-      'attendance'
-    );
+  const upsertCompOffCreditState = (credit: CompOffCredit) => {
+    setCompOffCredits((prev) => [credit, ...prev.filter((c) => c.id !== credit.id)]);
   };
 
-  // Manager or Admin rejects regularization: remains Absent/Unapproved
-  const rejectRegularization = (
-    id: string,
-    adminRemarks: string = 'Rejected by HR Administrator',
-    reviewerName: string = 'HR Administrator'
-  ) => {
-    const target = regularizationRequests.find((r) => r.id === id);
-    if (!target) return;
-
-    const reviewedAt = new Date().toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
-
-    setRegularizationRequests((prev) => {
-      const updatedList = prev.map((r) =>
-        r.id === id
-          ? {
-              ...r,
-              status: 'Rejected' as const,
-              adminRemarks,
-              reviewedBy: reviewerName || 'HR Administrator',
-              reviewedAt,
-            }
-          : r
-      );
-      const updated = updatedList.find((r) => r.id === id);
-      if (updated) dbService.saveRegularizationRequest(updated);
-      return updatedList;
+  const awardSundayCompOff = async (employeeId: string, date: string): Promise<CompOffCredit> => {
+    const res = await compOffActionApi<{ success: boolean; credit: CompOffCredit }>({
+      action: 'earn_sunday',
+      employeeId,
+      date,
     });
+    upsertCompOffCreditState(res.credit);
+    void refreshCompOffData();
+    addNotification('Comp Off Awarded', `Awarded 1 Comp Off credit to ${employeeId} for Sunday ${date}.`, 'leave');
+    return res.credit;
+  };
 
+  const rejectSundayCompOff = async (
+    employeeId: string,
+    date: string,
+    rejectionReason: string
+  ): Promise<CompOffCredit> => {
+    const res = await compOffActionApi<{ success: boolean; credit: CompOffCredit }>({
+      action: 'reject_sunday',
+      employeeId,
+      date,
+      rejectionReason,
+    });
+    upsertCompOffCreditState(res.credit);
+    void refreshCompOffData();
     addNotification(
-      'Regularization Rejected',
-      `Missed attendance request for ${target.date} was rejected by ${reviewerName || 'Administrator'}: ${adminRemarks}`,
-      'attendance'
+      'Sunday Attendance Rejected',
+      `Sunday Comp Off claim for ${employeeId} (${date}) was rejected.`,
+      'leave'
     );
+    return res.credit;
+  };
+
+  const generateCompOffPayout = async (
+    employeeId: string,
+    monthKey: string,
+    remarks?: string
+  ): Promise<CompOffPayout> => {
+    const res = await compOffActionApi<{ success: boolean; payout: CompOffPayout }>({
+      action: 'generate_payout',
+      employeeId,
+      monthKey,
+      remarks,
+    });
+    await refreshCompOffData();
+    addNotification(
+      'Comp Off Payout Generated',
+      `Month-end Comp Off cash payout ₹${res.payout.totalPayoutAmount.toFixed(2)} processed for ${employeeId} (${monthKey}).`,
+      'system'
+    );
+    return res.payout;
+  };
+
+  const approveRegularization = async (id: string, adminRemarks?: string) => {
+    await approvalActionApi({
+      entity: 'regularization',
+      requestId: id,
+      decision: 'Approved',
+      remarks: adminRemarks,
+    });
+    addNotification('Regularization Approved', `Correction request ${id} approved.`, 'attendance');
+  };
+
+  const rejectRegularization = async (id: string, adminRemarks?: string) => {
+    await approvalActionApi({
+      entity: 'regularization',
+      requestId: id,
+      decision: 'Rejected',
+      remarks: adminRemarks,
+    });
+    addNotification('Regularization Rejected', `Correction request ${id} rejected.`, 'attendance');
   };
 
   const pendingRegularizationCount = regularizationRequests.filter((r) => r.status === 'Pending').length;
 
-  // Task actions
   const toggleTaskStatus = (id: string) => {
     setTasks((prev) =>
-      prev.map((t) => {
-        if (t.id === id) {
-          const isDone = t.status === 'Completed';
-          return {
-            ...t,
-            status: isDone ? 'In Progress' : 'Completed',
-            category: isDone ? 'Today' : 'Completed',
-          };
-        }
-        return t;
-      })
+      prev.map((t) =>
+        t.id === id
+          ? {
+              ...t,
+              status: t.status === 'Completed' ? 'In Progress' : 'Completed',
+              category: t.status === 'Completed' ? 'Today' : 'Completed',
+            }
+          : t
+      )
     );
   };
 
   const addTask = (newTask: Omit<TaskItem, 'id'>) => {
-    const item: TaskItem = {
-      ...newTask,
-      id: `TSK-${Math.floor(400 + Math.random() * 500)}`,
-    };
+    const item: TaskItem = { ...newTask, id: `TSK-${Date.now()}` };
     setTasks((prev) => [item, ...prev]);
-    addNotification('New Task Created', `Task "${item.title}" added to your list.`, 'task');
+    addNotification('New Task Created', `Task "${item.title}" added.`, 'task');
   };
 
-  // Notification actions
   const unreadNotificationCount = notifications.filter((n) => !n.read).length;
-
-  const markNotificationAsRead = (id: string) => {
+  const markNotificationAsRead = (id: string) =>
     setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
-  };
-
-  const markAllNotificationsAsRead = () => {
+  const markAllNotificationsAsRead = () =>
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
-  };
 
-  const addNotification = (title: string, message: string, type: NotificationItem['type'] = 'system') => {
-    const newNotif: NotificationItem = {
-      id: `NOTIF-${Date.now()}`,
-      title,
-      message,
-      time: 'Just now',
-      type,
-      read: false,
-    };
-    setNotifications((prev) => [newNotif, ...prev]);
-  };
-
-  // Employee Directory actions
-  const addEmployee = (emp: Omit<EmployeeDirectoryItem, 'id'>) => {
-    const lat = emp.todayCoordinates?.lat || OFFICE_GEOFENCE.latitude;
-    const lng = emp.todayCoordinates?.lng || OFFICE_GEOFENCE.longitude;
-    const geo = verifyGeofence(lat, lng);
-    const created: EmployeeDirectoryItem = {
-      ...emp,
-      id: `EMP-${Math.floor(100 + Math.random() * 900)}`,
-      geofenceEnabled: emp.geofenceEnabled !== undefined ? emp.geofenceEnabled : true,
-      assignedGeofence: emp.assignedGeofence || 'Science & Industrial Resources (Chromepet, Tambaram • 2km)',
-      isWithinGeofence: emp.geofenceEnabled === false ? true : geo.isWithin,
-      geofenceDistance: geo.distance,
-    };
-    setEmployees((prev) => [created, ...prev]);
-    dbService.saveEmployee(created);
-    addNotification('Employee Added', `${emp.fullName} has been added to the directory.`, 'system');
-  };
-
-  const updateEmployee = (id: string, updates: Partial<EmployeeDirectoryItem>) => {
-    setEmployees((prev) =>
-      prev.map((emp) => {
-        if (emp.id === id) {
-          const updated = { ...emp, ...updates };
-          if (updates.todayCoordinates) {
-            const geo = verifyGeofence(updates.todayCoordinates.lat, updates.todayCoordinates.lng);
-            updated.isWithinGeofence = updated.geofenceEnabled === false ? true : geo.isWithin;
-            updated.geofenceDistance = geo.distance;
-          }
-          dbService.saveEmployee(updated);
-          return updated;
-        }
-        return emp;
-      })
-    );
-  };
-
-  const deleteEmployee = (id: string) => {
-    const target = employees.find((e) => e.id === id);
-    if (target) {
-      dbService.deleteEmployee(target.employeeId);
-    }
-    setEmployees((prev) => prev.filter((emp) => emp.id !== id));
-  };
-
-  const toggleEmployeeStatus = (id: string) => {
-    setEmployees((prev) =>
-      prev.map((emp) => {
-        if (emp.id === id) {
-          const newStatus: EmployeeDirectoryItem['status'] = emp.status === 'Inactive' ? 'Active' : 'Inactive';
-          const notificationTitle = newStatus === 'Active' ? 'Employee Activated' : 'Employee Deactivated';
-          const notificationMsg =
-            newStatus === 'Active'
-              ? `${emp.fullName} (${emp.employeeId}) account has been re-activated. Login access is granted.`
-              : `${emp.fullName} (${emp.employeeId}) account has been deactivated. Login access is now blocked.`;
-          addNotification(notificationTitle, notificationMsg, 'system');
-          const updated = {
-            ...emp,
-            status: newStatus,
-            todayStatus: (newStatus === 'Inactive' ? 'Absent' : emp.todayStatus) as EmployeeDirectoryItem['todayStatus'],
-          };
-          dbService.saveEmployee(updated);
-          return updated;
-        }
-        return emp;
-      })
-    );
-  };
-
-  const importEmployees = (newEmployees: EmployeeDirectoryItem[]) => {
-    setEmployees((prev) => {
-      const incomingIds = new Set(newEmployees.map((e) => e.employeeId.toUpperCase()));
-      const filtered = prev.filter((e) => !incomingIds.has(e.employeeId.toUpperCase()));
-      const combined = [...newEmployees, ...filtered];
-      try {
-        localStorage.setItem('msir_employees_directory', JSON.stringify(combined));
-      } catch {}
-      return combined;
+  // Server-enforced Admin Employee Management operations
+  const addEmployee = async (empPayload: any) => {
+    const res = await adminEmployeesApi<{ employee: EmployeeDirectoryItem; tempPassword: string }>({
+      action: 'create',
+      payload: empPayload,
     });
-    dbService.bulkSaveEmployees(newEmployees);
-    addNotification('Employees Imported', `Successfully imported ${newEmployees.length} employee accounts.`, 'system');
+    addNotification('Employee Account Created', `${res.employee.fullName} (${res.employee.employeeId}) provisioned securely.`, 'system');
+    return res;
+  };
+
+  const updateEmployee = async (idOrEmpId: string, updates: any) => {
+    const target = employees.find((e) => e.id === idOrEmpId || e.employeeId === idOrEmpId);
+    const employeeId = target?.employeeId || idOrEmpId;
+    await adminEmployeesApi({
+      action: 'update',
+      payload: { ...updates, employeeId },
+    });
+    addNotification('Employee Updated', `Directory record ${employeeId} updated.`, 'system');
+  };
+
+  const deleteEmployee = async (
+    idOrEmpId: string,
+    options?: { relievingDate?: string; relieveReason?: string; relieveNotes?: string }
+  ) => {
+    const target = employees.find((e) => e.id === idOrEmpId || e.employeeId === idOrEmpId);
+    const employeeId = target?.employeeId || idOrEmpId;
+    const effectiveRelievingDate =
+      options?.relievingDate || getCompanyDateString(attendanceCalendarPolicy?.timezone);
+    await adminEmployeesApi({
+      action: 'set_status',
+      payload: {
+        employeeId,
+        status: 'Inactive',
+        relievingDate: effectiveRelievingDate,
+        ...(options?.relieveReason ? { relieveReason: options.relieveReason } : {}),
+        ...(options?.relieveNotes ? { relieveNotes: options.relieveNotes } : {}),
+      },
+    });
+    addNotification(
+      'Employee Deactivated & Relieved',
+      `Account ${employeeId} marked Inactive (relieving date: ${effectiveRelievingDate}) and access revoked.`,
+      'system'
+    );
+  };
+
+  const toggleEmployeeStatus = async (idOrEmpId: string) => {
+    const target = employees.find((e) => e.id === idOrEmpId || e.employeeId === idOrEmpId);
+    if (!target) return;
+    const nextStatus = target.status === 'Inactive' ? 'Active' : 'Inactive';
+    await adminEmployeesApi({
+      action: 'set_status',
+      payload: {
+        employeeId: target.employeeId,
+        status: nextStatus,
+        ...(nextStatus === 'Inactive'
+          ? { relievingDate: getCompanyDateString(attendanceCalendarPolicy?.timezone) }
+          : {}),
+      },
+    });
+    addNotification(
+      nextStatus === 'Active' ? 'Employee Activated' : 'Employee Deactivated',
+      `${target.fullName} (${target.employeeId}) status set to ${nextStatus}.`,
+      'system'
+    );
+  };
+
+  const toggleEmployeeGeofence = async (idOrEmpId: string) => {
+    const target = employees.find((e) => e.id === idOrEmpId || e.employeeId === idOrEmpId);
+    if (!target) return;
+    await adminEmployeesApi({
+      action: 'toggle_geofence',
+      payload: { employeeId: target.employeeId, geofenceEnabled: target.geofenceEnabled === false },
+    });
+  };
+
+  const resetEmployeePassword = async (
+    empId: string
+  ): Promise<{ tempPassword: string; claimsSyncPending?: boolean; warning?: string }> => {
+    const res = await adminEmployeesApi<{
+      tempPassword: string;
+      claimsSyncPending?: boolean;
+      warning?: string;
+    }>({
+      action: 'reset_password',
+      payload: { employeeId: empId },
+    });
+    addNotification('Temporary Password Issued', `Password reset generated for ${empId}.`, 'system');
+    return {
+      tempPassword: res.tempPassword,
+      claimsSyncPending: Boolean(res.claimsSyncPending),
+      warning: res.warning,
+    };
+  };
+
+  const importEmployees = async (rows: any[]) => {
+    const res = await adminEmployeesApi<{
+      created: Array<{ employeeId: string; fullName: string; tempPassword: string }>;
+      errors: Array<{ employeeId: string; reason: string }>;
+    }>({
+      action: 'bulk_import',
+      employees: rows,
+    });
+    addNotification(
+      'Bulk Import Completed',
+      `Created ${res.created.length} accounts (${res.errors.length} skipped).`,
+      'system'
+    );
+    return res;
   };
 
   const clearAllData = () => {
-    setEmployees([]);
-    setAttendanceHistory([]);
-    setLeaveRequests([]);
-    setRegularizationRequests([]);
-    setTasks([]);
-    setNotifications([]);
-    setEmployeeBalancesMap({});
-    try {
-      localStorage.removeItem('msir_employees_directory');
-      localStorage.removeItem('msir_attendance_history');
-      localStorage.removeItem('msir_leave_requests');
-      localStorage.removeItem('msir_regularization_requests');
-      localStorage.removeItem('msir_employee_leave_balances');
-      localStorage.removeItem('msir_custom_avatars');
-    } catch {}
-    addNotification('Data Reset', 'All employee, manager, attendance, and leave records have been cleared.', 'system');
+    addNotification(
+      'Protected Action',
+      'Bulk database wipe from the client browser is disabled for security.',
+      'system'
+    );
   };
+
+  const getEmployeeTodayStatus = useCallback(
+    (employee: EmployeeDirectoryItem): ResolvedDailyStatusResult => {
+      const nowParts = getCompanyNowParts(attendanceCalendarPolicy?.timezone);
+      const empIdLower = (employee.employeeId || '').trim().toLowerCase();
+      const hist = attendanceHistory.find(
+        (h) =>
+          (h.employeeId || '').trim().toLowerCase() === empIdLower &&
+          normalizeToIsoDateString(h.date) === nowParts.dateStr
+      );
+      const leavesForDate = leaveRequests.filter((l) => {
+        if ((l.employeeId || '').trim().toLowerCase() !== empIdLower) return false;
+        const f = normalizeToIsoDateString(l.fromDate);
+        const t = normalizeToIsoDateString(l.toDate) || f;
+        return Boolean(f && nowParts.dateStr >= f && nowParts.dateStr <= t);
+      });
+      const regsForDate = regularizationRequests.filter(
+        (r) =>
+          (r.employeeId || '').trim().toLowerCase() === empIdLower &&
+          normalizeToIsoDateString(r.date) === nowParts.dateStr
+      );
+      const compOffCreditsForDate = compOffCredits.filter(
+        (c) =>
+          (c.employeeId || '').trim().toLowerCase() === empIdLower &&
+          normalizeToIsoDateString(c.earnedDate) === nowParts.dateStr
+      );
+      return resolveDailyAttendanceStatus({
+        employee,
+        dateStr: nowParts.dateStr,
+        nowIst: { dateStr: nowParts.dateStr, minutesSinceMidnight: nowParts.hour * 60 + nowParts.minute },
+        policy: attendanceCalendarPolicy,
+        attendanceRecord: hist || null,
+        leavesForDate,
+        regularizationsForDate: regsForDate,
+        compOffCreditsForDate,
+      });
+    },
+    [attendanceHistory, leaveRequests, regularizationRequests, attendanceCalendarPolicy, compOffCredits]
+  );
 
   return (
     <AttendanceContext.Provider
@@ -1437,7 +1133,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         checkOutLocation,
         isTrackingLocation,
         locationError,
-        workingDuration,
+        workingDuration: formatDuration(workingDurationSeconds),
         workingDurationSeconds,
         todayStatus,
         checkIn,
@@ -1459,6 +1155,21 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         applyRegularization,
         approveRegularization,
         rejectRegularization,
+        compOffCredits,
+        compOffPayouts,
+        isLoadingCompOffHistory,
+        compOffHistoryError,
+        hasLoadedFullCompOffHistory,
+        loadHistoricalCompOffData,
+        awardSundayCompOff,
+        rejectSundayCompOff,
+        generateCompOffPayout,
+        attendanceCalendarPolicy,
+        isPolicyReady,
+        policyLoadError,
+        retryAttendancePolicyLoad,
+        refreshAttendanceSettings,
+        getEmployeeTodayStatus,
         tasks,
         toggleTaskStatus,
         addTask,
@@ -1472,6 +1183,8 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         updateEmployee,
         deleteEmployee,
         toggleEmployeeStatus,
+        toggleEmployeeGeofence,
+        resetEmployeePassword,
         importEmployees,
         clearAllData,
       }}

@@ -12,6 +12,7 @@ import {
 
 export const defaultAdminProfile: UserProfile = {
   id: 'adm-001',
+  companyId: 'MSIR',
   name: 'HR Administrator',
   employeeId: 'ADMIN',
   designation: 'Chief HR Administrator',

@@ -34,18 +34,24 @@ import {
   Upload,
   Database,
   RotateCcw,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { useAttendance } from '../context/AttendanceContext';
 import { EmployeeDirectoryItem } from '../types';
 import { EmployeeLocationModal } from '../components/attendance/EmployeeLocationModal';
+import { EmployeeMonthlyCalendarView } from '../components/attendance/EmployeeMonthlyCalendarView';
 import { BulkEmployeeUploadModal } from '../components/common/BulkEmployeeUploadModal';
-import { DatabaseConfigModal } from '../components/common/DatabaseConfigModal';
 import { verifyGeofence, OFFICE_GEOFENCE } from '../utils/geofence';
 import { isEmployeeAssignedToManager } from '../utils/managerScope';
+import { getEmployeeGrossSalaryPaise } from '../utils/compOffHelpers';
+import { fromPaise, tryParseExactInputPaise } from '../utils/moneyEngine';
+import { getIstDateString } from '../utils/dateUtils';
 import {
   ALL_CALIBRATION_DEPARTMENT_NAMES,
   getRolesForDepartment,
 } from '../data/calibrationRoles';
+import { PageHeader, StatCard, StateBanner } from '../components/ui';
 
 export const EmployeeManagementPage: React.FC = () => {
   const {
@@ -54,6 +60,8 @@ export const EmployeeManagementPage: React.FC = () => {
     updateEmployee,
     deleteEmployee,
     toggleEmployeeStatus,
+    toggleEmployeeGeofence: toggleGeofenceContext,
+    resetEmployeePassword,
     importEmployees,
     clearAllData,
     addNotification,
@@ -65,7 +73,6 @@ export const EmployeeManagementPage: React.FC = () => {
   const [geofenceFilter, setGeofenceFilter] = useState<'All' | 'Mandatory' | 'Exempted'>('All');
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
-  const [isDbModalOpen, setIsDbModalOpen] = useState(false);
   const [viewEmployee, setViewEmployee] = useState<EmployeeDirectoryItem | null>(null);
   const [selectedLocationEmployee, setSelectedLocationEmployee] = useState<EmployeeDirectoryItem | null>(null);
 
@@ -74,37 +81,102 @@ export const EmployeeManagementPage: React.FC = () => {
 
   // Edit Employee Modal State
   const [editTarget, setEditTarget] = useState<EmployeeDirectoryItem | null>(null);
-  const [showEditPassword, setShowEditPassword] = useState(false);
   const [editForm, setEditForm] = useState({
     fullName: '',
     employeeId: '',
     designation: '',
     email: '',
     phone: '',
-    password: '',
     department: '',
     isManager: false,
-    manager: '',
+    managerEmployeeId: '',
     status: 'Active' as EmployeeDirectoryItem['status'],
+    relievingDate: '',
+    grossSalary: '',
     geofenceEnabled: true,
-    assignedGeofence: 'Science & Industrial Resources (Chromepet, Tambaram • 2km)',
+    assignedGeofence: 'Primary Office Geofence',
   });
   const [editSelectedSubordinateIds, setEditSelectedSubordinateIds] = useState<string[]>([]);
   const [editSubordinateSearchQuery, setEditSubordinateSearchQuery] = useState('');
 
-  // Delete / Relieve Employee State
+  // Deactivate / Relieve Employee State
   const [deleteTarget, setDeleteTarget] = useState<EmployeeDirectoryItem | null>(null);
-  const [isRelievingMode, setIsRelievingMode] = useState<boolean>(false);
-  const [relieveDate, setRelieveDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [relieveDate, setRelieveDate] = useState<string>(
+    new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+  );
   const [relieveReason, setRelieveReason] = useState<string>('Resignation (Notice Period Served)');
   const [relieveNotes, setRelieveNotes] = useState<string>('');
-  const [clearanceChecks, setClearanceChecks] = useState({
-    assets: true,
-    kt: true,
-    access: true,
-    fnf: true,
-  });
+  const [deactivateError, setDeactivateError] = useState<string | null>(null);
+  const [isDeactivating, setIsDeactivating] = useState<boolean>(false);
+  const [selectedWorkforceEmployee, setSelectedWorkforceEmployee] = useState<EmployeeDirectoryItem | null>(null);
   const [successBanner, setSuccessBanner] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [isResettingPasswordFor, setIsResettingPasswordFor] = useState<string | null>(null);
+  const [resetPasswordError, setResetPasswordError] = useState<string | null>(null);
+  const [tempPasswordModal, setTempPasswordModal] = useState<{
+    employeeId: string;
+    fullName: string;
+    tempPassword: string;
+    mode: 'reset' | 'create';
+    warning?: string;
+  } | null>(null);
+  const [copiedTempPassword, setCopiedTempPassword] = useState<boolean>(false);
+
+  const handleResetTempPassword = async (emp: { employeeId: string; fullName: string }) => {
+    if (!emp?.employeeId || isResettingPasswordFor) return;
+    setResetPasswordError(null);
+    setErrorBanner(null);
+    setIsResettingPasswordFor(emp.employeeId);
+    try {
+      const result = await resetEmployeePassword(emp.employeeId);
+      setCopiedTempPassword(false);
+      setTempPasswordModal({
+        employeeId: emp.employeeId,
+        fullName: emp.fullName || emp.employeeId,
+        tempPassword: result.tempPassword,
+        mode: 'reset',
+        warning: result.warning,
+      });
+      setSuccessBanner(
+        result.warning
+          ? `One-time temporary password issued for ${emp.fullName} (${emp.employeeId}). ${result.warning}`
+          : `One-time temporary password issued for ${emp.fullName} (${emp.employeeId}). Active sessions have been revoked.`
+      );
+    } catch (err: any) {
+      const msg = err?.message || `Unable to reset password for ${emp.employeeId}.`;
+      setResetPasswordError(msg);
+      setErrorBanner(msg);
+    } finally {
+      setIsResettingPasswordFor(null);
+    }
+  };
+
+  const handleCopyTempPassword = async () => {
+    if (!tempPasswordModal?.tempPassword) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(tempPasswordModal.tempPassword);
+      } else {
+        throw new Error('Clipboard API unavailable');
+      }
+      setCopiedTempPassword(true);
+    } catch {
+      try {
+        const el = document.createElement('textarea');
+        el.value = tempPasswordModal.tempPassword;
+        el.setAttribute('readonly', '');
+        el.style.position = 'fixed';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        document.body.removeChild(el);
+        setCopiedTempPassword(true);
+      } catch {
+        setCopiedTempPassword(false);
+      }
+    }
+  };
 
   // Helper to compute next sequential ID starting from EMP41001
   const getNextEmployeeId = (list: EmployeeDirectoryItem[]): string => {
@@ -128,32 +200,28 @@ export const EmployeeManagementPage: React.FC = () => {
     fullName: '',
     email: '',
     phone: '',
-    password: 'msirindia1',
+    password: '',
     department: 'Mechanical & Mass Calibration',
     designation: 'Senior Mass Calibration Engineer',
-    joiningDate: new Date().toISOString().split('T')[0],
+    joiningDate: getIstDateString(),
     isManager: false,
     manager: '',
+    grossSalary: '',
     status: 'Active' as EmployeeDirectoryItem['status'],
     geofenceEnabled: true,
-    assignedGeofence: 'Science & Industrial Resources (Chromepet, Tambaram • 2km)',
+    assignedGeofence: 'Primary Office Geofence',
   }));
   const [selectedSubordinateIds, setSelectedSubordinateIds] = useState<string[]>([]);
   const [subordinateSearchQuery, setSubordinateSearchQuery] = useState('');
 
-  // Dynamically include ONLY managers that have been created/added by the user
-  const allManagerOptions = useMemo(() => {
-    const list: string[] = [];
-    employees.forEach((emp) => {
-      if (emp.isManager) {
-        const label = `${emp.fullName} (${emp.designation})`;
-        if (!list.includes(label)) {
-          list.push(label);
-        }
-      }
-    });
-    return list;
+  // Manager dropdown options keyed cleanly by immutable employeeId
+  const managerEmployees = useMemo(() => {
+    return employees.filter((emp) => (emp.isManager || emp.role === 'manager') && emp.status !== 'Inactive');
   }, [employees]);
+
+  const allManagerOptions = useMemo(() => {
+    return managerEmployees.map((emp) => emp.employeeId);
+  }, [managerEmployees]);
 
   // Subordinates filtering for Add Modal
   const availableSubordinatesForAdd = useMemo(() => {
@@ -193,7 +261,7 @@ export const EmployeeManagementPage: React.FC = () => {
   };
 
   const handleSelectAllSubordinates = () => {
-    setSelectedSubordinateIds(availableSubordinatesForAdd.map((e) => e.id));
+    setSelectedSubordinateIds(availableSubordinatesForAdd.map((e) => e.employeeId));
   };
 
   const toggleEditSubordinate = (id: string) => {
@@ -203,12 +271,12 @@ export const EmployeeManagementPage: React.FC = () => {
   };
 
   const handleSelectAllEditSubordinates = () => {
-    setEditSelectedSubordinateIds(availableSubordinatesForEdit.map((e) => e.id));
+    setEditSelectedSubordinateIds(availableSubordinatesForEdit.map((e) => e.employeeId));
   };
 
   // Permitted Geofence location perimeters
   const geofencePerimeterOptions = [
-    'Science & Industrial Resources (Chromepet, Tambaram • 2km)',
+    'Primary Office Geofence',
   ];
 
   const filteredEmployees = useMemo(() => {
@@ -232,211 +300,212 @@ export const EmployeeManagementPage: React.FC = () => {
     });
   }, [employees, searchTerm, departmentFilter, statusFilter, geofenceFilter]);
 
-  const handleAddSubmit = (e: React.FormEvent) => {
+  const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.fullName.trim() || !form.email.trim() || !form.employeeId.trim()) return;
+    if (!form.fullName.trim() || !form.employeeId.trim()) return;
 
-    const newEmpId = form.employeeId.trim();
+    const newEmpId = form.employeeId.trim().toUpperCase();
     const newFullName = form.fullName.trim();
     const newDesignation = form.designation.trim();
 
-    addEmployee({
-      employeeId: newEmpId,
-      fullName: newFullName,
-      email: form.email.trim(),
-      phone: form.phone.trim() || '+91 98000 11223',
-      password: form.password.trim() || 'msirindia1',
-      department: form.department,
-      designation: newDesignation,
-      joiningDate: form.joiningDate,
-      isManager: form.isManager,
-      manager: form.isManager ? (form.manager || 'Executive Management') : form.manager,
-      status: form.status,
-      geofenceEnabled: form.geofenceEnabled,
-      assignedGeofence: form.geofenceEnabled ? form.assignedGeofence : 'Exempted / Flexible',
-      avatarUrl: `https://images.unsplash.com/photo-${1534528741775 + Math.floor(Math.random() * 500)}?w=150&auto=format&fit=crop&q=80`,
-      todayStatus: 'Absent',
-      todayCheckIn: undefined,
-      todayLocation: undefined,
-      todayLocationType: undefined,
-      todayCoordinates: undefined,
-      todayMapsUrl: undefined,
-    });
-
-    // If designated as a Manager and subordinates were selected, update their reporting manager!
-    if (form.isManager && selectedSubordinateIds.length > 0) {
-      const managerLabel = `${newFullName} (${newDesignation})`;
-      selectedSubordinateIds.forEach((subId) => {
-        updateEmployee(subId, { manager: managerLabel });
-      });
-      addNotification(
-        'Reporting Manager Assigned',
-        `Assigned ${selectedSubordinateIds.length} employee(s) to report to new Manager ${newFullName}.`,
-        'system'
-      );
+    setErrorBanner(null);
+    if (employees.some((emp) => emp.employeeId.toUpperCase() === newEmpId)) {
+      setErrorBanner(`Employee ID "${newEmpId}" already exists.`);
+      return;
     }
 
-    setSuccessBanner(
-      form.isManager
-        ? `Manager account for "${newFullName}" (ID: ${newEmpId}) created successfully with ${selectedSubordinateIds.length} direct report(s)!`
-        : `Employee account "${newFullName}" (ID: ${newEmpId}) created successfully with login password! Geofence policy set to ${
-            form.geofenceEnabled ? 'Mandatory (2km)' : 'Exempted'
-          }.`
-    );
-    setIsAddModalOpen(false);
-    setSelectedSubordinateIds([]);
-    setSubordinateSearchQuery('');
-    setForm({
-      employeeId: getNextEmployeeId([...employees, { employeeId: form.employeeId.trim() } as any]),
-      fullName: '',
-      email: '',
-      phone: '',
-      password: 'msirindia1',
-      department: 'Mechanical & Mass Calibration',
-      designation: 'Senior Mass Calibration Engineer',
-      joiningDate: new Date().toISOString().split('T')[0],
-      isManager: false,
-      manager: allManagerOptions[0] || '',
-      status: 'Active',
-      geofenceEnabled: true,
-      assignedGeofence: 'Science & Industrial Resources (Chromepet, Tambaram • 2km)',
-    });
+    let parsedGrossPaise: number | undefined;
+    if (form.grossSalary.trim()) {
+      const gsCheck = tryParseExactInputPaise(form.grossSalary.trim(), {
+        fieldName: 'Monthly Gross Salary',
+        allowNegative: false,
+        allowZero: true,
+      });
+      if (!gsCheck.ok) {
+        setErrorBanner(`Invalid Monthly Gross Salary: ${gsCheck.error}`);
+        return;
+      }
+      parsedGrossPaise = gsCheck.paise;
+    }
+
+    try {
+      const res = await addEmployee({
+        employeeId: newEmpId,
+        fullName: newFullName,
+        email: form.email.trim(),
+        phone: form.phone.trim(),
+        initialPassword: form.password.trim() || undefined,
+        department: form.department,
+        designation: newDesignation,
+        joiningDate: form.joiningDate,
+        isManager: form.isManager,
+        role: form.isManager ? 'manager' : 'employee',
+        managerEmployeeId: form.isManager ? null : form.manager || null,
+        subordinateIds: form.isManager ? selectedSubordinateIds : [],
+        status: form.status,
+        ...(parsedGrossPaise !== undefined
+          ? { grossSalary: fromPaise(parsedGrossPaise), grossSalaryPaise: parsedGrossPaise }
+          : {}),
+        geofenceEnabled: form.geofenceEnabled,
+        assignedGeofence: form.geofenceEnabled ? form.assignedGeofence : 'Exempted / Flexible',
+      });
+
+      setCopiedTempPassword(false);
+      setTempPasswordModal({
+        employeeId: newEmpId,
+        fullName: newFullName,
+        tempPassword: res.tempPassword,
+        mode: 'create',
+      });
+      setSuccessBanner(
+        `Account ${newFullName} (${newEmpId}) provisioned securely. Copy the one-time temporary password from the credentials popup.`
+      );
+      setIsAddModalOpen(false);
+      setSelectedSubordinateIds([]);
+      setSubordinateSearchQuery('');
+      setForm({
+        employeeId: getNextEmployeeId([...employees, { employeeId: newEmpId } as any]),
+        fullName: '',
+        email: '',
+        phone: '',
+        password: '',
+        department: 'Mechanical & Mass Calibration',
+        designation: 'Senior Mass Calibration Engineer',
+        joiningDate: getIstDateString(),
+        isManager: false,
+        manager: allManagerOptions[0] || '',
+        grossSalary: '',
+        status: 'Active',
+        geofenceEnabled: true,
+        assignedGeofence: 'Primary Office Geofence',
+      });
+    } catch (err: any) {
+      setErrorBanner(`Error creating employee: ${err?.message || 'Request failed.'}`);
+    }
   };
 
   const openEditModal = (emp: EmployeeDirectoryItem) => {
+    setResetPasswordError(null);
     setEditTarget(emp);
-    setShowEditPassword(false);
+    const isMgr = Boolean(emp.isManager || emp.role === 'manager');
 
-    const isMgr = Boolean(
-      emp.isManager ||
-      emp.designation?.toLowerCase().includes('director') ||
-      emp.designation?.toLowerCase().includes('lead') ||
-      emp.designation?.toLowerCase().includes('manager') ||
-      emp.fullName === 'Vikram Anand'
-    );
-
-    // Find all subordinates currently reporting to this employee
     const currentSubIds = employees
-      .filter((e) => e.id !== emp.id && isEmployeeAssignedToManager(e.manager, emp.fullName))
-      .map((e) => e.id);
+      .filter((e) => e.id !== emp.id && isEmployeeAssignedToManager(e, emp.employeeId))
+      .map((e) => e.employeeId);
 
     setEditSelectedSubordinateIds(currentSubIds);
     setEditSubordinateSearchQuery('');
 
+    const existingGrossPaise = getEmployeeGrossSalaryPaise(emp);
     setEditForm({
       fullName: emp.fullName,
       employeeId: emp.employeeId,
       designation: emp.designation,
       email: emp.email,
       phone: emp.phone,
-      password: emp.password || 'msirindia1',
       department: emp.department,
       isManager: isMgr,
-      manager: emp.manager,
+      managerEmployeeId: emp.managerEmployeeId || '',
       status: emp.status,
+      relievingDate: emp.relievingDate || '',
+      grossSalary: existingGrossPaise !== undefined ? String(fromPaise(existingGrossPaise)) : '',
       geofenceEnabled: emp.geofenceEnabled !== false,
-      assignedGeofence: emp.assignedGeofence || 'Science & Industrial Resources (Chromepet, Tambaram • 2km)',
+      assignedGeofence: emp.assignedGeofence || 'Primary Office Geofence',
     });
   };
 
-  const handleEditSubmit = (e: React.FormEvent) => {
+  const handleEditSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editTarget) return;
 
-    const mgrLabel = `${editForm.fullName.trim()} (${editForm.designation.trim()})`;
-
-    updateEmployee(editTarget.id, {
-      fullName: editForm.fullName.trim(),
-      employeeId: editForm.employeeId.trim(),
-      designation: editForm.designation.trim(),
-      email: editForm.email.trim(),
-      phone: editForm.phone.trim(),
-      password: editForm.password.trim() || 'msirindia1',
-      department: editForm.department,
-      isManager: editForm.isManager,
-      manager: editForm.isManager ? (editForm.manager || 'Executive Management') : editForm.manager,
-      status: editForm.status,
-      geofenceEnabled: editForm.geofenceEnabled,
-      assignedGeofence: editForm.geofenceEnabled ? editForm.assignedGeofence : 'Exempted / Flexible',
-    });
-
-    // If marked as Manager: update direct reports
-    if (editForm.isManager) {
-      const prevSubs = employees
-        .filter((e) => e.id !== editTarget.id && isEmployeeAssignedToManager(e.manager, editTarget.fullName))
-        .map((e) => e.id);
-
-      // Assign all currently selected subordinates
-      editSelectedSubordinateIds.forEach((subId) => {
-        updateEmployee(subId, { manager: mgrLabel });
+    setErrorBanner(null);
+    let parsedEditGrossPaise: number | null = null;
+    if (editForm.grossSalary.trim()) {
+      const gsCheck = tryParseExactInputPaise(editForm.grossSalary.trim(), {
+        fieldName: 'Monthly Gross Salary',
+        allowNegative: false,
+        allowZero: true,
       });
-
-      // Deselected subordinates get reassigned to default manager
-      prevSubs
-        .filter((oldId) => !editSelectedSubordinateIds.includes(oldId))
-        .forEach((deselectedId) => {
-          updateEmployee(deselectedId, { manager: 'Vikram Anand (Engineering Director)' });
-        });
-    } else {
-      // If toggled from manager to non-manager, reassign previous subordinates
-      employees
-        .filter((e) => e.id !== editTarget.id && isEmployeeAssignedToManager(e.manager, editTarget.fullName))
-        .forEach((oldSub) => {
-          updateEmployee(oldSub.id, { manager: 'Vikram Anand (Engineering Director)' });
-        });
+      if (!gsCheck.ok) {
+        setErrorBanner(`Invalid Monthly Gross Salary: ${gsCheck.error}`);
+        return;
+      }
+      parsedEditGrossPaise = gsCheck.paise;
     }
 
-    addNotification(
-      'Employee Profile Updated',
-      `${editForm.fullName} (${editForm.employeeId}) details, manager role (${
-        editForm.isManager ? `Yes - ${editSelectedSubordinateIds.length} direct reports` : 'No'
-      }), and geofence updated.`,
-      'system'
-    );
-    setSuccessBanner(
-      `Employee profile for ${editForm.fullName} updated successfully.${
-        editForm.isManager ? ` Reporting Manager with ${editSelectedSubordinateIds.length} direct reports.` : ''
-      }`
-    );
-    setEditTarget(null);
+    try {
+      const resolvedRelievingDate =
+        editForm.status === 'Inactive'
+          ? editForm.relievingDate || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+          : null;
+      await updateEmployee(editTarget.employeeId, {
+        fullName: editForm.fullName.trim(),
+        employeeId: editTarget.employeeId,
+        designation: editForm.designation.trim(),
+        email: editForm.email.trim(),
+        phone: editForm.phone.trim(),
+        department: editForm.department,
+        isManager: editForm.isManager,
+        role: editForm.isManager ? 'manager' : 'employee',
+        managerEmployeeId: editForm.isManager ? null : editForm.managerEmployeeId || null,
+        subordinateIds: editForm.isManager ? editSelectedSubordinateIds : [],
+        status: editForm.status,
+        relievingDate: resolvedRelievingDate,
+        grossSalary: parsedEditGrossPaise !== null ? fromPaise(parsedEditGrossPaise) : null,
+        grossSalaryPaise: parsedEditGrossPaise,
+        geofenceEnabled: editForm.geofenceEnabled,
+        assignedGeofence: editForm.geofenceEnabled ? editForm.assignedGeofence : 'Exempted / Flexible',
+      });
+
+      setSuccessBanner(
+        `Employee profile for ${editForm.fullName} (${editTarget.employeeId}) updated cleanly.`
+      );
+      setEditTarget(null);
+    } catch (err: any) {
+      setErrorBanner(`Error updating employee: ${err?.message || 'Update failed.'}`);
+    }
   };
 
-  // 1-Click toggle Geofence requirement for any employee
-  const toggleEmployeeGeofence = (id: string) => {
+  // 1-Click toggle Geofence requirement for any employee via secure Admin API
+  const toggleEmployeeGeofence = async (id: string) => {
     const target = employees.find((e) => e.id === id);
     if (!target) return;
-    const nextVal = target.geofenceEnabled === false ? true : false;
-    updateEmployee(id, {
-      geofenceEnabled: nextVal,
-      assignedGeofence: nextVal ? 'Science & Industrial Resources (Chromepet, Tambaram • 2km)' : 'Exempted / Flexible',
-    });
-    addNotification(
-      'Geofence Policy Updated',
-      `${target.fullName} (${target.employeeId}) geofence verification is now ${
-        nextVal ? 'Mandatory (2km)' : 'Exempted'
-      }.`,
-      'system'
-    );
-    setSuccessBanner(
-      `Geofence requirement for ${target.fullName} is now ${nextVal ? 'Mandatory (Enabled)' : 'Exempted (Disabled)'}.`
-    );
+    setErrorBanner(null);
+    try {
+      const nextVal = target.geofenceEnabled === false;
+      await toggleGeofenceContext(target.employeeId);
+      setSuccessBanner(
+        `Geofence requirement for ${target.fullName} is now ${nextVal ? 'Mandatory (Enabled)' : 'Exempted (Disabled)'}.`
+      );
+    } catch (err: any) {
+      setErrorBanner(err?.message || `Unable to update geofence for ${target.fullName}.`);
+    }
   };
 
-  // Bulk Geofence actions for selected employees
-  const handleBulkGeofence = (enable: boolean) => {
+  const handleBulkGeofence = async (enable: boolean) => {
     if (selectedEmployeeIds.length === 0) return;
-    selectedEmployeeIds.forEach((id) => {
-      updateEmployee(id, {
-        geofenceEnabled: enable,
-        assignedGeofence: enable ? 'Science & Industrial Resources (Chromepet, Tambaram • 2km)' : 'Exempted / Flexible',
-      });
-    });
-    setSuccessBanner(
-      `Geofence verification has been ${enable ? 'Enabled (Mandatory)' : 'Disabled (Exempted)'} for ${
-        selectedEmployeeIds.length
-      } selected employees.`
-    );
-    setSelectedEmployeeIds([]);
+    setErrorBanner(null);
+    try {
+      for (const id of selectedEmployeeIds) {
+        const target = employees.find((e) => e.id === id);
+        if (target) {
+          await updateEmployee(target.employeeId, {
+            geofenceEnabled: enable,
+            assignedGeofence: enable
+              ? 'Primary Office Geofence'
+              : 'Exempted / Flexible',
+          });
+        }
+      }
+      setSuccessBanner(
+        `Geofence verification has been ${enable ? 'Enabled (Mandatory)' : 'Disabled (Exempted)'} for ${
+          selectedEmployeeIds.length
+        } selected employees.`
+      );
+      setSelectedEmployeeIds([]);
+    } catch (err: any) {
+      setErrorBanner(err?.message || 'Unable to apply bulk geofence update.');
+    }
   };
 
   const handleSelectAll = () => {
@@ -453,28 +522,45 @@ export const EmployeeManagementPage: React.FC = () => {
     );
   };
 
-  const handleConfirmDelete = (e?: React.FormEvent) => {
+  const handleToggleStatusClick = async (emp: EmployeeDirectoryItem) => {
+    setErrorBanner(null);
+    try {
+      await toggleEmployeeStatus(emp.id);
+    } catch (err: any) {
+      setErrorBanner(err?.message || `Unable to update login status for ${emp.fullName}.`);
+    }
+  };
+
+  const handleConfirmDelete = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!deleteTarget) return;
 
     const targetName = deleteTarget.fullName;
     const targetId = deleteTarget.employeeId;
+    if (!relieveDate) {
+      setDeactivateError('Relieving Date is required to deactivate and relieve this employee.');
+      return;
+    }
 
-    deleteEmployee(deleteTarget.id);
-
-    addNotification(
-      'Employee Profile Deleted',
-      `${targetName} (${targetId}) was permanently deleted from the directory.${
-        isRelievingMode ? ` Exit reason: ${relieveReason}.` : ''
-      }`,
-      'system'
-    );
-
-    setSuccessBanner(`Employee profile for ${targetName} (ID: ${targetId}) has been successfully deleted.`);
-    setDeleteTarget(null);
-    setIsRelievingMode(false);
-    if (viewEmployee?.id === deleteTarget.id) {
-      setViewEmployee(null);
+    setDeactivateError(null);
+    setIsDeactivating(true);
+    try {
+      await deleteEmployee(deleteTarget.id, {
+        relievingDate: relieveDate,
+        relieveReason,
+        relieveNotes: relieveNotes.trim() || undefined,
+      });
+      setSuccessBanner(
+        `${targetName} (${targetId}) marked Inactive with relieving date ${relieveDate}. Audit history preserved.`
+      );
+      setDeleteTarget(null);
+      if (viewEmployee?.id === deleteTarget.id) {
+        setViewEmployee(null);
+      }
+    } catch (err: any) {
+      setDeactivateError(err?.message || 'Unable to deactivate employee.');
+    } finally {
+      setIsDeactivating(false);
     }
   };
 
@@ -483,89 +569,98 @@ export const EmployeeManagementPage: React.FC = () => {
   const geofenceMandatoryCount = employees.filter((e) => e.geofenceEnabled !== false).length;
   const geofenceExemptedCount = employees.filter((e) => e.geofenceEnabled === false).length;
 
+  if (selectedWorkforceEmployee) {
+    return (
+      <div className="pb-12">
+        <EmployeeMonthlyCalendarView
+          employee={selectedWorkforceEmployee}
+          onBack={() => setSelectedWorkforceEmployee(null)}
+          backLabel="Back to Employee Directory"
+        />
+      </div>
+    );
+  }
+
   return (
-    <div className="space-y-6 sm:space-y-8 animate-fade-in pb-12">
-      {/* Toast Banner */}
+    <div className="space-y-5 animate-fade-in pb-12">
+      {/* Toast Banners */}
+      {errorBanner && (
+        <StateBanner
+          variant="error"
+          title="Action Failed"
+          message={errorBanner}
+          onDismiss={() => setErrorBanner(null)}
+        />
+      )}
+
       {successBanner && (
-        <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 p-4 rounded-2xl flex items-center justify-between shadow-soft-xs animate-fade-in">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-600 flex items-center justify-center flex-shrink-0">
-              <CheckCircle2 className="w-5 h-5" />
-            </div>
-            <div>
-              <p className="text-xs font-bold text-emerald-900">Success</p>
-              <p className="text-xs text-emerald-700 mt-0.5">{successBanner}</p>
-            </div>
-          </div>
-          <button
-            onClick={() => setSuccessBanner(null)}
-            className="p-1 rounded-lg text-emerald-600 hover:bg-emerald-100"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+        <StateBanner
+          variant="success"
+          title="Success"
+          message={successBanner}
+          onDismiss={() => setSuccessBanner(null)}
+        />
       )}
 
       {/* Header */}
-      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E4EAF1] shadow-soft-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-[#3D78C5] bg-[#EAF2FB] px-2.5 py-0.5 rounded-full">
-              Admin Control Center
-            </span>
-            <span className="text-xs text-[#667085]">
-              Full Employee Lifecycle & Geofence Access
-            </span>
+      <PageHeader
+        title="Employee Directory & Geofence Settings"
+        subtitle="Create employee accounts, assign reporting managers, configure geofence verification policies, and manage active logins."
+        actions={
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => {
+                setForm((prev) => ({
+                  ...prev,
+                  employeeId: getNextEmployeeId(employees),
+                  manager: allManagerOptions.includes(prev.manager) ? prev.manager : (allManagerOptions[0] || ''),
+                }));
+                setIsAddModalOpen(true);
+              }}
+              className="min-h-[44px] px-4 py-2 rounded-[8px] font-semibold text-xs text-white bg-[#0F2D52] hover:bg-[#163F73] transition-colors inline-flex items-center justify-center gap-2"
+            >
+              <UserPlus className="w-4 h-4" />
+              <span>Add Employee</span>
+            </button>
           </div>
-          <h2 className="text-2xl sm:text-3xl font-extrabold text-[#172033] tracking-tight mt-1.5">
-            Employee Directory & Geofence Settings
-          </h2>
-          <p className="text-xs sm:text-sm text-[#667085] mt-1">
-            Create employee accounts, assign reporting managers, configure geofence verification policies, and manage active logins.
-          </p>
-        </div>
+        }
+      />
 
-        <div className="flex items-center gap-2.5 self-start sm:self-auto flex-wrap">
-          <button
-            onClick={() => setIsDbModalOpen(true)}
-            className="px-4 py-3 rounded-2xl font-extrabold text-xs sm:text-sm text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] shadow-soft-xs transition-colors flex items-center justify-center gap-2"
-            title="Inspect or configure Cloud Database connection"
-          >
-            <Database className="w-4 h-4 text-emerald-600" />
-            <span className="hidden sm:inline">Database</span>
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-          </button>
-
-          <button
-            onClick={() => {
-              const el = document.getElementById('employee-directory-table');
-              if (el) el.scrollIntoView({ behavior: 'smooth' });
-            }}
-            className="px-5 py-3 rounded-2xl font-extrabold text-xs sm:text-sm text-[#123B66] bg-[#F8FAFC] hover:bg-[#EAF2FB] border border-[#E4EAF1] shadow-soft-xs transition-colors flex items-center justify-center gap-2"
-          >
-            <Users className="w-4 h-4 text-[#3D78C5]" />
-            <span>Manage Employees</span>
-          </button>
-
-          <button
-            onClick={() => {
-              setForm((prev) => ({
-                ...prev,
-                employeeId: getNextEmployeeId(employees),
-                manager: allManagerOptions.includes(prev.manager) ? prev.manager : (allManagerOptions[0] || ''),
-              }));
-              setIsAddModalOpen(true);
-            }}
-            className="px-5 py-3 rounded-2xl font-extrabold text-xs sm:text-sm text-white bg-[#123B66] hover:bg-[#194c80] shadow-soft-md transition-colors flex items-center justify-center gap-2"
-          >
-            <UserPlus className="w-4 h-4 text-[#F5C542]" />
-            <span>Add Employee</span>
-          </button>
-        </div>
+      {/* Workforce Summary KPIs */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <StatCard
+          label="Total Staff"
+          value={employees.length}
+          meta={`${activeCount} active · ${inactiveCount} inactive`}
+          icon={<Users className="w-4 h-4" />}
+          tone="info"
+        />
+        <StatCard
+          label="Active Employees"
+          value={activeCount}
+          meta="Currently enabled logins"
+          icon={<UserCheck className="w-4 h-4" />}
+          tone="success"
+        />
+        <StatCard
+          label="Geofence Mandatory"
+          value={geofenceMandatoryCount}
+          meta="Verified office boundary"
+          icon={<ShieldCheck className="w-4 h-4" />}
+          tone="neutral"
+        />
+        <StatCard
+          label="Field / Exempted"
+          value={geofenceExemptedCount}
+          meta="Location pinning permitted"
+          icon={<MapPin className="w-4 h-4" />}
+          tone="warning"
+        />
       </div>
 
       {/* Filter and Search Bar */}
-      <div id="employee-directory-table" className="bg-white rounded-3xl p-5 border border-[#E4EAF1] shadow-soft-xs flex flex-col xl:flex-row gap-3 items-center justify-between">
+      <div id="employee-directory-table" className="bg-white rounded-[12px] p-4 border border-[#E2E8F0] shadow-soft-xs flex flex-col xl:flex-row gap-3 items-center justify-between">
         <div className="relative w-full xl:max-w-md">
           <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#667085]" />
           <input
@@ -648,7 +743,7 @@ export const EmployeeManagementPage: React.FC = () => {
             onChange={(e) => setDepartmentFilter(e.target.value)}
             className="px-3.5 py-2.5 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium text-[#172033] focus:outline-none focus:border-[#3D78C5]"
           >
-            <option value="All">All Calibration Departments</option>
+            <option value="All">All Departments</option>
             {ALL_CALIBRATION_DEPARTMENT_NAMES.map((name) => (
               <option key={name} value={name}>
                 {name}
@@ -697,9 +792,123 @@ export const EmployeeManagementPage: React.FC = () => {
         </div>
       )}
 
-      {/* Employee Table */}
+      {/* Employee Table & Mobile Cards */}
       <div className="bg-white rounded-3xl border border-[#E4EAF1] shadow-soft-xs overflow-hidden">
-        <div className="overflow-x-auto">
+        {/* Mobile Card View */}
+        <div className="grid grid-cols-1 gap-3 p-4 md:hidden">
+          {filteredEmployees.length === 0 ? (
+            <div className="py-10 text-center text-[#667085] text-sm">
+              No employees matching the current filters.
+            </div>
+          ) : (
+            filteredEmployees.map((emp) => {
+              const isInactive = emp.status === 'Inactive';
+              const isSelected = selectedEmployeeIds.includes(emp.id);
+              return (
+                <div
+                  key={`mobile-${emp.id}`}
+                  onClick={() => setSelectedWorkforceEmployee(emp)}
+                  className={`p-4 rounded-2xl border transition-all cursor-pointer space-y-3 ${
+                    isSelected
+                      ? 'bg-[#EAF2FB]/60 border-[#3D78C5]'
+                      : isInactive
+                      ? 'bg-red-50/20 border-[#E4EAF1] opacity-85'
+                      : 'bg-[#F8FAFC] border-[#E4EAF1] hover:border-[#3D78C5] hover:bg-[#EAF2FB]/40'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div onClick={(e) => e.stopPropagation()} className="pt-1 shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectOne(emp.id)}
+                          aria-label={`Select ${emp.fullName}`}
+                          className="w-4 h-4 rounded text-[#123B66] focus:ring-[#123B66] cursor-pointer"
+                        />
+                      </div>
+                      <img
+                        src={emp.avatarUrl}
+                        alt={emp.fullName}
+                        className={`w-10 h-10 rounded-xl object-cover border shrink-0 ${
+                          isInactive ? 'border-red-300 grayscale' : 'border-[#E4EAF1]'
+                        }`}
+                      />
+                      <div className="min-w-0">
+                        <p className="font-bold text-sm text-[#172033] truncate">{emp.fullName}</p>
+                        <p className="text-[11px] font-mono font-bold text-[#3D78C5]">
+                          {emp.employeeId} • {emp.designation}
+                        </p>
+                        <p className="text-[11px] text-[#667085] truncate">{emp.department}</p>
+                      </div>
+                    </div>
+
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 border ${
+                        emp.status === 'Active'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : emp.status === 'On Probation'
+                          ? 'bg-amber-50 text-amber-700 border-amber-200'
+                          : 'bg-red-50 text-red-600 border-red-200'
+                      }`}
+                    >
+                      {emp.status}
+                    </span>
+                  </div>
+
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-[#E4EAF1]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSelectedWorkforceEmployee(emp)}
+                      className="px-3 py-1.5 rounded-xl bg-[#123B66] hover:bg-[#1a4a7f] text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <Calendar className="w-3.5 h-3.5 text-[#F5C542]" />
+                      <span>Attendance &amp; Leave</span>
+                    </button>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetPasswordError(null);
+                          setViewEmployee(emp);
+                        }}
+                        className="p-1.5 rounded-lg text-[#667085] hover:text-[#3D78C5] hover:bg-white border border-[#E4EAF1] transition-colors"
+                        title="Quick profile modal"
+                      >
+                        <Eye className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openEditModal(emp)}
+                        className="p-1.5 rounded-lg text-[#667085] hover:text-[#123B66] hover:bg-white border border-[#E4EAF1] transition-colors"
+                        title="Edit employee"
+                      >
+                        <Edit2 className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleStatusClick(emp)}
+                        className={`text-[11px] font-bold px-2.5 py-1 rounded-xl border transition-colors ${
+                          isInactive
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-rose-50 text-rose-700 border-rose-200'
+                        }`}
+                      >
+                        {isInactive ? 'Activate' : 'Deactivate'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead className="bg-[#F8FAFC] border-b border-[#E4EAF1] text-xs font-bold text-[#667085] uppercase tracking-wider">
               <tr>
@@ -742,7 +951,8 @@ export const EmployeeManagementPage: React.FC = () => {
                   return (
                     <tr
                       key={emp.id}
-                      className={`hover:bg-[#F8FAFC] transition-colors ${
+                      onClick={() => setSelectedWorkforceEmployee(emp)}
+                      className={`hover:bg-[#EAF2FB]/40 transition-colors cursor-pointer group ${
                         isSelected
                           ? 'bg-[#EAF2FB]/50'
                           : isInactive
@@ -751,11 +961,15 @@ export const EmployeeManagementPage: React.FC = () => {
                       }`}
                     >
                       {/* Checkbox for Bulk Geofence selection */}
-                      <td className="py-4 px-4 text-center">
+                      <td
+                        className="py-4 px-4 text-center"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <input
                           type="checkbox"
                           checked={isSelected}
                           onChange={() => toggleSelectOne(emp.id)}
+                          aria-label={`Select ${emp.fullName}`}
                           className="w-4 h-4 rounded text-[#123B66] focus:ring-[#123B66] cursor-pointer"
                         />
                       </td>
@@ -777,7 +991,16 @@ export const EmployeeManagementPage: React.FC = () => {
                           />
                           <div>
                             <div className="flex items-center gap-2">
-                              <p className="font-bold text-sm text-[#172033]">{emp.fullName}</p>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedWorkforceEmployee(emp);
+                                }}
+                                className="font-bold text-sm text-[#172033] group-hover:text-[#123B66] group-hover:underline text-left"
+                              >
+                                {emp.fullName}
+                              </button>
                               {emp.isManager && (
                                 <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full flex items-center gap-1 shadow-soft-2xs">
                                   <span>👔</span> Manager
@@ -807,7 +1030,7 @@ export const EmployeeManagementPage: React.FC = () => {
                           <div className="flex items-center gap-1.5 text-xs text-indigo-900 font-bold bg-indigo-50 border border-indigo-200 px-2.5 py-1 rounded-xl w-fit">
                             <UserCheck className="w-3.5 h-3.5 text-indigo-600" />
                             <span>
-                              Manager ({employees.filter((e) => isEmployeeAssignedToManager(e.manager, emp.fullName)).length} reports)
+                              Manager ({employees.filter((e) => isEmployeeAssignedToManager(e, emp.employeeId)).length} reports)
                             </span>
                           </div>
                         ) : (
@@ -843,7 +1066,11 @@ export const EmployeeManagementPage: React.FC = () => {
                           </span>
 
                           <button
-                            onClick={() => toggleEmployeeStatus(emp.id)}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleToggleStatusClick(emp);
+                            }}
                             className={`text-[11px] font-bold px-2 py-1 rounded-xl transition-colors border ${
                               isInactive
                                 ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border-emerald-200'
@@ -877,7 +1104,11 @@ export const EmployeeManagementPage: React.FC = () => {
                             </span>
 
                             <button
-                              onClick={() => toggleEmployeeGeofence(emp.id)}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleEmployeeGeofence(emp.id);
+                              }}
                               className="text-[10px] text-[#667085] hover:text-[#123B66] underline font-medium"
                               title={
                                 isGeofenceMandatory
@@ -892,7 +1123,11 @@ export const EmployeeManagementPage: React.FC = () => {
                           {/* Live Punch Verification */}
                           {emp.todayLocation ? (
                             <button
-                              onClick={() => setSelectedLocationEmployee(emp)}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedLocationEmployee(emp);
+                              }}
                               className={`flex items-center gap-1.5 text-xs font-semibold px-2 py-0.5 rounded-lg transition-colors border max-w-[210px] text-left ${
                                 !isGeofenceMandatory
                                   ? 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
@@ -921,14 +1156,40 @@ export const EmployeeManagementPage: React.FC = () => {
                       </td>
 
                       {/* Actions */}
-                      <td className="py-4 px-6 text-right whitespace-nowrap">
+                      <td
+                        className="py-4 px-6 text-right whitespace-nowrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <div className="flex items-center justify-end gap-1.5">
                           <button
-                            onClick={() => setViewEmployee(emp)}
+                            type="button"
+                            onClick={() => setSelectedWorkforceEmployee(emp)}
+                            className="px-2.5 py-1.5 rounded-xl text-xs font-bold text-white bg-[#123B66] hover:bg-[#1a4a7f] transition-colors inline-flex items-center gap-1.5"
+                            title={`Open full attendance, leave & comp-off view for ${emp.fullName}`}
+                          >
+                            <Calendar className="w-3.5 h-3.5 text-[#F5C542]" />
+                            <span>View Details</span>
+                          </button>
+
+                          <button
+                            onClick={() => {
+                              setResetPasswordError(null);
+                              setViewEmployee(emp);
+                            }}
                             className="p-1.5 rounded-lg text-[#667085] hover:text-[#3D78C5] hover:bg-[#EAF2FB] transition-colors"
                             title="View employee profile details"
                           >
                             <Eye className="w-4 h-4" />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isResettingPasswordFor === emp.employeeId}
+                            onClick={() => void handleResetTempPassword(emp)}
+                            className="p-1.5 rounded-lg text-[#667085] hover:text-amber-700 hover:bg-amber-50 transition-colors disabled:opacity-40"
+                            title={`Reset one-time temporary password for ${emp.fullName}`}
+                          >
+                            <KeyRound className="w-4 h-4" />
                           </button>
 
                           <button
@@ -941,17 +1202,19 @@ export const EmployeeManagementPage: React.FC = () => {
 
                           <button
                             onClick={() => {
+                              setDeactivateError(null);
                               setDeleteTarget(emp);
-                              setIsRelievingMode(false);
-                              setRelieveDate(new Date().toISOString().split('T')[0]);
+                              setRelieveDate(
+                                emp.relievingDate ||
+                                  new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+                              );
                               setRelieveReason('Resignation (Notice Period Served)');
                               setRelieveNotes('');
-                              setClearanceChecks({ assets: true, kt: true, access: true, fnf: true });
                             }}
-                            className="p-1.5 rounded-lg text-red-500 hover:text-red-700 hover:bg-red-50 transition-colors"
-                            title={`Delete ${emp.fullName}'s profile`}
+                            className="p-1.5 rounded-lg text-rose-500 hover:text-rose-700 hover:bg-rose-50 transition-colors"
+                            title={`Deactivate / relieve ${emp.fullName}`}
                           >
-                            <Trash2 className="w-4 h-4" />
+                            <UserX className="w-4 h-4" />
                           </button>
                         </div>
                       </td>
@@ -1103,6 +1366,22 @@ export const EmployeeManagementPage: React.FC = () => {
                   />
                 </div>
 
+                {/* Monthly Gross Salary (Optional, for Comp Off payout ÷ 30) */}
+                <div>
+                  <label className="text-xs font-bold text-[#172033] block mb-1">
+                    Monthly Gross Salary (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    placeholder="e.g. 30000"
+                    value={form.grossSalary}
+                    onChange={(e) => setForm({ ...form, grossSalary: e.target.value })}
+                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-mono focus:outline-none focus:border-[#3D78C5]"
+                  />
+                </div>
+
                 {/* Phone Number */}
                 <div>
                   <label className="text-xs font-bold text-[#172033] block mb-1">
@@ -1124,20 +1403,19 @@ export const EmployeeManagementPage: React.FC = () => {
                     <div className="flex items-center gap-2">
                       <KeyRound className="w-4 h-4 text-[#3D78C5]" />
                       <label className="text-xs font-bold text-[#172033]">
-                        Account Login Password <span className="text-red-500">*</span>
+                        Initial Temporary Password (Optional)
                       </label>
                     </div>
                     <span className="text-[10px] text-[#667085] font-mono">
-                      Default: <strong className="text-[#123B66]">msirindia1</strong>
+                      Leave blank to auto-generate strong password
                     </span>
                   </div>
                   <div className="relative">
                     <input
                       type={showAddPassword ? 'text' : 'password'}
-                      placeholder="Set login password for this employee"
+                      placeholder="Min 8 chars or leave blank to auto-generate"
                       value={form.password}
                       onChange={(e) => setForm({ ...form, password: e.target.value })}
-                      required
                       className="w-full pl-3.5 pr-10 py-2.5 bg-white border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-mono focus:outline-none focus:border-[#3D78C5]"
                     />
                     <button
@@ -1150,7 +1428,7 @@ export const EmployeeManagementPage: React.FC = () => {
                     </button>
                   </div>
                   <p className="text-[11px] text-[#667085]">
-                    The employee will use this password alongside their Employee ID ({form.employeeId}) or email to sign in to the attendance portal.
+                    Employee will sign in with Company Code + Employee ID ({form.employeeId}) + this password, and rotate it on first login.
                   </p>
                 </div>
 
@@ -1207,18 +1485,16 @@ export const EmployeeManagementPage: React.FC = () => {
                         Assign Reporting Manager <span className="text-red-500">*</span>
                       </label>
                       <select
-                        value={form.manager || (allManagerOptions[0] || 'Executive Management')}
+                        value={form.manager || ''}
                         onChange={(e) => setForm({ ...form, manager: e.target.value })}
                         className="w-full px-3 py-2 bg-white border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium text-[#172033] focus:outline-none focus:border-[#3D78C5]"
                       >
-                        {allManagerOptions.map((mgr) => (
-                          <option key={mgr} value={mgr}>
-                            {mgr}
+                        <option value="">No Manager / Executive Board</option>
+                        {managerEmployees.map((mgr) => (
+                          <option key={mgr.employeeId} value={mgr.employeeId}>
+                            {mgr.fullName} ({mgr.employeeId})
                           </option>
                         ))}
-                        {allManagerOptions.length === 0 && (
-                          <option value="Executive Management">Executive Management (Default)</option>
-                        )}
                       </select>
                       <p className="text-[11px] text-[#667085] mt-1">
                         This reporting manager will oversee attendance regularizations and leave approvals for this employee.
@@ -1279,10 +1555,10 @@ export const EmployeeManagementPage: React.FC = () => {
                           </div>
                         ) : (
                           availableSubordinatesForAdd.map((emp) => {
-                            const isSelected = selectedSubordinateIds.includes(emp.id);
+                            const isSelected = selectedSubordinateIds.includes(emp.employeeId);
                             return (
                               <label
-                                key={emp.id}
+                                key={emp.employeeId}
                                 className={`flex items-center gap-3 p-2.5 cursor-pointer transition-colors ${
                                   isSelected ? 'bg-[#F0F6FF]' : 'hover:bg-[#F8FAFC]'
                                 }`}
@@ -1290,7 +1566,7 @@ export const EmployeeManagementPage: React.FC = () => {
                                 <input
                                   type="checkbox"
                                   checked={isSelected}
-                                  onChange={() => toggleSubordinate(emp.id)}
+                                  onChange={() => toggleSubordinate(emp.employeeId)}
                                   className="w-4 h-4 rounded text-[#123B66] border-[#E4EAF1] focus:ring-[#3D78C5] cursor-pointer"
                                 />
                                 <img
@@ -1486,13 +1762,13 @@ export const EmployeeManagementPage: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="text-xs font-bold text-[#172033] block mb-1">Employee ID</label>
+                  <label className="text-xs font-bold text-[#172033] block mb-1">Employee ID (Immutable)</label>
                   <input
                     type="text"
                     value={editForm.employeeId}
-                    onChange={(e) => setEditForm({ ...editForm, employeeId: e.target.value })}
-                    required
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-mono focus:outline-none focus:border-[#3D78C5]"
+                    readOnly
+                    disabled
+                    className="w-full px-3 py-2 bg-slate-100 border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-mono text-[#667085] cursor-not-allowed"
                   />
                 </div>
 
@@ -1565,34 +1841,50 @@ export const EmployeeManagementPage: React.FC = () => {
                   />
                 </div>
 
-                {/* Account Password in Edit Modal */}
-                <div className="sm:col-span-2">
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-xs font-bold text-[#172033] flex items-center gap-1.5">
-                      <KeyRound className="w-3.5 h-3.5 text-[#3D78C5]" />
-                      <span>Employee Login Password</span>
-                    </label>
-                    <span className="text-[10px] text-[#667085]">
-                      Leave as is or enter new password
-                    </span>
-                  </div>
-                  <div className="relative">
-                    <input
-                      type={showEditPassword ? 'text' : 'password'}
-                      placeholder="Enter new login password"
-                      value={editForm.password}
-                      onChange={(e) => setEditForm({ ...editForm, password: e.target.value })}
-                      className="w-full pl-3.5 pr-10 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-mono focus:outline-none focus:border-[#3D78C5]"
-                    />
+                <div>
+                  <label className="text-xs font-bold text-[#172033] block mb-1">
+                    Monthly Gross Salary (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    placeholder="Actual gross salary (required for Comp Off payout ÷ 30)"
+                    value={editForm.grossSalary}
+                    onChange={(e) => setEditForm({ ...editForm, grossSalary: e.target.value })}
+                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-mono focus:outline-none focus:border-[#3D78C5]"
+                  />
+                </div>
+
+                {/* Secure One-Time Password Reset */}
+                <div className="sm:col-span-2 p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <label className="text-xs font-bold text-[#172033] flex items-center gap-1.5">
+                        <KeyRound className="w-3.5 h-3.5 text-[#3D78C5]" />
+                        <span>Account Credentials</span>
+                      </label>
+                      <p className="text-[11px] text-[#667085] mt-0.5">
+                        Passwords are never stored in Firestore. Issue a one-time reset if locked out (revokes active sessions and forces change on next login).
+                      </p>
+                    </div>
                     <button
                       type="button"
-                      onClick={() => setShowEditPassword(!showEditPassword)}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-[#667085] hover:text-[#172033] p-1 transition-colors"
-                      title={showEditPassword ? 'Hide password' : 'Show password'}
+                      disabled={!editTarget || isResettingPasswordFor === editTarget.employeeId}
+                      onClick={() => editTarget && void handleResetTempPassword(editTarget)}
+                      className="px-3.5 py-2 rounded-xl text-xs font-bold bg-[#123B66] text-white hover:bg-[#1a4a7f] whitespace-nowrap disabled:opacity-50"
                     >
-                      {showEditPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4 text-[#3D78C5]" />}
+                      {editTarget && isResettingPasswordFor === editTarget.employeeId
+                        ? 'Resetting...'
+                        : 'Reset Temp Password'}
                     </button>
                   </div>
+                  {resetPasswordError && (
+                    <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-[11px] font-semibold text-red-700 flex items-center gap-2">
+                      <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                      <span>{resetPasswordError}</span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Manager Designation & Reporting Hierarchy (User Request: Yes / No option for Manager in Edit Modal) */}
@@ -1648,20 +1940,18 @@ export const EmployeeManagementPage: React.FC = () => {
                         Assigned Reporting Manager
                       </label>
                       <select
-                        value={editForm.manager || (allManagerOptions[0] || 'Executive Management')}
-                        onChange={(e) => setEditForm({ ...editForm, manager: e.target.value })}
+                        value={editForm.managerEmployeeId}
+                        onChange={(e) => setEditForm({ ...editForm, managerEmployeeId: e.target.value })}
                         className="w-full px-3 py-2 bg-white border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium text-[#172033] focus:outline-none focus:border-[#3D78C5]"
                       >
-                        {allManagerOptions
-                          .filter((m) => !editTarget || !m.toLowerCase().includes(editTarget.fullName.toLowerCase()))
+                        <option value="">No Manager / Executive Board</option>
+                        {managerEmployees
+                          .filter((m) => !editTarget || m.employeeId !== editTarget.employeeId)
                           .map((mgr) => (
-                            <option key={mgr} value={mgr}>
-                              {mgr}
+                            <option key={mgr.employeeId} value={mgr.employeeId}>
+                              {mgr.fullName} ({mgr.employeeId})
                             </option>
                           ))}
-                        {allManagerOptions.filter((m) => !editTarget || !m.toLowerCase().includes(editTarget.fullName.toLowerCase())).length === 0 && (
-                          <option value="Executive Management">Executive Management (Default)</option>
-                        )}
                       </select>
                       <p className="text-[11px] text-[#667085] mt-1">
                         This reporting manager will oversee attendance regularizations and leave approvals for this employee.
@@ -1722,10 +2012,10 @@ export const EmployeeManagementPage: React.FC = () => {
                           </div>
                         ) : (
                           availableSubordinatesForEdit.map((emp) => {
-                            const isSelected = editSelectedSubordinateIds.includes(emp.id);
+                            const isSelected = editSelectedSubordinateIds.includes(emp.employeeId);
                             return (
                               <label
-                                key={emp.id}
+                                key={emp.employeeId}
                                 className={`flex items-center gap-3 p-2.5 cursor-pointer transition-colors ${
                                   isSelected ? 'bg-[#F0F6FF]' : 'hover:bg-[#F8FAFC]'
                                 }`}
@@ -1733,7 +2023,7 @@ export const EmployeeManagementPage: React.FC = () => {
                                 <input
                                   type="checkbox"
                                   checked={isSelected}
-                                  onChange={() => toggleEditSubordinate(emp.id)}
+                                  onChange={() => toggleEditSubordinate(emp.employeeId)}
                                   className="w-4 h-4 rounded text-[#123B66] border-[#E4EAF1] focus:ring-[#3D78C5] cursor-pointer"
                                 />
                                 <img
@@ -1860,6 +2150,20 @@ export const EmployeeManagementPage: React.FC = () => {
                     <option value="On Probation">On Probation</option>
                   </select>
                 </div>
+
+                {editForm.status === 'Inactive' && (
+                  <div className="sm:col-span-2">
+                    <label className="text-xs font-bold text-[#172033] block mb-1">
+                      Relieving Date
+                    </label>
+                    <input
+                      type="date"
+                      value={editForm.relievingDate}
+                      onChange={(e) => setEditForm({ ...editForm, relievingDate: e.target.value })}
+                      className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5]"
+                    />
+                  </div>
+                )}
               </div>
 
               <div className="flex items-center justify-end gap-3 pt-4 border-t border-[#E4EAF1]">
@@ -1926,10 +2230,26 @@ export const EmployeeManagementPage: React.FC = () => {
                   <KeyRound className="w-3.5 h-3.5 text-[#3D78C5]" />
                   <span>Login Password:</span>
                 </span>
-                <span className="font-mono font-bold text-[#123B66] bg-[#EAF2FB] px-2 py-0.5 rounded-md text-[11px]">
-                  {viewEmployee.password || 'msirindia1'}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md text-[11px]">
+                    Protected (Firebase Auth)
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isResettingPasswordFor === viewEmployee.employeeId}
+                    onClick={() => void handleResetTempPassword(viewEmployee)}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-[#123B66] text-white hover:bg-[#1a4a7f] disabled:opacity-50"
+                  >
+                    {isResettingPasswordFor === viewEmployee.employeeId ? 'Resetting...' : 'Reset Password'}
+                  </button>
+                </div>
               </div>
+              {resetPasswordError && (
+                <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-[11px] font-semibold text-red-700 flex items-center gap-2">
+                  <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                  <span>{resetPasswordError}</span>
+                </div>
+              )}
               <div className="flex justify-between py-1.5 border-b border-[#E4EAF1]/50">
                 <span className="text-[#667085]">Reporting Manager:</span>
                 <span className="font-bold text-[#172033]">{viewEmployee.manager}</span>
@@ -1939,7 +2259,7 @@ export const EmployeeManagementPage: React.FC = () => {
                   <span className="text-[#667085]">Role Type:</span>
                   <span className="font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md text-[11px] flex items-center gap-1">
                     <Briefcase className="w-3 h-3 text-amber-600" />
-                    Reporting Manager ({employees.filter(e => isEmployeeAssignedToManager(e.manager, viewEmployee.fullName)).length} direct reports)
+                    Reporting Manager ({employees.filter((e) => isEmployeeAssignedToManager(e, viewEmployee.employeeId)).length} direct reports)
                   </span>
                 </div>
               )}
@@ -1951,7 +2271,7 @@ export const EmployeeManagementPage: React.FC = () => {
                   }`}
                 >
                   {viewEmployee.geofenceEnabled !== false
-                    ? `Mandatory (${viewEmployee.assignedGeofence || 'MSIR HQ 2km'})`
+                    ? `Mandatory (${viewEmployee.assignedGeofence || 'Configured Office Geofence'})`
                     : 'Exempted / Flexible Remote'}
                 </span>
               </div>
@@ -1965,6 +2285,12 @@ export const EmployeeManagementPage: React.FC = () => {
                   {viewEmployee.status}
                 </span>
               </div>
+              {viewEmployee.relievingDate && (
+                <div className="flex justify-between py-1.5 border-b border-[#E4EAF1]/50">
+                  <span className="text-[#667085]">Relieving Date:</span>
+                  <span className="font-mono font-bold text-rose-700">{viewEmployee.relievingDate}</span>
+                </div>
+              )}
               <div className="flex justify-between py-1.5">
                 <span className="text-[#667085]">Today's Punch Status:</span>
                 <span className="font-bold text-[#3D78C5]">
@@ -1974,6 +2300,18 @@ export const EmployeeManagementPage: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-2 pt-3 border-t border-[#E4EAF1]">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = viewEmployee;
+                  setViewEmployee(null);
+                  setSelectedWorkforceEmployee(target);
+                }}
+                className="flex-1 py-2.5 rounded-xl bg-[#123B66] text-white hover:bg-[#1a4a7f] font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <Calendar className="w-4 h-4 text-[#F5C542]" />
+                <span>Full Attendance &amp; Leave</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1998,14 +2336,18 @@ export const EmployeeManagementPage: React.FC = () => {
         </div>
       )}
 
-      {/* Delete Employee Profile Modal */}
+      {/* Deactivate / Relieve Employee Modal */}
       {deleteTarget && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
-          <div className="bg-white rounded-3xl p-6 sm:p-8 max-w-lg w-full border border-red-100 shadow-soft-xl relative max-h-[92vh] overflow-y-auto">
+          <form
+            onSubmit={handleConfirmDelete}
+            className="bg-white rounded-3xl p-6 sm:p-8 max-w-lg w-full border border-rose-100 shadow-soft-xl relative max-h-[92vh] overflow-y-auto"
+          >
             <button
+              type="button"
               onClick={() => {
                 setDeleteTarget(null);
-                setIsRelievingMode(false);
+                setDeactivateError(null);
               }}
               className="absolute top-6 right-6 p-2 rounded-full bg-[#F8FAFC] text-[#667085] hover:bg-[#EAF2FB] transition-colors"
             >
@@ -2013,20 +2355,20 @@ export const EmployeeManagementPage: React.FC = () => {
             </button>
 
             <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-2xl bg-red-100 text-red-600 flex items-center justify-center shadow-soft-xs flex-shrink-0">
-                <Trash2 className="w-6 h-6 text-red-600" />
+              <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center shadow-soft-xs flex-shrink-0">
+                <UserX className="w-6 h-6 text-rose-600" />
               </div>
               <div>
-                <span className="text-xs font-bold uppercase tracking-wider text-red-600">
+                <span className="text-xs font-bold uppercase tracking-wider text-rose-600">
                   Admin Workforce Action
                 </span>
                 <h3 className="text-xl font-extrabold text-[#172033] tracking-tight">
-                  Delete Employee Profile
+                  Deactivate &amp; Relieve Employee
                 </h3>
               </div>
             </div>
 
-            <div className="mt-5 p-4 rounded-2xl bg-red-50/40 border border-red-100 flex items-center gap-3.5">
+            <div className="mt-5 p-4 rounded-2xl bg-rose-50/40 border border-rose-100 flex items-center gap-3.5">
               <img
                 src={deleteTarget.avatarUrl}
                 alt={deleteTarget.fullName}
@@ -2051,30 +2393,83 @@ export const EmployeeManagementPage: React.FC = () => {
             </div>
 
             <p className="text-xs text-[#667085] mt-4 leading-relaxed">
-              Are you sure you want to permanently delete this employee profile? Once confirmed, <strong className="text-[#172033]">{deleteTarget.fullName}</strong> will be removed from the active roster.
+              This action sets <strong className="text-[#172033]">{deleteTarget.fullName}</strong> to <strong className="text-rose-700">Inactive</strong>, immediately revokes Firebase login sessions, and records the official relieving date while preserving all historical attendance, leave, and audit records.
             </p>
+
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="text-xs font-bold text-[#172033] block mb-1">
+                  Official Relieving Date <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={relieveDate}
+                  onChange={(e) => setRelieveDate(e.target.value)}
+                  className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5]"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-[#172033] block mb-1">
+                  Exit / Deactivation Reason
+                </label>
+                <select
+                  value={relieveReason}
+                  onChange={(e) => setRelieveReason(e.target.value)}
+                  className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5]"
+                >
+                  <option value="Resignation (Notice Period Served)">Resignation (Notice Period Served)</option>
+                  <option value="Contract Completion">Contract Completion</option>
+                  <option value="Retirement">Retirement</option>
+                  <option value="Termination / Policy Action">Termination / Policy Action</option>
+                  <option value="Absconding / Unplanned Exit">Absconding / Unplanned Exit</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-[#172033] block mb-1">
+                  Handover / Audit Notes (Optional)
+                </label>
+                <textarea
+                  rows={2}
+                  value={relieveNotes}
+                  onChange={(e) => setRelieveNotes(e.target.value)}
+                  placeholder="Optional clearance, asset return, or payroll cutoff notes..."
+                  className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs text-[#172033] focus:outline-none focus:border-[#3D78C5]"
+                />
+              </div>
+            </div>
+
+            {deactivateError && (
+              <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-xl flex items-start gap-2 text-xs text-red-700">
+                <AlertTriangle className="w-4 h-4 text-red-500 flex-shrink-0 mt-0.5" />
+                <span className="font-semibold">{deactivateError}</span>
+              </div>
+            )}
 
             <div className="flex items-center justify-end gap-3 pt-5 mt-4 border-t border-[#E4EAF1]">
               <button
                 type="button"
+                disabled={isDeactivating}
                 onClick={() => {
                   setDeleteTarget(null);
-                  setIsRelievingMode(false);
+                  setDeactivateError(null);
                 }}
-                className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC] transition-colors"
+                className="px-4 py-2.5 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC] transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
-                type="button"
-                onClick={() => handleConfirmDelete()}
-                className="px-5 py-2.5 rounded-xl font-bold text-xs text-white bg-red-600 hover:bg-red-700 shadow-soft-xs transition-colors flex items-center gap-1.5"
+                type="submit"
+                disabled={isDeactivating}
+                className="px-5 py-2.5 rounded-xl font-bold text-xs text-white bg-rose-600 hover:bg-rose-700 shadow-soft-xs transition-colors flex items-center gap-1.5 disabled:opacity-50"
               >
-                <Trash2 className="w-4 h-4" />
-                <span>Delete Profile</span>
+                <UserX className="w-4 h-4" />
+                <span>{isDeactivating ? 'Deactivating...' : 'Confirm Deactivate & Relieve'}</span>
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 
@@ -2089,16 +2484,116 @@ export const EmployeeManagementPage: React.FC = () => {
       <BulkEmployeeUploadModal
         isOpen={isUploadModalOpen}
         onClose={() => setIsUploadModalOpen(false)}
-        onImportComplete={(imported) => {
-          importEmployees(imported);
+        existingManagers={managerEmployees}
+        onImportComplete={async (imported) => {
+          const res = await importEmployees(imported);
+          if (res?.created?.length) {
+            const creds = res.created.map((c) => `${c.employeeId}: ${c.tempPassword}`).join(' | ');
+            setSuccessBanner(
+              `Imported ${res.created.length} accounts (${res.errors?.length || 0} skipped). Temp passwords (save once): ${creds}`
+            );
+          }
+          if (res?.errors?.length) {
+            setErrorBanner(`Bulk import skipped ${res.errors.length} row(s). Review row details in the import window.`);
+          }
+          return res;
         }}
       />
 
-      {/* Cloud Database Connection Settings Modal */}
-      <DatabaseConfigModal
-        isOpen={isDbModalOpen}
-        onClose={() => setIsDbModalOpen(false)}
-      />
+      {/* One-Time Temporary Password Modal (Displayed once only; never saved in Firestore or logs) */}
+      {tempPasswordModal && (
+        <div className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+          <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-md w-full border border-[#E4EAF1] shadow-soft-xl relative space-y-4">
+            <button
+              type="button"
+              onClick={() => {
+                setTempPasswordModal(null);
+                setCopiedTempPassword(false);
+              }}
+              className="absolute top-5 right-5 p-1.5 rounded-full bg-[#F8FAFC] text-[#667085] hover:bg-[#EAF2FB] transition-colors"
+              aria-label="Close temporary password modal"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-[#123B66] text-[#F5C542] flex items-center justify-center shrink-0">
+                <KeyRound className="w-5 h-5" />
+              </div>
+              <div>
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#3D78C5] block">
+                  {tempPasswordModal.mode === 'create'
+                    ? 'New Employee Provisioned'
+                    : 'One-Time Password Reset'}
+                </span>
+                <h4 className="text-base font-extrabold text-[#172033]">
+                  Temporary Password for {tempPasswordModal.fullName}
+                </h4>
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] space-y-2">
+              <div className="flex items-center justify-between text-[11px] text-[#667085]">
+                <span>Employee ID</span>
+                <span className="font-mono font-bold text-[#123B66]">{tempPasswordModal.employeeId}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#E4EAF1]">
+                <code
+                  data-testid="temp-password-value"
+                  className="font-mono font-extrabold text-sm text-[#172033] bg-white px-3 py-2 rounded-xl border border-[#E4EAF1] flex-1 select-all tracking-wider"
+                >
+                  {tempPasswordModal.tempPassword}
+                </code>
+                <button
+                  type="button"
+                  data-testid="copy-temp-password-btn"
+                  onClick={() => void handleCopyTempPassword()}
+                  className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors shrink-0 ${
+                    copiedTempPassword
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-[#123B66] text-white hover:bg-[#1a4a7f]'
+                  }`}
+                >
+                  {copiedTempPassword ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedTempPassword ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 space-y-1">
+              <p className="font-bold">Security Notice — Shown Once Only</p>
+              <p>
+                Copy and share this temporary password securely. Existing active sessions for{' '}
+                <strong>{tempPasswordModal.employeeId}</strong> have been invalidated, and the employee will be
+                required to choose a new personal password immediately on their next sign-in.
+              </p>
+            </div>
+
+            {tempPasswordModal.warning && (
+              <div
+                data-testid="temp-password-warning"
+                className="p-3 rounded-2xl bg-blue-50 border border-blue-200 text-[11px] text-blue-900 flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                <span>{tempPasswordModal.warning}</span>
+              </div>
+            )}
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setTempPasswordModal(null);
+                  setCopiedTempPassword(false);
+                }}
+                className="px-5 py-2.5 rounded-xl text-xs font-bold bg-[#123B66] text-white hover:bg-[#194c80]"
+              >
+                Done &amp; Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

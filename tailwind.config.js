@@ -8,57 +8,58 @@ export default {
     extend: {
       colors: {
         navy: {
-          900: '#0c2440',
-          800: '#123B66', // Primary Navy
-          700: '#194d82',
+          900: '#0a1f3a',
+          800: '#0F2D52', // AtomSI UI v2 Primary
+          700: '#163F73', // Primary Hover
           600: '#23619f',
         },
         brand: {
-          50: '#F4F8FD',
-          100: '#EAF2FB', // Light Blue
-          200: '#CBE0F7',
-          300: '#9ECAF1',
-          400: '#64A6E4',
-          500: '#3D78C5', // Primary Blue
-          600: '#285da6',
-          700: '#1e4883',
-          800: '#173966',
-          900: '#122e51',
+          50: '#EFF6FF',
+          100: '#DBEAFE',
+          200: '#BFDBFE',
+          300: '#93C5FD',
+          400: '#60A5FA',
+          500: '#2563EB', // AtomSI UI v2 Accent
+          600: '#1D4ED8',
+          700: '#1E40AF',
+          800: '#163F73',
+          900: '#0F2D52',
         },
         accent: {
           yellow: '#F5C542',
           yellowLight: '#FEF8E7',
-          yellowDark: '#D4A31C',
+          yellowDark: '#92400E',
         },
         surface: {
-          bg: '#F8FAFC',
+          bg: '#F6F8FB',
           card: '#FFFFFF',
           sidebar: '#FFFFFF',
           muted: '#F1F5F9',
         },
         content: {
-          main: '#172033',
-          secondary: '#667085',
-          muted: '#94A3B8',
+          main: '#0F172A',
+          secondary: '#475569',
+          muted: '#5B6B7F',
         },
         border: {
-          subtle: '#E4EAF1',
+          subtle: '#E2E8F0',
           default: '#E2E8F0',
-          focus: '#3D78C5',
+          strong: '#CBD5E1',
+          focus: '#2563EB',
         },
         status: {
-          present: '#10B981',
+          present: '#047857',
           presentBg: '#ECFDF5',
-          absent: '#EF4444',
+          absent: '#B91C1C',
           absentBg: '#FEF2F2',
-          late: '#F59E0B',
+          late: '#92400E',
           lateBg: '#FFFBEB',
-          leave: '#F5C542',
+          leave: '#92400E',
           leaveBg: '#FEF9C3',
-          holiday: '#64748B',
+          holiday: '#334155',
           holidayBg: '#F1F5F9',
-          weekend: '#3D78C5',
-          weekendBg: '#EAF2FB',
+          weekend: '#1D4ED8',
+          weekendBg: '#EFF6FF',
         }
       },
       fontFamily: {

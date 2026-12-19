@@ -1,7 +1,9 @@
-export type UserRole = 'employee' | 'admin' | 'manager';
+export type UserRole = 'employee' | 'admin' | 'manager' | 'super_admin';
 
 export interface UserProfile {
   id: string;
+  companyId: string;
+  authUid?: string;
   name: string;
   employeeId: string;
   designation: string;
@@ -10,14 +12,22 @@ export interface UserProfile {
   email: string;
   phone: string;
   manager: string;
+  managerEmployeeId?: string | null;
   joiningDate: string;
+  relievingDate?: string | null;
   avatarUrl: string;
   role: UserRole;
   shift: string;
   workLocation: string;
   geofenceEnabled?: boolean;
+  fieldWorkAuthorized?: boolean;
   assignedGeofence?: string;
+  grossSalary?: number;
+  grossSalaryPaise?: number | null;
+  moneyPrecisionVersion?: number;
   isManager?: boolean;
+  mustChangePassword?: boolean;
+  forcePasswordChange?: boolean;
 }
 
 export type LocationType = 'Office' | 'Client On-Site' | 'Field Work' | 'Work From Home';
@@ -41,10 +51,25 @@ export interface CheckInLocation {
 
 export type CheckOutLocation = CheckInLocation;
 
-export type AttendanceStatus = 'Present' | 'Absent' | 'Late' | 'Leave' | 'Half Day' | 'Half Day Leave' | 'Holiday' | 'Weekend';
+export type AttendanceStatus =
+  | 'Present'
+  | 'Incomplete'
+  | 'Absent'
+  | 'Late'
+  | 'Leave'
+  | 'Half Day'
+  | 'Half Day Leave'
+  | 'Holiday'
+  | 'Weekend'
+  | 'Weekly Off – Pending Approval'
+  | 'Weekly Off – Approved'
+  | 'Weekly Off – Rejected'
+  | 'Upcoming';
 
 export interface DailyAttendanceRecord {
   id: string;
+  employeeId?: string;
+  employeeName?: string;
   date: string; // YYYY-MM-DD
   dayName: string;
   checkIn: string | null; // e.g. "09:15 AM"
@@ -80,7 +105,15 @@ export interface LeaveRequest {
   department?: string;
   avatarUrl?: string;
   category?: 'Leave' | 'Permission';
-  leaveType: 'Casual Leave' | 'Sick Leave' | 'Earned Leave' | 'Compensatory Off' | 'Maternity/Paternity' | 'Official Permission (1-2 Hours)';
+  leaveType:
+    | 'Casual Leave'
+    | 'Sick Leave'
+    | 'Earned Leave'
+    | 'Half Day Leave'
+    | 'Unpaid Leave (LOP)'
+    | 'Compensatory Off'
+    | 'Maternity/Paternity'
+    | 'Official Permission (1-2 Hours)';
   fromDate: string;
   toDate: string;
   permissionTime?: string;
@@ -127,6 +160,26 @@ export interface TaskItem {
   assignee: string;
 }
 
+export type NotificationCategory = 'attendance' | 'leave' | 'claims' | 'billing' | 'system';
+
+export interface PersistentNotification {
+  id: string;
+  recipientUid: string;
+  companyId: string;
+  eventType: string;
+  category: NotificationCategory;
+  title: string;
+  message: string;
+  entityType: string | null;
+  entityId: string | null;
+  actionUrl: string | null;
+  read: boolean;
+  readAt: string | null;
+  createdAt: string;
+  idempotencyKey: string;
+  priority: 'normal' | 'important';
+}
+
 export interface NotificationItem {
   id: string;
   title: string;
@@ -139,6 +192,9 @@ export interface NotificationItem {
 
 export interface EmployeeDirectoryItem {
   id: string;
+  companyId?: string;
+  authUid?: string;
+  role?: UserRole;
   employeeId: string;
   fullName: string;
   email: string;
@@ -146,11 +202,13 @@ export interface EmployeeDirectoryItem {
   department: string;
   designation: string;
   joiningDate: string;
+  relievingDate?: string | null;
   manager: string;
-  password?: string;
+  managerEmployeeId?: string | null;
   shift?: string;
   status: 'Active' | 'On Probation' | 'Inactive';
   avatarUrl: string;
+  todayDate?: string;
   todayStatus: AttendanceStatus;
   todayCheckIn?: string;
   todayCheckOut?: string;
@@ -166,8 +224,90 @@ export interface EmployeeDirectoryItem {
   isWithinGeofence?: boolean;
   geofenceDistance?: number;
   geofenceEnabled?: boolean;
+  fieldWorkAuthorized?: boolean;
   assignedGeofence?: string;
+  grossSalary?: number;
+  grossSalaryPaise?: number | null;
+  moneyPrecisionVersion?: number;
   isManager?: boolean;
+  mustChangePassword?: boolean;
+  forcePasswordChange?: boolean;
+}
+
+export interface CompanyHolidayConfig {
+  date: string; // YYYY-MM-DD
+  name: string;
+  type: 'National' | 'Regional' | 'Company';
+}
+
+export interface CompanyAttendanceSettings {
+  shiftStart: string;
+  shiftEnd: string;
+  gracePeriodMinutes: number;
+  graceCutoffMinutes?: number;
+  geofenceRadiusMeters: number;
+  autoCheckout: boolean;
+  weeklyOffDays: number[]; // 0=Sun..6=Sat
+  holidays: CompanyHolidayConfig[];
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface CompOffCredit {
+  id: string; // COMP_EARN_{employeeId}_{YYYY-MM-DD}
+  companyId: string;
+  employeeId: string;
+  employeeName: string;
+  managerEmployeeId?: string | null;
+  earnedDate: string; // YYYY-MM-DD (Configured Weekly Off)
+  dayName?: string;
+  weeklyOffDay?: number;
+  attendanceId: string;
+  status: 'Available' | 'Used' | 'Paid' | 'Expired' | 'Rejected';
+  awardedDate?: string; // YYYY-MM-DD
+  awardedAt?: string;
+  usedLeaveRequestId?: string;
+  usedDate?: string;
+  usedAt?: string;
+  payoutId?: string;
+  payoutMonthKey?: string;
+  paidAmount?: number;
+  paidAmountPaise?: number;
+  paidAt?: string;
+  expiredAt?: string;
+  legacyPolicyFlag?: boolean;
+  moneyPrecisionVersion?: number;
+  approvedBy: string;
+  rejectedBy?: string;
+  rejectionReason?: string;
+  rejectedAt?: string;
+  createdAt: string;
+}
+
+export interface CompOffPayout {
+  id: string; // COMP_PAY_{YYYY-MM}_{employeeId}
+  companyId: string;
+  employeeId: string;
+  employeeName: string;
+  managerEmployeeId?: string | null;
+  monthKey: string; // YYYY-MM
+  grossSalary: number;
+  grossSalaryPaise?: number;
+  perDayRate: number;
+  perDayRatePaise?: number;
+  creditsPaidCount: number;
+  creditIds: string[];
+  totalPayoutAmount: number;
+  totalPayoutPaise?: number;
+  perCreditPaiseList?: number[];
+  moneyPrecisionVersion?: number;
+  remarks?: string;
+  generatedBy: string;
+  generatedAt: string;
+  status?: 'Active' | 'Reversed';
+  reversedAt?: string;
+  reversedBy?: string;
+  reversalReason?: string;
 }
 
 export interface ReportFilter {
@@ -213,6 +353,11 @@ export type PageId =
   | 'manager-team'
   | 'monthly-reports'
   | 'reports'
-  | 'settings';
+  | 'settings'
+  | 'claims'
+  | 'manager-claims'
+  | 'admin-claims'
+  | 'claims-settings'
+  | 'super-admin-dashboard';
 
 

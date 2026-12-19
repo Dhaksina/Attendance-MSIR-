@@ -1,19 +1,22 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  Search,
-  CheckCircle2,
   AlertCircle,
-  Menu,
+  CheckCircle2,
   ChevronDown,
-  User,
-  Settings,
   LogOut,
   MapPin,
-  LayoutDashboard,
+  Menu,
+  Settings,
+  User,
 } from 'lucide-react';
 import { PageId } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { useAttendance } from '../../context/AttendanceContext';
+import { BrandLogo } from '../common/BrandLogo';
+import { UserAvatar } from '../ui';
+import { getPageMeta } from '../../config/navigation';
+import { useActiveSubTabs } from './Sidebar';
+import { NotificationBell } from './NotificationBell';
 
 interface TopHeaderProps {
   currentPage: PageId;
@@ -26,7 +29,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   onNavigate,
   onOpenMobileMenu,
 }) => {
-  const { user, logout } = useAuth();
+  const { user, role, companyBranding, logout } = useAuth();
   const {
     isCheckedIn,
     isCheckedOut,
@@ -34,251 +37,226 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
     checkInLocation,
     checkOutLocation,
   } = useAttendance();
+  const { activeSaasTab, activeSettingsTab } = useActiveSubTabs();
 
   const [currentTime, setCurrentTime] = useState<string>('');
   const [currentDateFormatted, setCurrentDateFormatted] = useState<string>('');
   const [isProfileOpen, setIsProfileOpen] = useState<boolean>(false);
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  const profileRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const updateTime = () => {
       const now = new Date();
       setCurrentTime(
-        now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })
+        now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true })
       );
       setCurrentDateFormatted(
         now.toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })
       );
     };
     updateTime();
-    const interval = setInterval(updateTime, 1000);
+    const interval = setInterval(updateTime, 15000);
     return () => clearInterval(interval);
   }, []);
 
-  const getPageTitle = (page: PageId) => {
-    switch (page) {
-      case 'dashboard':
-        return 'Employee Dashboard';
-      case 'attendance':
-        return 'Attendance Management';
-      case 'attendance-history':
-        return 'Attendance History';
-      case 'leave':
-        return 'Leave Management';
-      case 'profile':
-        return 'Employee Profile';
-      case 'notifications':
-        return 'Notifications';
-      case 'manager-dashboard':
-        return 'Reporting Manager Dashboard';
-      case 'admin-dashboard':
-        return 'HR Executive Dashboard';
-      case 'admin-approvals':
-        return 'Attendance & Leave Approvals';
-      case 'employee-management':
-        return 'Employee Directory';
-      case 'monthly-reports':
-        return 'Monthly Attendance & Salary Reports';
-      case 'reports':
-        return 'Workforce Reports';
-      case 'settings':
-        return 'System Settings';
-      default:
-        return 'Dashboard';
-    }
-  };
+  useEffect(() => {
+    if (!isProfileOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsProfileOpen(false);
+    };
+    const onClick = (e: MouseEvent) => {
+      if (profileRef.current && !profileRef.current.contains(e.target as Node)) {
+        setIsProfileOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('mousedown', onClick);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('mousedown', onClick);
+    };
+  }, [isProfileOpen]);
+
+  const pageMeta = getPageMeta(currentPage, role, activeSaasTab, activeSettingsTab);
+  const showAttendancePill = role === 'employee' || role === 'manager';
 
   return (
-    <header className="sticky top-0 z-20 bg-white/95 backdrop-blur-md border-b border-[#E4EAF1] px-4 lg:px-8 py-3.5 flex items-center justify-between">
-      {/* Left side: Hamburger for mobile + Page title & Live Date */}
-      <div className="flex items-center gap-3">
+    <header className="sticky top-0 z-20 h-14 lg:h-16 bg-white/95 backdrop-blur-md border-b border-[#E2E8F0] px-3 sm:px-4 lg:px-8 flex items-center justify-between gap-3">
+      {/* Left: Mobile Hamburger + Compact Brand + Page Title / Breadcrumb */}
+      <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
         <button
+          type="button"
           onClick={onOpenMobileMenu}
-          className="lg:hidden p-2 rounded-xl text-[#123B66] hover:bg-[#EAF2FB] transition-colors"
+          className="lg:hidden min-w-[44px] min-h-[44px] -ml-1 inline-flex items-center justify-center rounded-[8px] text-[#0F2D52] hover:bg-[#F1F5F9] transition-colors shrink-0"
           aria-label="Open navigation menu"
         >
           <Menu className="w-5 h-5" />
         </button>
 
-        {/* Mobile Brand indicator */}
-        <div className="lg:hidden flex items-center gap-2">
-          <img
-            src="/msir-logo.png"
-            alt="MSIR INDIA Calibration"
-            className="h-7 w-auto object-contain rounded-md"
-          />
+        {/* Mobile/Tablet compact logo icon */}
+        <div className="lg:hidden shrink-0 flex items-center">
+          {role !== 'super_admin' && companyBranding?.logoUrl ? (
+            <img
+              src={companyBranding.logoUrl}
+              alt={companyBranding.displayName || 'Company logo'}
+              className="h-7 w-7 rounded-[6px] object-contain border border-[#E2E8F0] bg-white p-0.5"
+            />
+          ) : (
+            <img src="/atomsi-icon.svg" alt="AtomSI" className="h-7 w-7 rounded-[6px]" />
+          )}
         </div>
 
-        <div>
-          <h1 className="text-base sm:text-lg font-bold text-[#172033] tracking-tight leading-none">
-            {getPageTitle(currentPage)}
-          </h1>
-          <div className="hidden sm:flex items-center gap-2 mt-1 text-xs text-[#667085] font-medium">
-            <span>{currentDateFormatted}</span>
-            <span>•</span>
-            <span className="font-mono text-[#3D78C5] bg-[#EAF2FB] px-1.5 py-0.2 rounded font-semibold text-[11px]">
-              {currentTime}
+        <div className="min-w-0 flex-1">
+          <div className="hidden lg:flex items-center gap-1.5 text-[11px] font-medium text-[#5B6B7F] leading-none mb-1">
+            <span>{pageMeta.group}</span>
+            <span aria-hidden="true">/</span>
+            <span className="text-[#0F172A] font-semibold">{pageMeta.title}</span>
+          </div>
+          <div className="flex items-center gap-2 min-w-0">
+            <h1 className="text-[15px] lg:text-[17px] font-bold text-[#0F172A] tracking-[-0.01em] truncate leading-tight">
+              {pageMeta.title}
+            </h1>
+            <span className="hidden xl:inline-flex items-center gap-1.5 text-[11px] font-medium text-[#5B6B7F] shrink-0">
+              <span>•</span>
+              <span>{currentDateFormatted}</span>
+              <span className="tabular-nums font-semibold text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] px-1.5 py-0.5 rounded-[6px]">
+                {currentTime}
+              </span>
             </span>
           </div>
         </div>
       </div>
 
-      {/* Middle: Quick search bar */}
-      <div className="hidden md:flex items-center flex-1 max-w-md mx-6">
-        <div className="relative w-full">
-          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#667085]" />
-          <input
-            type="text"
-            placeholder="Search records, leave requests, approvals or employees..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-12 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm text-[#172033] placeholder-[#667085] focus:outline-none focus:border-[#3D78C5] focus:bg-white transition-all shadow-soft-xs"
-          />
-          <kbd className="hidden sm:inline-block absolute right-3 top-1/2 -translate-y-1/2 text-[10px] font-semibold text-[#667085] bg-white border border-[#E4EAF1] px-1.5 py-0.5 rounded shadow-soft-xs">
-            ⌘K
-          </kbd>
-        </div>
-      </div>
+      {/* Right: Attendance Pill (Employee & Manager ONLY) + Profile Dropdown */}
+      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+        {showAttendancePill && (
+          <div className="hidden xl:flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#F6F8FB] border border-[#E2E8F0]">
+            {isCheckedIn && !isCheckedOut ? (
+              <>
+                <span className="w-2 h-2 rounded-full bg-[#047857]" aria-hidden="true" />
+                <span className="text-xs font-semibold text-[#0F172A] flex items-center gap-1.5">
+                  <span>Checked In:</span>
+                  <span className="text-[#1D4ED8] tabular-nums">{checkInTime}</span>
+                  {checkInLocation?.city && (
+                    <span className="text-[11px] text-[#5B6B7F] flex items-center gap-0.5 border-l border-[#E2E8F0] pl-2 font-normal">
+                      <MapPin className="w-3 h-3 text-[#2563EB]" />
+                      <span>{checkInLocation.city}</span>
+                    </span>
+                  )}
+                </span>
+              </>
+            ) : isCheckedOut ? (
+              <>
+                <CheckCircle2 className="w-3.5 h-3.5 text-[#047857]" />
+                <span className="text-xs font-semibold text-[#0F172A] flex items-center gap-1.5">
+                  <span>Shift Completed</span>
+                  {checkOutLocation?.city && (
+                    <span className="text-[11px] text-[#5B6B7F] flex items-center gap-0.5 border-l border-[#E2E8F0] pl-2 font-normal">
+                      <MapPin className="w-3 h-3 text-[#92400E]" />
+                      <span>{checkOutLocation.city}</span>
+                    </span>
+                  )}
+                </span>
+              </>
+            ) : (
+              <>
+                <AlertCircle className="w-3.5 h-3.5 text-[#92400E]" />
+                <span className="text-xs font-medium text-[#475569]">Not Checked In</span>
+              </>
+            )}
+          </div>
+        )}
 
-      {/* Right side: Attendance Status pill, Notifications, Profile */}
-      <div className="flex items-center gap-2.5 sm:gap-3">
-        {/* Live Attendance Status Badge */}
-        <div className="hidden xl:flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#F8FAFC] border border-[#E4EAF1]">
-          {isCheckedIn && !isCheckedOut ? (
-            <>
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              <span className="text-xs font-semibold text-[#172033] flex items-center gap-1.5">
-                <span>Checked In:</span> <span className="text-[#3D78C5] font-mono">{checkInTime}</span>
-                {checkInLocation && (
-                  <span className="text-[11px] text-[#667085] flex items-center gap-0.5 border-l border-[#E4EAF1] pl-2 font-normal">
-                    <MapPin className="w-3 h-3 text-[#3D78C5]" />
-                    <span>{checkInLocation.city || 'Chennai'}</span>
-                  </span>
-                )}
-              </span>
-            </>
-          ) : isCheckedOut ? (
-            <>
-              <CheckCircle2 className="w-3.5 h-3.5 text-[#3D78C5]" />
-              <span className="text-xs font-semibold text-[#172033] flex items-center gap-1.5">
-                <span>Shift Completed</span>
-                {checkOutLocation && (
-                  <span className="text-[11px] text-[#667085] flex items-center gap-0.5 border-l border-[#E4EAF1] pl-2 font-normal">
-                    <MapPin className="w-3 h-3 text-amber-600" />
-                    <span>Out: {checkOutLocation.city || 'Chromepet'}</span>
-                  </span>
-                )}
-              </span>
-            </>
-          ) : (
-            <>
-              <AlertCircle className="w-3.5 h-3.5 text-amber-500" />
-              <span className="text-xs font-medium text-[#667085]">Not Checked In</span>
-            </>
-          )}
-        </div>
+        {/* Notification Bell & Popover (All 4 Roles) */}
+        <NotificationBell onNavigate={onNavigate} />
 
-        {/* User Profile avatar dropdown */}
-        <div className="relative">
+        {/* User Profile Dropdown */}
+        <div ref={profileRef} className="relative">
           <button
-            onClick={() => {
-              setIsProfileOpen(!isProfileOpen);
-            }}
-            className="flex items-center gap-2 p-1 pl-1.5 pr-2 rounded-xl hover:bg-[#F8FAFC] border border-transparent hover:border-[#E4EAF1] transition-all"
+            type="button"
+            aria-label="Open user menu"
+            aria-haspopup="menu"
+            aria-expanded={isProfileOpen}
+            onClick={() => setIsProfileOpen((prev) => !prev)}
+            className="min-h-[44px] flex items-center gap-2 px-1.5 sm:px-2 rounded-[8px] hover:bg-[#F1F5F9] border border-transparent hover:border-[#E2E8F0] transition-colors"
           >
-            <img
-              src={user?.avatarUrl}
-              alt={user?.name}
-              className="w-8 h-8 rounded-xl object-cover border border-[#E4EAF1]"
-            />
-            <div className="hidden md:block text-left">
-              <p className="text-xs font-bold text-[#172033] leading-none">{user?.name}</p>
-              <p className="text-[10px] text-[#667085] font-medium leading-tight mt-0.5">
-                {user?.designation}
+            <UserAvatar name={user?.name || user?.employeeId} src={user?.avatarUrl} size="sm" />
+            <div className="hidden md:block text-left leading-tight">
+              <p className="text-xs font-semibold text-[#0F172A] max-w-[140px] truncate">
+                {user?.name || user?.employeeId}
+              </p>
+              <p className="text-[11px] text-[#5B6B7F] max-w-[140px] truncate">
+                {user?.designation || role}
               </p>
             </div>
-            <ChevronDown className="w-3.5 h-3.5 text-[#667085]" />
+            <ChevronDown className="hidden md:block w-3.5 h-3.5 text-[#5B6B7F]" />
           </button>
 
           {isProfileOpen && (
-            <div className="absolute right-0 mt-2 w-64 bg-white rounded-2xl shadow-soft-xl border border-[#E4EAF1] p-2 z-50 animate-fade-in">
-              <div className="p-3 border-b border-[#E4EAF1] bg-[#F8FAFC] rounded-xl mb-1">
-                <p className="text-xs font-bold text-[#172033]">{user?.name}</p>
-                <p className="text-[11px] text-[#667085] font-mono mt-0.5">EMP ID: {user?.employeeId}</p>
-                <span className="inline-block mt-1.5 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#EAF2FB] text-[#3D78C5]">
-                  {user?.department}
-                </span>
+            <div
+              role="menu"
+              className="absolute right-0 mt-1.5 w-60 rounded-[12px] bg-white border border-[#E2E8F0] shadow-soft-lg py-1.5 z-40"
+            >
+              <div className="px-3.5 py-2.5 border-b border-[#E2E8F0]">
+                <div className="lg:hidden mb-2">
+                  <BrandLogo
+                    logoUrl={role === 'super_admin' ? null : companyBranding?.logoUrl}
+                    companyName={role === 'super_admin' ? 'AtomSI' : companyBranding?.displayName}
+                    variant="compact"
+                  />
+                </div>
+                <p className="text-xs font-semibold text-[#0F172A] truncate">
+                  {user?.name || user?.employeeId}
+                </p>
+                <p className="text-[11px] text-[#5B6B7F] truncate">
+                  {user?.employeeId} • {user?.designation || role}
+                </p>
               </div>
 
-              <div className="space-y-0.5">
-                {user?.role === 'admin' ? (
-                  <button
-                    onClick={() => {
-                      setIsProfileOpen(false);
-                      onNavigate('admin-dashboard');
-                    }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-[#172033] hover:bg-[#EAF2FB] hover:text-[#3D78C5] transition-colors"
-                  >
-                    <User className="w-4 h-4 text-[#667085]" />
-                    <span>Admin Overview</span>
-                  </button>
-                ) : user?.role === 'manager' ? (
-                  <>
-                    <button
-                      onClick={() => {
-                        setIsProfileOpen(false);
-                        onNavigate('profile');
-                      }}
-                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-[#172033] hover:bg-[#EAF2FB] hover:text-[#3D78C5] transition-colors"
-                    >
-                      <User className="w-4 h-4 text-[#667085]" />
-                      <span>Manager Profile & Team</span>
-                    </button>
-                    <button
-                      onClick={() => {
-                        setIsProfileOpen(false);
-                        onNavigate('manager-dashboard');
-                      }}
-                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-[#172033] hover:bg-[#EAF2FB] hover:text-[#3D78C5] transition-colors"
-                    >
-                      <LayoutDashboard className="w-4 h-4 text-[#667085]" />
-                      <span>Manager Dashboard</span>
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    onClick={() => {
-                      setIsProfileOpen(false);
-                      onNavigate('profile');
-                    }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-[#172033] hover:bg-[#EAF2FB] hover:text-[#3D78C5] transition-colors"
-                  >
-                    <User className="w-4 h-4 text-[#667085]" />
-                    <span>My Profile</span>
-                  </button>
-                )}
+              {role !== 'super_admin' && role !== 'admin' && (
                 <button
+                  type="button"
+                  role="menuitem"
                   onClick={() => {
+                    onNavigate('profile');
                     setIsProfileOpen(false);
+                  }}
+                  className="w-full min-h-[44px] px-3.5 py-2 text-left text-[13px] font-medium text-[#0F172A] hover:bg-[#F1F5F9] flex items-center gap-2.5"
+                >
+                  <User className="w-4 h-4 text-[#5B6B7F]" />
+                  <span>My Profile</span>
+                </button>
+              )}
+
+              {role !== 'super_admin' && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
                     onNavigate('settings');
-                  }}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-[#172033] hover:bg-[#EAF2FB] hover:text-[#3D78C5] transition-colors"
-                >
-                  <Settings className="w-4 h-4 text-[#667085]" />
-                  <span>Settings & Preferences</span>
-                </button>
-                <div className="border-t border-[#E4EAF1] my-1" />
-                <button
-                  onClick={() => {
                     setIsProfileOpen(false);
-                    logout();
                   }}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-red-600 hover:bg-red-50 transition-colors"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-left text-[13px] font-medium text-[#0F172A] hover:bg-[#F1F5F9] flex items-center gap-2.5"
                 >
-                  <LogOut className="w-4 h-4" />
-                  <span>Log out</span>
+                  <Settings className="w-4 h-4 text-[#5B6B7F]" />
+                  <span>Settings</span>
                 </button>
-              </div>
+              )}
+
+              <div className="my-1 border-t border-[#E2E8F0]" />
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setIsProfileOpen(false);
+                  void logout();
+                }}
+                className="w-full min-h-[44px] px-3.5 py-2 text-left text-[13px] font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center gap-2.5"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Sign Out</span>
+              </button>
             </div>
           )}
         </div>

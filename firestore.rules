@@ -1,0 +1,330 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ------------------------------------------------------------------
+    // LOCK DOWN SERVER-ONLY & LEGACY ROOT COLLECTIONS
+    // ------------------------------------------------------------------
+    match /sys_auth_directory/{docId} {
+      allow read, write: if false;
+    }
+
+    match /sys_rate_limits/{docId} {
+      allow read, write: if false;
+    }
+
+    match /sys_audit_logs/{docId} {
+      allow read, write: if false;
+    }
+
+    // Legacy root collections (replaced by /companies/{companyId}/...)
+    match /employees/{docId} {
+      allow read, write: if false;
+    }
+
+    match /attendance/{docId} {
+      allow read, write: if false;
+    }
+
+    match /leave_requests/{docId} {
+      allow read, write: if false;
+    }
+
+    match /regularization_requests/{docId} {
+      allow read, write: if false;
+    }
+
+    // Server-only Platform Super Admin directory (Admin SDK only)
+    match /sys_super_admins/{saId} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // HELPER FUNCTIONS (VERIFIED BACKEND CUSTOM CLAIMS ONLY)
+    // ------------------------------------------------------------------
+    function isSuperAdmin() {
+      return request.auth != null
+        && request.auth.token.role == 'super_admin'
+        && request.auth.token.superAdminId is string
+        && exists(/databases/$(database)/documents/sys_super_admins/$(request.auth.token.superAdminId))
+        && get(/databases/$(database)/documents/sys_super_admins/$(request.auth.token.superAdminId)).data.status == 'Active'
+        && get(/databases/$(database)/documents/sys_super_admins/$(request.auth.token.superAdminId)).data.authUid == request.auth.uid;
+    }
+
+    function isValidNotificationReadUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt'])
+        && request.resource.data.read is bool
+        && (request.resource.data.readAt == null || request.resource.data.readAt is string);
+    }
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.companyId is string
+        && request.auth.token.employeeId is string
+        && request.auth.token.role in ['admin', 'manager', 'employee'];
+    }
+
+    function myCompany() {
+      return request.auth.token.companyId;
+    }
+
+    function myEmpId() {
+      return request.auth.token.employeeId;
+    }
+
+    function myRole() {
+      return request.auth.token.role;
+    }
+
+    function empPath(companyId, empId) {
+      return /databases/$(database)/documents/companies/$(companyId)/employees/$(empId);
+    }
+
+    function empDoc(companyId, empId) {
+      return get(empPath(companyId, empId));
+    }
+
+    function companyNotSuspended(companyId) {
+      let comp = get(/databases/$(database)/documents/companies/$(companyId));
+      return comp == null || !(comp.data.get('status', 'Active') in ['Suspended', 'Pending Payment', 'Expired']);
+    }
+
+    function companyBillingRestricted(companyId) {
+      let comp = get(/databases/$(database)/documents/companies/$(companyId));
+      return comp != null && (comp.data.get('status', 'Active') in ['Pending Payment', 'Expired']);
+    }
+
+    function isBillingRestrictedAdmin(companyId) {
+      return isSignedIn()
+        && myCompany() == companyId
+        && myRole() == 'admin'
+        && companyBillingRestricted(companyId)
+        && exists(empPath(companyId, myEmpId()))
+        && empDoc(companyId, myEmpId()).data.status != 'Inactive'
+        && empDoc(companyId, myEmpId()).data.authUid == request.auth.uid
+        && hasValidAuthVersion(companyId);
+    }
+
+    function hasValidAuthVersion(companyId) {
+      let emp = empDoc(companyId, myEmpId()).data;
+      return !('authVersion' in emp)
+        || (('authVersion' in request.auth.token) && request.auth.token.authVersion == emp.authVersion);
+    }
+
+    function isActiveMember(companyId) {
+      return isSignedIn()
+        && myCompany() == companyId
+        && companyNotSuspended(companyId)
+        && exists(empPath(companyId, myEmpId()))
+        && empDoc(companyId, myEmpId()).data.status != 'Inactive'
+        && empDoc(companyId, myEmpId()).data.authUid == request.auth.uid
+        && hasValidAuthVersion(companyId);
+    }
+
+    function isCompanyAdmin(companyId) {
+      return isActiveMember(companyId) && myRole() == 'admin';
+    }
+
+    function isCompanyManager(companyId) {
+      return isActiveMember(companyId) && myRole() == 'manager';
+    }
+
+    function isSelf(empId) {
+      return myEmpId() == empId;
+    }
+
+    function isAssignedManager(companyId, targetEmpId) {
+      return isCompanyManager(companyId)
+        && exists(empPath(companyId, targetEmpId))
+        && empDoc(companyId, targetEmpId).data.managerEmployeeId == myEmpId();
+    }
+
+    function claimsEnabledForCompany(companyId) {
+      return get(/databases/$(database)/documents/companies/$(companyId)).data.claimsEnabled == true;
+    }
+
+    // ------------------------------------------------------------------
+    // PLATFORM SUPER ADMIN NOTIFICATIONS (Server-created, self read/mark-read)
+    // ------------------------------------------------------------------
+    match /companies/PLATFORM/notifications/{notifId} {
+      allow read: if isSuperAdmin() && resource.data.recipientUid == request.auth.uid;
+      allow update: if isSuperAdmin()
+        && resource.data.recipientUid == request.auth.uid
+        && isValidNotificationReadUpdate();
+      allow create, delete: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // MULTI-TENANT COMPANY HIERARCHY (/companies/{companyId}/...)
+    // ------------------------------------------------------------------
+    match /companies/{companyId} {
+      // Company members may read metadata/entitlement; Company Admins CANNOT modify packageType, claimsEnabled, or subscription
+      allow read: if isActiveMember(companyId) || isBillingRestrictedAdmin(companyId);
+      allow create, delete: if false;
+      allow update: if isCompanyAdmin(companyId)
+        && request.resource.data.companyId == companyId
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['companyName', 'updatedAt']);
+
+      // Attendance / Holiday / Shift Settings (Validated & audited strictly via /api/admin/settings)
+      match /settings/{settingId} {
+        allow read: if isActiveMember(companyId);
+        allow write: if false;
+      }
+
+      // Employees Directory (All mutations routed strictly through verified Backend Admin SDK APIs)
+      match /employees/{empId} {
+        allow read: if isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(empId))
+          || (isBillingRestrictedAdmin(companyId) && isSelf(empId))
+          || (isCompanyManager(companyId) && resource.data.managerEmployeeId == myEmpId());
+
+        allow create, update, delete: if false;
+      }
+
+      // Daily Attendance Records (Tamper-proof: written exclusively by verified Backend Admin SDK)
+      match /attendance/{recordId} {
+        allow read: if isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(resource.data.employeeId))
+          || (isCompanyManager(companyId) && resource.data.managerEmployeeId == myEmpId())
+          || isAssignedManager(companyId, resource.data.employeeId);
+        allow write: if false;
+      }
+
+      // Leave Balances (Mutated transactionally by Backend SDK only)
+      match /leave_balances/{empId} {
+        allow read: if isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(empId))
+          || isAssignedManager(companyId, empId);
+        allow write: if false;
+      }
+
+      // Leave Requests (Routed strictly through verified Backend API /api/approvals/action)
+      match /leave_requests/{leaveId} {
+        allow read: if isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(resource.data.employeeId))
+          || (isCompanyManager(companyId) && resource.data.managerEmployeeId == myEmpId())
+          || isAssignedManager(companyId, resource.data.employeeId);
+        allow create, update, delete: if false;
+      }
+
+      // Attendance Regularization Requests (Routed strictly through verified Backend API /api/approvals/action)
+      match /regularization_requests/{regId} {
+        allow read: if isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(resource.data.employeeId))
+          || (isCompanyManager(companyId) && resource.data.managerEmployeeId == myEmpId())
+          || isAssignedManager(companyId, resource.data.employeeId);
+        allow create, update, delete: if false;
+      }
+
+      // Comp Off Earned Credits Ledger & Month-End Cash Payouts (Backend Admin SDK only)
+      match /comp_off_ledger/{creditId} {
+        allow read: if isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(resource.data.employeeId))
+          || (isCompanyManager(companyId) && resource.data.managerEmployeeId == myEmpId())
+          || isAssignedManager(companyId, resource.data.employeeId);
+        allow write: if false;
+      }
+
+      match /comp_off_payouts/{payoutId} {
+        allow read: if isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(resource.data.employeeId))
+          || (isCompanyManager(companyId) && resource.data.managerEmployeeId == myEmpId())
+          || isAssignedManager(companyId, resource.data.employeeId);
+        allow write: if false;
+      }
+
+      // Security & Approval Audit Logs (Append-only via Backend API)
+      match /audit_logs/{logId} {
+        allow read: if isCompanyAdmin(companyId);
+        allow write: if false;
+      }
+
+      // Per-Recipient In-App Notifications (Server/Admin SDK created; self read & mark-read only)
+      match /notifications/{notifId} {
+        allow read: if companyId != 'PLATFORM'
+          && (isActiveMember(companyId) || isBillingRestrictedAdmin(companyId))
+          && resource.data.recipientUid == request.auth.uid;
+        allow update: if companyId != 'PLATFORM'
+          && (isActiveMember(companyId) || isBillingRestrictedAdmin(companyId))
+          && resource.data.recipientUid == request.auth.uid
+          && isValidNotificationReadUpdate();
+        allow create, delete: if false;
+      }
+
+      // Optional Claims & Reimbursement Subcollections (Entitlement-Gated)
+      function canReadParentClaim(companyId, claimId) {
+        let claimData = get(/databases/$(database)/documents/companies/$(companyId)/claims/$(claimId)).data;
+        return (isActiveMember(companyId) && isSelf(claimData.employeeId))
+          || (isCompanyManager(companyId) && claimData.managerEmployeeId == myEmpId())
+          || isAssignedManager(companyId, claimData.employeeId);
+      }
+
+      match /claims_settings/{docId} {
+        allow read: if isActiveMember(companyId) && claimsEnabledForCompany(companyId);
+        allow write: if false;
+      }
+
+      match /claims/{claimId} {
+        allow read: if claimsEnabledForCompany(companyId) && (
+          isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(resource.data.employeeId))
+          || (isCompanyManager(companyId) && resource.data.managerEmployeeId == myEmpId())
+          || isAssignedManager(companyId, resource.data.employeeId)
+        );
+        allow write: if false;
+
+        match /revisions/{revId} {
+          allow read: if claimsEnabledForCompany(companyId) && (
+            isCompanyAdmin(companyId)
+            || canReadParentClaim(companyId, claimId)
+          );
+          allow write: if false;
+        }
+
+        match /audit_logs/{auditId} {
+          allow read: if claimsEnabledForCompany(companyId) && (
+            isCompanyAdmin(companyId)
+            || canReadParentClaim(companyId, claimId)
+          );
+          allow write: if false;
+        }
+      }
+
+      match /advances/{advId} {
+        allow read: if claimsEnabledForCompany(companyId) && (
+          isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(resource.data.employeeId))
+          || (isCompanyManager(companyId) && resource.data.managerEmployeeId == myEmpId())
+          || isAssignedManager(companyId, resource.data.employeeId)
+        );
+        allow write: if false;
+      }
+
+      match /claim_payments/{payId} {
+        allow read: if claimsEnabledForCompany(companyId) && (
+          isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(resource.data.employeeId))
+          || (isCompanyManager(companyId) && resource.data.managerEmployeeId == myEmpId())
+          || isAssignedManager(companyId, resource.data.employeeId)
+        );
+        allow write: if false;
+      }
+
+      match /site_allowance_runs/{runId} {
+        allow read: if claimsEnabledForCompany(companyId) && (
+          isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(resource.data.employeeId))
+          || (isCompanyManager(companyId) && resource.data.managerEmployeeId == myEmpId())
+          || isAssignedManager(companyId, resource.data.employeeId)
+        );
+        allow write: if false;
+      }
+    }
+
+    // Explicit default-deny catch-all for any unmatched document paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

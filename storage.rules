@@ -1,0 +1,100 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedInCompany(companyId) {
+      return request.auth != null
+        && request.auth.token.companyId == companyId
+        && request.auth.token.employeeId is string
+        && request.auth.token.role in ['admin', 'manager', 'employee'];
+    }
+
+    function companyNotSuspended(companyId) {
+      return !firestore.exists(/databases/(default)/documents/companies/$(companyId))
+        || !(firestore.get(/databases/(default)/documents/companies/$(companyId)).data.get('status', 'Active') in ['Suspended', 'Pending Payment', 'Expired']);
+    }
+
+    function isActiveMember(companyId) {
+      let emp = firestore.get(/databases/(default)/documents/companies/$(companyId)/employees/$(request.auth.token.employeeId)).data;
+      return isSignedInCompany(companyId)
+        && companyNotSuspended(companyId)
+        && emp.status != 'Inactive'
+        && (!('authUid' in emp) || emp.authUid == request.auth.uid)
+        && (!('authVersion' in emp) || (('authVersion' in request.auth.token) && request.auth.token.authVersion == emp.authVersion));
+    }
+
+    function isCompanyAdmin(companyId) {
+      return isActiveMember(companyId) && request.auth.token.role == 'admin';
+    }
+
+    function claimsEnabledForCompany(companyId) {
+      return firestore.get(/databases/(default)/documents/companies/$(companyId)).data.claimsEnabled == true;
+    }
+
+    function companyStorageWithinQuota(companyId) {
+      return !firestore.exists(/databases/(default)/documents/companies/$(companyId))
+        || firestore.get(/databases/(default)/documents/companies/$(companyId)).data.get('storageQuotaBytes', 0) <= 0
+        || (firestore.get(/databases/(default)/documents/companies/$(companyId)).data.get('storageUsedBytes', 0) + request.resource.size)
+           <= firestore.get(/databases/(default)/documents/companies/$(companyId)).data.get('storageQuotaBytes', 0);
+    }
+
+    function isOwnerOrAssignedManager(companyId, empId) {
+      return isActiveMember(companyId) && (
+        request.auth.token.employeeId == empId
+        || isCompanyAdmin(companyId)
+        || (
+          request.auth.token.role == 'manager'
+          && firestore.get(/databases/(default)/documents/companies/$(companyId)/employees/$(empId)).data.managerEmployeeId == request.auth.token.employeeId
+        )
+      );
+    }
+
+    function isValidDocumentUpload() {
+      return request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(png|jpeg|jpg|webp)|application/pdf');
+    }
+
+    match /company-branding/{companyId}/{fileName} {
+      // Public read limited strictly to versioned company logo assets for login/UI branding
+      allow read: if fileName.matches('logo-[0-9]+\\.(png|jpg|jpeg|webp)');
+      // Only backend Admin SDK (Super Admin API) may upload, replace, or delete logos
+      allow write: if false;
+    }
+
+    match /companies/{companyId}/avatars/{empId}/{fileName} {
+      allow read: if isActiveMember(companyId);
+      allow write: if isActiveMember(companyId)
+        && (request.auth.token.employeeId == empId || isCompanyAdmin(companyId))
+        && request.resource.size > 0
+        && request.resource.size <= 2 * 1024 * 1024
+        && request.resource.contentType.matches('image/(png|jpeg|jpg|webp)')
+        && companyStorageWithinQuota(companyId);
+    }
+
+    match /companies/{companyId}/leaves/{empId}/{leaveId}/{fileName} {
+      allow read: if isOwnerOrAssignedManager(companyId, empId);
+      allow create: if resource == null
+        && isActiveMember(companyId)
+        && request.auth.token.employeeId == empId
+        && isValidDocumentUpload()
+        && companyStorageWithinQuota(companyId);
+      allow update, delete: if false;
+    }
+
+    match /companies/{companyId}/claims/{empId}/{claimId}/{expenseId}/{fileName} {
+      allow read: if claimsEnabledForCompany(companyId)
+        && isOwnerOrAssignedManager(companyId, empId);
+      allow create: if resource == null
+        && claimsEnabledForCompany(companyId)
+        && isActiveMember(companyId)
+        && request.auth.token.employeeId == empId
+        && isValidDocumentUpload()
+        && companyStorageWithinQuota(companyId);
+      allow update, delete: if false;
+    }
+  }
+}
