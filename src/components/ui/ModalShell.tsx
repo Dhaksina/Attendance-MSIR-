@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
+import { ModalPortal } from './ModalPortal';
 
 export interface ModalShellProps {
   open: boolean;
@@ -45,8 +46,9 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   if (!open) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-[#0F172A]/50 backdrop-blur-[2px] flex items-end sm:items-center justify-center sm:p-4"
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-[60] bg-[#0F172A]/50 backdrop-blur-[2px] flex items-end sm:items-center justify-center sm:p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -83,5 +85,6 @@ export const ModalShell: React.FC<ModalShellProps> = ({
         )}
       </div>
     </div>
+    </ModalPortal>
   );
 };

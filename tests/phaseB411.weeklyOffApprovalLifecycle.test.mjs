@@ -105,8 +105,8 @@ test('B4.11 Weekly-off attendance remains Pending Approval until Manager decisio
   assert.equal(pendingRow.status, 'Weekly Off – Pending Approval');
   assert.equal(pendingReport.daysPresent, 1); // Monday only
   assert.equal(pendingReport.workedOffDays, 0);
-  // 2 Sundays in Dec 1..15 (Dec 6, Dec 13) + 1 Present Monday (Dec 14) = 3 payable days (no extra Sunday pay)
-  assert.equal(pendingReport.totalPayableDays, 3);
+  // 4 Sundays in Dec 2026 (Dec 6, 13, 20, 27) + 1 Present Monday (Dec 14) = 5 payable days (no extra Sunday pay)
+  assert.equal(pendingReport.totalPayableDays, 5);
 
   // 2. After Manager approval -> Weekly Off - Approved + 1 workedOffDay
   const approvedCredit = [
@@ -161,7 +161,7 @@ test('B4.11 Weekly-off attendance remains Pending Approval until Manager decisio
   assert.equal(approvedRow.status, 'Weekly Off – Approved');
   assert.equal(approvedReport.daysPresent, 1);
   assert.equal(approvedReport.workedOffDays, 1);
-  assert.equal(approvedReport.totalPayableDays, 3); // Comp Off credit handles leave or month-end payout
+  assert.equal(approvedReport.totalPayableDays, 5); // Comp Off credit handles leave or month-end payout
 
   const csv = generateMonthlyAttendanceCSV([approvedReport], 11, 2026);
   assert.ok(csv.includes('EMP_WO_1'));
@@ -202,7 +202,7 @@ test('B4.11 Weekly-off attendance remains Pending Approval until Manager decisio
   assert.equal(rejectedRow.status, 'Weekly Off – Rejected');
   assert.equal(rejectedReport.daysPresent, 1);
   assert.equal(rejectedReport.workedOffDays, 0);
-  assert.equal(rejectedReport.totalPayableDays, 3);
+  assert.equal(rejectedReport.totalPayableDays, 5);
 
   // 4. Ordinary Sunday with no punch remains Weekly Off / Weekend
   const ordinarySunday = resolveDailyAttendanceStatus({
@@ -225,4 +225,73 @@ test('B4.11 Weekly-off attendance remains Pending Approval until Manager decisio
     compOffCreditsForDate: [],
   });
   assert.equal(normalMonday.status, 'Present');
+});
+
+test('B4.11 Regression: workedOffDays parity across Pending, Approved, Rejected & duplicate credit guard', () => {
+  const { getPendingSundayAttendanceApprovals } = jiti('../src/utils/compOffHelpers.ts');
+  const sysDate = parseIsoDateLocal('2026-12-15');
+
+  // Pending -> calendar & monthly report agree on workedOffDays = 0; pending queue lists candidate
+  const pendingQueue = getPendingSundayAttendanceApprovals({
+    attendanceHistory: [sundayPunch, mondayPunch],
+    compOffCredits: [],
+    weeklyOffDays: [0],
+    holidays: [],
+    todayIso: '2026-12-15',
+  });
+  assert.equal(pendingQueue.length, 1);
+  assert.equal(pendingQueue[0].date, '2026-12-13');
+
+  // Duplicate credit records on the same Sunday still count as 1 workedOffDay and exclude from pending queue
+  const duplicateCredits = [
+    { id: 'C1', employeeId: 'EMP_WO_1', earnedDate: '2026-12-13', status: 'Available' },
+    { id: 'C2', employeeId: 'EMP_WO_1', earnedDate: '2026-12-13', status: 'Available' },
+  ];
+  const afterApprovalQueue = getPendingSundayAttendanceApprovals({
+    attendanceHistory: [sundayPunch, mondayPunch],
+    compOffCredits: duplicateCredits,
+    weeklyOffDays: [0],
+    holidays: [],
+    todayIso: '2026-12-15',
+  });
+  assert.equal(afterApprovalQueue.length, 0);
+
+  const dupApprovedReport = calculateEmployeeMonthlyAttendance(
+    baseEmployee,
+    2026,
+    11,
+    [],
+    [],
+    [sundayPunch, mondayPunch],
+    sysDate,
+    policy,
+    duplicateCredits
+  );
+  assert.equal(dupApprovedReport.workedOffDays, 1);
+
+  // Rejected -> excluded from pending queue and workedOffDays remains 0
+  const rejectedCredits = [
+    { id: 'C1', employeeId: 'EMP_WO_1', earnedDate: '2026-12-13', status: 'Rejected' },
+  ];
+  const afterRejectQueue = getPendingSundayAttendanceApprovals({
+    attendanceHistory: [sundayPunch, mondayPunch],
+    compOffCredits: rejectedCredits,
+    weeklyOffDays: [0],
+    holidays: [],
+    todayIso: '2026-12-15',
+  });
+  assert.equal(afterRejectQueue.length, 0);
+
+  const rejectedReport = calculateEmployeeMonthlyAttendance(
+    baseEmployee,
+    2026,
+    11,
+    [],
+    [],
+    [sundayPunch, mondayPunch],
+    sysDate,
+    policy,
+    rejectedCredits
+  );
+  assert.equal(rejectedReport.workedOffDays, 0);
 });

@@ -99,6 +99,7 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({ onNavigate
 
   const [readFilter, setReadFilter] = useState<ReadFilter>('all');
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const filteredNotifications = useMemo(() => {
     return notifications.filter((item) => {
@@ -110,8 +111,12 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({ onNavigate
   }, [notifications, readFilter, categoryFilter]);
 
   const handleOpenNotification = (notif: PersistentNotification) => {
+    setActionError(null);
     if (!notif.read) {
-      void markAsRead(notif.id).catch(() => {});
+      void markAsRead(notif.id).catch((err: any) => {
+        console.warn('Notification markAsRead failed:', err?.code || 'unknown');
+        setActionError('Unable to mark notification as read. Please try again.');
+      });
     }
     if (!onNavigate) return;
     const target = parseNotificationActionUrl(notif.actionUrl, role);
@@ -166,6 +171,13 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({ onNavigate
           message={error}
           onRetry={retry}
           retryLabel="Retry"
+        />
+      )}
+
+      {actionError && (
+        <StateBanner
+          variant="error"
+          message={actionError}
         />
       )}
 

@@ -32,7 +32,7 @@ import { downloadSubscriptionInvoicePdf } from '../utils/invoicePdf';
 import { readFileAsBase64 } from '../utils/brandingValidation';
 import { useAuth } from '../context/AuthContext';
 import { BrandLogo } from '../components/common/BrandLogo';
-import { StateBanner, StatusBadge } from '../components/ui';
+import { ModalPortal, StateBanner, StatusBadge } from '../components/ui';
 
 interface CompanyBillingPageProps {
   restrictedMode?: boolean;
@@ -785,7 +785,8 @@ export const CompanyBillingPage: React.FC<CompanyBillingPageProps> = ({ restrict
 
       {/* Submit Payment Modal */}
       {payTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
           <form onSubmit={handleSubmitPayment} className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 shadow-xl">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-black text-[#123B66]">Submit Payment Proof</h3>
@@ -874,11 +875,13 @@ export const CompanyBillingPage: React.FC<CompanyBillingPageProps> = ({ restrict
             </div>
           </form>
         </div>
+        </ModalPortal>
       )}
 
       {/* Upgrade Modal */}
       {showUpgradeModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
           <form onSubmit={handleRequestUpgrade} className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 shadow-xl">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-black text-[#123B66]">Request Mid-Cycle Package Upgrade</h3>
@@ -941,6 +944,7 @@ export const CompanyBillingPage: React.FC<CompanyBillingPageProps> = ({ restrict
             </div>
           </form>
         </div>
+        </ModalPortal>
       )}
     </div>
   );

@@ -13,7 +13,7 @@
 
 | Capability | Configured in Repository | Requires External GCP / Firebase / Vercel Setup |
 |---|---|---|
-| **Firestore Rules & Indexes** | Yes (`firestore.rules`, `firestore.indexes.json` — 34 composite indexes) | Yes — deploy to target project (`firebase deploy --only firestore:rules,firestore:indexes`) |
+| **Firestore Rules & Indexes** | Yes (`firestore.rules`, `firestore.indexes.json` — 44 composite indexes) | Yes — deploy to target project (`firebase deploy --only firestore:rules,firestore:indexes`) |
 | **Storage Rules** | Yes (`storage.rules`) | Yes — deploy to target project (`firebase deploy --only storage`) |
 | **Cron Schedules & Security Headers** | Yes (`vercel.json` — `30 18 * * *` billing, `0 19 * * *` absence, HSTS/CSP/XFO) | Yes — `CRON_SECRET` env var in Vercel; Vercel Pro/external scheduler if intra-day continuation is required |
 | **Super Admin Provisioning** | Yes (`scripts/provision-super-admin.mjs`) | Yes — run locally/CI against target project with Admin SDK credentials |
@@ -92,10 +92,10 @@ AtomSI stores tenant-scoped files in Firebase Storage under company/employee pre
    *(Or for PITR, restore into a separate Firestore database in the recovery project.)*
 3. **Verify integrity before cutover:**
    - Check collection counts: `companies`, `sys_super_admins`, `sys_auth_directory`, `companies/PLATFORM/invoices`, `companies/PLATFORM/subscription_plans`, `companies/PLATFORM/notifications`.
-   - Verify tenant isolation: spot-check `MSIR` and any additional tenants (`employees`, `attendance`, `leave_requests`, `claims`, `notifications`) to confirm no cross-company mixing.
-   - Verify financial precision: confirm integer `paise` fields (`totalClaimedPaise`, `totalApprovedPaise`, `totalPayablePaise`, `contractedMonthlyPricePaise`) and invoice immutability.
-   - Verify attendance history & `companies/{id}/settings/attendance` + `policy_versions` archive.
-   - Verify `companies/PLATFORM/locks/*` and `billing_automation_state/daily_run` are not stuck in `running` from a pre-crash snapshot.
+   - Verify tenant isolation: spot-check `MSIR` and any additional tenants (`employees`, `attendance`, `leave_requests`, `leave_policy`, `leave_balances`, `leave_ledger`, `leave_credit_runs`, `comp_off_ledger`, `claims`, `notifications`) to confirm no cross-company mixing.
+   - Verify financial & leave precision: confirm integer `paise` fields (`totalClaimedPaise`, `totalApprovedPaise`, `totalPayablePaise`, `contractedMonthlyPricePaise`), invoice immutability, and `reconcileLeaveCategoryBalance` parity against `leave_ledger`.
+   - Verify attendance history & `companies/{id}/settings/attendance` + `policy_versions` + `settings/leave_policy/versions` archives.
+   - Verify `companies/PLATFORM/locks/*`, `billing_automation_state/daily_run`, and `companies/{id}/leave_credit_runs/_lock_company` are not stuck in `running` from a pre-crash snapshot.
 4. **Obtain explicit Product Owner approval** before switching DNS/Vercel env vars or importing into the target project.
 
 ### C. Storage Recovery Procedure
@@ -111,7 +111,7 @@ AtomSI stores tenant-scoped files in Firebase Storage under company/employee pre
 ### D. Full Application Recovery (Catastrophic Project Loss)
 1. Provision fresh Firebase project (Blaze), enable Email/Password Auth, Firestore, and Storage.
 2. Restore Firestore export and Storage objects from GCS backup bucket.
-3. Deploy `firestore.rules`, `firestore.indexes.json` (all 34 indexes), and `storage.rules`.
+3. Deploy `firestore.rules`, `firestore.indexes.json` (all 44 indexes), and `storage.rules`.
 4. Recreate/verify Firebase Auth users & custom claims (`sys_super_admins` and `sys_auth_directory` `authUid` alignment; run `scripts/provision-super-admin.mjs` if bootstrapping emergency access).
 5. Configure Vercel Environment Variables (`VITE_FIREBASE_*`, `FIREBASE_SERVICE_ACCOUNT_JSON`, `CRON_SECRET`, `TRUSTED_PROXY_IPS`) and redeploy verified Git commit.
 6. Validate custom domain, TLS, security headers, `/api/saas/process-billing`, `/api/attendance/process-absences`, and run full 4-role smoke tests.
@@ -143,7 +143,7 @@ Execute in strict order when provisioning staging (never using production creden
 2. **Enable Firebase Services:** Authentication (Email/Password provider; configure authorized domains for `*.vercel.app` preview URL), Cloud Firestore (production mode, target region), Cloud Storage.
 3. **Deploy Firestore Rules:** `firebase deploy --only firestore:rules --project <staging-id>` (includes B4.1 notifications & B4.2 catch-all deny).
 4. **Deploy Storage Rules:** `firebase deploy --only storage --project <staging-id>`.
-5. **Deploy All 34 Firestore Composite Indexes:** `firebase deploy --only firestore:indexes --project <staging-id>` (includes the 2 new B4.1 `notifications` indexes) and wait for all indexes to reach `Enabled`.
+5. **Deploy All 44 Firestore Composite Indexes:** `firebase deploy --only firestore:indexes --project <staging-id>` (includes B4.1 `notifications` and B5.2 `leave_ledger`/`leave_settlement_proposals` indexes) and wait for all indexes to reach `Enabled`.
 6. **Generate Staging Firebase Admin SDK Credentials:** Create service account key JSON (for `FIREBASE_SERVICE_ACCOUNT_JSON`).
 7. **Configure Vercel Preview Environment Variables:** Set `VITE_FIREBASE_*` (staging web app), `FIREBASE_SERVICE_ACCOUNT_JSON` (staging), `TRUSTED_PROXY_IPS`, and ensure `VITE_USE_FIREBASE_EMULATORS` and `*_EMULATOR_HOST` are **absent**.
 8. **Configure `CRON_SECRET`:** Generate a high-entropy random secret (`openssl rand -hex 32`) in Vercel Preview env vars.
@@ -178,3 +178,32 @@ Use **synthetic staging accounts only** (never production data, never real payme
 | **Billing & Absence Cron Failures / Paused Runs** | `BILLING_AUTOMATION_ERRORS` Super Admin notification + `absence_cron_state` / `billing_automation_state` | External heartbeat / cron monitor + alert on `status: 'partial_failure'` or `'paused_for_continuation'` |
 | **Failed Backups** | GCP Firestore Export / Scheduler status | Cloud Monitoring alert on export job failure or missing daily export |
 | **Notification Persistence Failures** | Structured `[notification]` redacted `console.warn` logs | Log drain alert matching `[notification] partial delivery failure` |
+
+---
+
+## 10. Incident Response, Environment Separation & Control Maturity (Phase 4.5)
+
+### 10.1 Environment & Backup Separation
+| Environment | Firebase / Emulator Target | Backup Mechanism | Isolation Rule |
+|---|---|---|---|
+| **Production** | Production Firebase project (Blaze) | Managed daily GCS exports (`20:30 UTC`) + 7-day PITR + GCS Object Versioning | Dedicated prod backup bucket (`gs://<prod>-firestore-backups`); never imported to staging/dev with real PII |
+| **Staging** | Dedicated staging Firebase project | Separate staging GCS bucket / synthetic snapshots | Synthetic data only; never shares buckets, secrets, or `CRON_SECRET` with production |
+| **Local Persistent Dev** | Local emulator (`28080/29099/29199`) | `.emulator-data/current` + preserved `firebase-export-*` snapshots | Managed via `scripts/emulator-dev.mjs`; never overwritten without approval |
+| **CI Isolated Tests** | Ephemeral emulator (`38080/39099/39199`, `firebase.ci.json`) | In-test synthetic seeding (`tests/phase45.drRestoreRehearsal.test.mjs`) | Destroyed cleanly on `firebase emulators:exec` exit |
+
+### 10.2 Incident Response & Escalation Matrix
+| Scenario | Immediate Containment | Responsible Roles & Escalation | Recovery & Approval Gate |
+|---|---|---|---|
+| **Accidental Deletion** | Freeze mutating admin/batch actions; identify exact deletion timestamp | Engineering Lead → Product Owner | Selective PITR / GCS restore into isolated recovery project → verify counts & checksums → Product Owner approval before prod import |
+| **Data Corruption / Bad Release** | Roll back Vercel deployment to previous known-good build immediately | Engineering Lead → Product Owner | Assess forward-only writes; restore Firestore to pre-incident PITR timestamp or post compensating ledger entries (`ROLLBACK_*`) |
+| **Credential Compromise** | Rotate `CRON_SECRET` / Firebase Service Account JSON; bump `authVersion` on affected users to revoke tokens immediately | Security/Engineering Lead → Platform Owner | Audit `audit_logs` & `sys_rate_limits` for unauthorized access; re-verify `firestore.rules` & `storage.rules` |
+| **Firebase / Vercel Service Outage** | Enable read-only/maintenance notice; monitor GCP/Vercel status dashboards | On-Call Engineer → Product Owner | No blind retries on locked runs; verify idempotent cron resumption (`billing`, `absence`, `leave-scheduler`) post-recovery |
+
+### 10.3 Backup & Recovery Control Classification
+- **Implemented & Verified Locally:**
+  - `tests/phase45.drRestoreRehearsal.test.mjs`: Automated isolated emulator rehearsal verifying Firestore + Storage backup/restore, SHA-256 object integrity, selective tenant restore without overwriting newer cross-tenant records, stale lock cleanup, `reconcileLeaveCategoryBalance` parity, and post-restore `firestore.rules` enforcement.
+  - Persistent local emulator snapshots (`scripts/emulator-dev.mjs`, `firebase-export-*`).
+- **Configured in Repo (Untested Against Live Cloud Until Staging Provisioned):**
+  - `firestore.rules`, `storage.rules`, `firestore.indexes.json` (44 indexes), `vercel.json` security headers/crons, `tests/phaseB1.storageManagement.test.mjs`.
+- **Future / External Setup Required (Blaze / Paid Cloud Services):**
+  - GCP Cloud Scheduler daily Firestore exports, 7-day PITR, GCS Object Versioning & lifecycle retention rules, Cloud Monitoring backup-failure alerts, and Vercel Pro log drains.

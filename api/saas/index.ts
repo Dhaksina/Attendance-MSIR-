@@ -30,6 +30,7 @@ import {
   reviewOrRecordPayment,
 } from './_billing.js';
 import { handleBillingCron, runBillingAutomationHandler } from './_billingAutomation.js';
+import { getLeaveGovernance, getLeaveSchedulerStatus } from './_leaveGovernance.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   const rawUrl = String(req.url || '');
@@ -73,6 +74,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
   if (req.method === 'GET' && action === 'get_payment_proof') {
     return getSaasPaymentProof(req, res, caller);
+  }
+  if (action === 'get_leave_governance') {
+    if (req.method !== 'GET') {
+      return sendJson(res, 405, { error: 'Method not allowed. Leave governance is read-only.' });
+    }
+    return getLeaveGovernance(req, res, caller);
+  }
+  if (action === 'get_leave_scheduler_status') {
+    if (req.method !== 'GET') {
+      return sendJson(res, 405, { error: 'Method not allowed. Leave scheduler status is read-only.' });
+    }
+    return getLeaveSchedulerStatus(req, res, caller);
   }
 
   if (req.method !== 'POST') {

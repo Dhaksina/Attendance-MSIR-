@@ -143,7 +143,9 @@ export const uploadProfileAvatarFile = async (params: {
     });
     return downloadUrl;
   } catch (err) {
-    await abortStorageReservationApi(reservation.reservationId).catch(() => {});
+    await abortStorageReservationApi(reservation.reservationId).catch((cleanupErr: any) => {
+      console.warn('Claims storage reservation abort failed:', cleanupErr?.status || 'unknown');
+    });
     throw err;
   }
 };
@@ -202,7 +204,9 @@ export const uploadClaimReceiptFile = async (params: {
       storagePath,
     });
   } catch (err) {
-    await abortStorageReservationApi(reservation.reservationId).catch(() => {});
+    await abortStorageReservationApi(reservation.reservationId).catch((cleanupErr: any) => {
+      console.warn('Claims storage reservation abort failed:', cleanupErr?.status || 'unknown');
+    });
     throw err;
   }
 

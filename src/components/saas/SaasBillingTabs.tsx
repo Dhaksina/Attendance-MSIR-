@@ -65,7 +65,8 @@ export type SaasPortalTab =
   | 'plans'
   | 'invoices'
   | 'billing-config'
-  | 'storage';
+  | 'storage'
+  | 'leave-governance';
 
 interface SaasBillingTabsProps {
   activeTab: SaasPortalTab;
@@ -1766,8 +1767,11 @@ export const CompanySubscriptionModal: React.FC<CompanyManageDrawerProps> = ({
       .then((res) => {
         if (active) setPlans(res.plans || []);
       })
-      .catch(() => {
-        // Non-blocking: drawer works even if template comparison fails to load
+      .catch((err: any) => {
+        console.warn('SaaS subscription plan templates load failed:', err?.status || 'unknown');
+        if (active) {
+          setError((prev) => prev || 'Plan comparison templates could not be loaded. Manual limits remain editable.');
+        }
       });
     return () => {
       active = false;

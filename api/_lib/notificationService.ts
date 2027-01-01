@@ -38,6 +38,7 @@ export interface NotificationDeliveryResult {
   skippedDuplicate: number;
   failed: number;
   errors: string[];
+  failedRecipients?: NotificationRecipient[];
 }
 
 export interface NotificationChannelAdapter {
@@ -92,6 +93,7 @@ const ALLOWED_INTERNAL_PAGES = new Set<string>([
 const MAX_TITLE_LEN = 160;
 const MAX_MESSAGE_LEN = 500;
 const MAX_RECIPIENTS_QUERY = 50;
+const MAX_DLQ_ATTEMPTS = 5;
 
 export function truncateNotificationText(value: unknown, maxLen: number): string {
   const str = String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -219,6 +221,8 @@ export class InAppFirestoreAdapter implements NotificationChannelAdapter {
     const entityId = event.entityId ? String(event.entityId).trim().slice(0, 128) : null;
     const storedCompanyId = event.scope === 'platform' || companyId === 'PLATFORM' ? 'PLATFORM' : companyId;
 
+    const failedRecipients: NotificationRecipient[] = [];
+
     await Promise.all(
       recipients.map(async (recipient) => {
         const docId = makeNotificationId(idempotencyKey, recipient.uid);
@@ -240,19 +244,35 @@ export class InAppFirestoreAdapter implements NotificationChannelAdapter {
           idempotencyKey,
           priority,
         };
-        try {
-          await docRef.create(payload);
-          result.delivered += 1;
-        } catch (err: any) {
-          if (isAlreadyExistsError(err)) {
-            result.skippedDuplicate += 1;
-          } else {
-            result.failed += 1;
-            result.errors.push(`recipient:${recipient.uid.slice(0, 8)}:${String(err?.code || err?.message || 'write_failed').slice(0, 80)}`);
+        let lastErr: any = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            await docRef.create(payload);
+            result.delivered += 1;
+            lastErr = null;
+            break;
+          } catch (err: any) {
+            if (isAlreadyExistsError(err)) {
+              result.skippedDuplicate += 1;
+              lastErr = null;
+              break;
+            }
+            lastErr = err;
           }
+        }
+        if (lastErr) {
+          result.failed += 1;
+          failedRecipients.push(recipient);
+          result.errors.push(
+            `recipient:${recipient.uid.slice(0, 8)}:${String(lastErr?.code || lastErr?.message || 'write_failed').slice(0, 80)}`
+          );
         }
       })
     );
+
+    if (failedRecipients.length > 0) {
+      result.failedRecipients = failedRecipients;
+    }
 
     return result;
   }
@@ -329,9 +349,256 @@ export async function dispatchNotification(
   return dispatcher.dispatch(event, recipients, { excludeUid: options?.excludeUid });
 }
 
+async function persistNotificationFailureDlq(params: {
+  db?: Firestore;
+  event: NotificationEvent;
+  failedRecipients: NotificationRecipient[];
+  errors: string[];
+}): Promise<void> {
+  const { event, failedRecipients, errors } = params;
+  if (failedRecipients.length === 0) return;
+  try {
+    const db = params.db ?? getAdminDb();
+    const storedCompanyId =
+      event.scope === 'platform' || event.companyId === 'PLATFORM' ? 'PLATFORM' : event.companyId;
+    const dlqId = makeNotificationId(`notif_dlq:${event.idempotencyKey}`, 'dlq');
+    const nowIso = new Date().toISOString();
+    await db.doc(`companies/${storedCompanyId}/notification_failures/${dlqId}`).set(
+      {
+        id: dlqId,
+        companyId: storedCompanyId,
+        scope: event.scope || (storedCompanyId === 'PLATFORM' ? 'platform' : 'tenant'),
+        eventType: event.eventType,
+        idempotencyKey: event.idempotencyKey,
+        event: {
+          eventType: event.eventType,
+          companyId: storedCompanyId,
+          scope: event.scope || (storedCompanyId === 'PLATFORM' ? 'platform' : 'tenant'),
+          category: event.category,
+          title: event.title,
+          message: event.message,
+          entityType: event.entityType ?? null,
+          entityId: event.entityId ?? null,
+          actionUrl: event.actionUrl ?? null,
+          idempotencyKey: event.idempotencyKey,
+          priority: event.priority === 'important' ? 'important' : 'normal',
+        },
+        failedRecipients: failedRecipients.map((r) => ({
+          uid: r.uid,
+          companyId: r.companyId || storedCompanyId,
+          ...(r.employeeId ? { employeeId: r.employeeId } : {}),
+          ...(r.role ? { role: r.role } : {}),
+        })),
+        failedCount: failedRecipients.length,
+        errors: errors.slice(0, 10),
+        status: 'pending_retry',
+        attempts: 1,
+        createdAt: nowIso,
+        lastAttemptAt: nowIso,
+      },
+      { merge: true }
+    );
+  } catch (dlqErr: any) {
+    console.warn(
+      `[notification] unable to persist failure record event=${event.eventType} reason=${String(
+        dlqErr?.message || 'unknown'
+      ).slice(0, 120)}`
+    );
+  }
+}
+
+/**
+ * Retries pending dead-letter notification deliveries idempotently using a
+ * short transactional lease so concurrent workers cannot process the same record.
+ */
+export async function retryFailedNotifications(
+  db: Firestore,
+  companyId: string,
+  limit = 20,
+  options?: {
+    maxExecutionMs?: number;
+    leaseTtlMs?: number;
+    dispatcher?: NotificationDispatcher;
+  }
+): Promise<{
+  attempted: number;
+  resolved: number;
+  stillFailing: number;
+  exhausted: number;
+  skippedLocked: number;
+  delivered: number;
+  skippedDuplicate: number;
+}> {
+  const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)));
+  const startMs = Date.now();
+  const maxExecutionMs = Math.max(100, options?.maxExecutionMs ?? 10_000);
+  const leaseTtlMs = Math.max(1_000, options?.leaseTtlMs ?? 30_000);
+
+  const snap = await db
+    .collection(`companies/${companyId}/notification_failures`)
+    .where('status', '==', 'pending_retry')
+    .limit(safeLimit)
+    .get();
+
+  let attempted = 0;
+  let resolved = 0;
+  let stillFailing = 0;
+  let exhausted = 0;
+  let skippedLocked = 0;
+  let delivered = 0;
+  let skippedDuplicate = 0;
+
+  for (const doc of snap.docs) {
+    if (Date.now() - startMs >= maxExecutionMs) {
+      break;
+    }
+
+    const claimOwnerId = `dlq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const claimResult = await db.runTransaction(async (tx) => {
+      const fresh = await tx.get(doc.ref);
+      if (!fresh.exists) return { claimed: false as const, data: null };
+      const d = fresh.data() || {};
+      const nowMs = Date.now();
+      if (d.status !== 'pending_retry' || Number(d.retryLeaseUntilMs || 0) > nowMs) {
+        return { claimed: false as const, data: null };
+      }
+      tx.set(
+        doc.ref,
+        {
+          retryClaimedBy: claimOwnerId,
+          retryLeaseUntilMs: nowMs + leaseTtlMs,
+        },
+        { merge: true }
+      );
+      return { claimed: true as const, data: d };
+    });
+
+    if (!claimResult.claimed || !claimResult.data) {
+      skippedLocked += 1;
+      continue;
+    }
+
+    attempted += 1;
+    const data = claimResult.data;
+
+    try {
+      const event = data.event as NotificationEvent | undefined;
+      const recipients = Array.isArray(data.failedRecipients)
+        ? (data.failedRecipients as NotificationRecipient[])
+        : [];
+      if (!event || recipients.length === 0) {
+        await db.runTransaction(async (tx) => {
+          const fresh = await tx.get(doc.ref);
+          if (!fresh.exists || String(fresh.data()?.retryClaimedBy || '') !== claimOwnerId) return;
+          tx.set(
+            doc.ref,
+            {
+              status: 'resolved',
+              resolvedAt: new Date().toISOString(),
+              retryClaimedBy: null,
+              retryLeaseUntilMs: 0,
+            },
+            { merge: true }
+          );
+        });
+        resolved += 1;
+        continue;
+      }
+
+      const res = await dispatchNotification(event, recipients, {
+        db,
+        dispatcher: options?.dispatcher,
+      });
+      const inApp = res[0];
+      delivered += inApp?.delivered || 0;
+      skippedDuplicate += inApp?.skippedDuplicate || 0;
+      const nowIso = new Date().toISOString();
+
+      if ((inApp?.failed || 0) === 0) {
+        await db.runTransaction(async (tx) => {
+          const fresh = await tx.get(doc.ref);
+          if (!fresh.exists || String(fresh.data()?.retryClaimedBy || '') !== claimOwnerId) return;
+          tx.set(
+            doc.ref,
+            {
+              status: 'resolved',
+              resolvedAt: nowIso,
+              lastAttemptAt: nowIso,
+              attempts: Number(data.attempts || 1) + 1,
+              failedRecipients: [],
+              failedCount: 0,
+              retryClaimedBy: null,
+              retryLeaseUntilMs: 0,
+            },
+            { merge: true }
+          );
+        });
+        resolved += 1;
+      } else {
+        const nextAttempts = Number(data.attempts || 1) + 1;
+        const isExhausted = nextAttempts >= MAX_DLQ_ATTEMPTS;
+        await db.runTransaction(async (tx) => {
+          const fresh = await tx.get(doc.ref);
+          if (!fresh.exists || String(fresh.data()?.retryClaimedBy || '') !== claimOwnerId) return;
+          tx.set(
+            doc.ref,
+            {
+              status: isExhausted ? 'exhausted' : 'pending_retry',
+              lastAttemptAt: nowIso,
+              attempts: nextAttempts,
+              failedRecipients: inApp?.failedRecipients || recipients,
+              failedCount: inApp?.failed || recipients.length,
+              errors: (inApp?.errors || []).slice(0, 10),
+              retryClaimedBy: null,
+              retryLeaseUntilMs: 0,
+            },
+            { merge: true }
+          );
+        });
+        stillFailing += 1;
+        if (isExhausted) exhausted += 1;
+      }
+    } catch (err: any) {
+      const nextAttempts = Number(data.attempts || 1) + 1;
+      const isExhausted = nextAttempts >= MAX_DLQ_ATTEMPTS;
+      const nowIso = new Date().toISOString();
+      await db
+        .runTransaction(async (tx) => {
+          const fresh = await tx.get(doc.ref);
+          if (!fresh.exists || String(fresh.data()?.retryClaimedBy || '') !== claimOwnerId) return;
+          tx.set(
+            doc.ref,
+            {
+              status: isExhausted ? 'exhausted' : 'pending_retry',
+              lastAttemptAt: nowIso,
+              attempts: nextAttempts,
+              errors: [String(err?.message || 'retry_failed').slice(0, 120)],
+              retryClaimedBy: null,
+              retryLeaseUntilMs: 0,
+            },
+            { merge: true }
+          );
+        })
+        .catch(() => {});
+      stillFailing += 1;
+      if (isExhausted) exhausted += 1;
+    }
+  }
+
+  return {
+    attempted,
+    resolved,
+    stillFailing,
+    exhausted,
+    skippedLocked,
+    delivered,
+    skippedDuplicate,
+  };
+}
+
 /**
  * Non-blocking, failure-isolated wrapper for calling from API handlers after a
- * primary business transaction succeeds. Logs only redacted metadata and never throws.
+ * primary business transaction succeeds. Persists failed deliveries for retry.
  */
 export async function dispatchNotificationSafely(
   event: NotificationEvent,
@@ -347,14 +614,27 @@ export async function dispatchNotificationSafely(
           .map((f) => `${f.channel}:${f.failed}`)
           .join(',')}`
       );
+      const remaining = failed.flatMap((f) => f.failedRecipients || []);
+      const errors = failed.flatMap((f) => f.errors || []);
+      await persistNotificationFailureDlq({
+        db: options?.db,
+        event,
+        failedRecipients: remaining.length > 0 ? remaining : recipients,
+        errors,
+      });
     }
     return results;
   } catch (err: any) {
+    const errMsg = String(err?.message || 'unknown').slice(0, 120);
     console.warn(
-      `[notification] dispatch skipped after error event=${event.eventType} company=${event.companyId} reason=${String(
-        err?.message || 'unknown'
-      ).slice(0, 120)}`
+      `[notification] dispatch skipped after error event=${event.eventType} company=${event.companyId} reason=${errMsg}`
     );
+    await persistNotificationFailureDlq({
+      db: options?.db,
+      event,
+      failedRecipients: recipients,
+      errors: [errMsg],
+    });
     return null;
   }
 }

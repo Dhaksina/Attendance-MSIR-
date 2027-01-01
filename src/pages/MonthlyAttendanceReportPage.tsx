@@ -35,7 +35,7 @@ import { getCompanyDateString, getCompanyNow, getCompanyNowParts } from '../util
 import { escapeXml } from '../utils/xlsxBuilder';
 import { useHistoricalReportData } from '../utils/useHistoricalReportData';
 import { getAssignedEmployeesForManager } from '../utils/managerScope';
-import { PageHeader } from '../components/ui';
+import { ModalPortal, PageHeader } from '../components/ui';
 
 interface MonthlyAttendanceReportPageProps {
   onNavigate?: (page: any) => void;
@@ -50,6 +50,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
     attendanceHistory: operationalAttendance,
     compOffCredits,
     attendanceCalendarPolicy,
+    effectiveLeavePolicy,
     addNotification,
   } = useAttendance();
 
@@ -144,6 +145,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
       systemDate: getCompanyNow(attendanceCalendarPolicy?.timezone),
       calendarPolicy: attendanceCalendarPolicy,
       compOffCredits,
+      leavePolicy: effectiveLeavePolicy,
     });
   }, [
     scopedEmployees,
@@ -156,6 +158,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
     selectedEmployeeId,
     attendanceCalendarPolicy,
     compOffCredits,
+    effectiveLeavePolicy,
   ]);
 
   // Apply search query filter & deterministic employeeId ordering
@@ -982,7 +985,8 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
 
       {/* 5. Day-by-Day Attendance Record Detail Modal */}
       {inspectEmployee && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-fade-in">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-fade-in">
           <div className="bg-white rounded-3xl max-w-5xl w-full max-h-[90vh] flex flex-col shadow-soft-xl border border-[#E4EAF1] overflow-hidden my-6">
             {/* Modal Header */}
             <div className="p-6 bg-gradient-to-r from-[#123B66] to-[#1E4E8C] text-white flex items-center justify-between">
@@ -1208,11 +1212,13 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
             </div>
           </div>
         </div>
+        </ModalPortal>
       )}
 
       {/* 6. Download Modal */}
       {showExportModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-7 shadow-soft-xl border border-[#E4EAF1] space-y-6">
             <div className="flex items-center justify-between pb-4 border-b border-[#E4EAF1]">
               <div className="flex items-center gap-2.5">
@@ -1390,6 +1396,7 @@ export const MonthlyAttendanceReportPage: React.FC<MonthlyAttendanceReportPagePr
             </div>
           </div>
         </div>
+        </ModalPortal>
       )}
     </div>
   );

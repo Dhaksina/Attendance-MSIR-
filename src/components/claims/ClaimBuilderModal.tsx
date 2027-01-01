@@ -1,4 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
+import { ModalPortal } from '../ui';
 import {
   X,
   Plus,
@@ -352,7 +353,9 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
     const targetExpense = targetVisit?.expenses.find((e) => e.id === expId);
     const targetReceipt = targetExpense?.receipts?.find((r) => r.id === receiptId);
     if (targetReceipt?.storagePath) {
-      void deleteClaimReceiptFile(targetReceipt.storagePath).catch(() => {});
+      void deleteClaimReceiptFile(targetReceipt.storagePath).catch((cleanupErr: any) => {
+        console.warn('Claim receipt cleanup failed:', cleanupErr?.code || 'unknown');
+      });
     }
     setVisits((prev) =>
       prev.map((v) =>
@@ -417,7 +420,8 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto animate-fade-in">
+    <ModalPortal>
+    <div className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto animate-fade-in">
       <div className="bg-white rounded-3xl max-w-5xl w-full border border-[#E4EAF1] shadow-soft-2xl flex flex-col max-h-[92vh] overflow-hidden">
         {/* Modal Header */}
         <div className="p-5 sm:p-6 border-b border-[#E4EAF1] flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#F8FAFC]">
@@ -1312,5 +1316,6 @@ export const ClaimBuilderModal: React.FC<ClaimBuilderModalProps> = ({
         </div>
       </div>
     </div>
+    </ModalPortal>
   );
 };

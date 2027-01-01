@@ -64,6 +64,10 @@
       "destination": "/api/auth/login?op=branding"
     },
     {
+      "source": "/api/admin/leave-policy",
+      "destination": "/api/admin/settings?op=leave-policy"
+    },
+    {
       "source": "/api/saas",
       "destination": "/api/saas/index"
     },

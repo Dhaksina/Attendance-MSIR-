@@ -230,6 +230,19 @@ test('Track D Regression (Emulator): Comp Off, Advance Exclusion, Bike Rate ₹4
   });
 
   await t.test('D1: Comp Off earning (Sunday only, no duplicates), leave deduction & grossSalary/30 month-end payout', async () => {
+    const nextWeekdayAfter = (baseIso, offsetStart = 1) => {
+      const baseMs = Date.parse(`${baseIso}T00:00:00Z`);
+      for (let off = offsetStart; off <= offsetStart + 7; off++) {
+        const d = new Date(baseMs + off * 86400000);
+        const dow = d.getUTCDay();
+        if (dow >= 1 && dow <= 5) return d.toISOString().slice(0, 10);
+      }
+      return baseIso;
+    };
+    const istTodayStr = dateUtils.getIstNowParts().dateStr;
+    const futureCompLeave1 = nextWeekdayAfter(istTodayStr, 1);
+    const futureCompLeave2 = nextWeekdayAfter(istTodayStr, 2);
+
     // 1. Applying for Comp Off before earning any credit -> 400
     const rNoCredLeave = await callApi(approvalsHandler, {
       token: tokens.EMP_D1,
@@ -237,8 +250,8 @@ test('Track D Regression (Emulator): Comp Off, Advance Exclusion, Bike Rate ₹4
         action: 'submit_leave',
         category: 'Leave',
         leaveType: 'Compensatory Off',
-        fromDate: '2026-12-29',
-        toDate: '2026-12-29',
+        fromDate: futureCompLeave1,
+        toDate: futureCompLeave1,
         reason: 'Comp off check without credit',
       },
     });
@@ -278,15 +291,54 @@ test('Track D Regression (Emulator): Comp Off, Advance Exclusion, Bike Rate ₹4
     });
     assert.equal(rEarn2.statusCode, 200);
 
-    // 5. Submit Comp Off leave on next Wednesday -> Manager approves -> deducts 1st credit (sun2 oldest) -> Used
+    // 5. Submit Comp Off leave on next future weekday -> Manager approves -> deducts oldest same-month credit -> Used
+    const leaveMonthKey = futureCompLeave2.slice(0, 7);
+    const sun1Month = sun1.slice(0, 7);
+    const sun2Month = sun2.slice(0, 7);
+    const findFirstSundayOfMonth = (monthKey) => {
+      for (let d = 1; d <= 7; d++) {
+        const iso = `${monthKey}-${String(d).padStart(2, '0')}`;
+        if (dateUtils.getWeekdayFromIso(iso) === 0) return iso;
+      }
+      return `${monthKey}-01`;
+    };
+
+    let seedCreditDate = null;
+    let expectedDeductedCreditId = `COMP_EARN_EMP_D1_${sun2}`;
+    let effectivePayoutMonthKey = payoutMonthKey;
+    let expectedPaidCreditIds = [`COMP_EARN_EMP_D1_${sun1}`];
+
+    if (sun1Month !== leaveMonthKey && sun2Month !== leaveMonthKey) {
+      // Case A: Both earned Sundays are in the previous completed month (e.g. 1st of month)
+      seedCreditDate = findFirstSundayOfMonth(leaveMonthKey);
+      expectedDeductedCreditId = `COMP_EARN_EMP_D1_${seedCreditDate}`;
+      effectivePayoutMonthKey = sun1Month;
+      expectedPaidCreditIds = [`COMP_EARN_EMP_D1_${sun1}`, `COMP_EARN_EMP_D1_${sun2}`];
+    } else if (sun1Month === leaveMonthKey && sun2Month !== leaveMonthKey) {
+      // Case B: sun1 is the 1st Sunday (e.g. Sunday on day 1, running on days 2-7) and sun2 is in previous month
+      expectedDeductedCreditId = `COMP_EARN_EMP_D1_${sun1}`;
+      effectivePayoutMonthKey = sun2Month;
+      expectedPaidCreditIds = [`COMP_EARN_EMP_D1_${sun2}`];
+    }
+
+    if (seedCreditDate) {
+      await db.doc(`companies/${cid}/comp_off_ledger/${expectedDeductedCreditId}`).set({
+        id: expectedDeductedCreditId,
+        companyId: cid,
+        employeeId: 'EMP_D1',
+        earnedDate: seedCreditDate,
+        status: 'Available',
+        createdAt: new Date().toISOString(),
+      });
+    }
     const rSubComp = await callApi(approvalsHandler, {
       token: tokens.EMP_D1,
       body: {
         action: 'submit_leave',
         category: 'Leave',
         leaveType: 'Compensatory Off',
-        fromDate: '2026-12-30',
-        toDate: '2026-12-30',
+        fromDate: futureCompLeave2,
+        toDate: futureCompLeave2,
         reason: 'Using Sunday Comp Off credit',
       },
     });
@@ -299,41 +351,41 @@ test('Track D Regression (Emulator): Comp Off, Advance Exclusion, Bike Rate ₹4
     });
     assert.equal(rAppComp.statusCode, 200);
 
-    const oldestCreditSnap = await db.doc(`companies/${cid}/comp_off_ledger/COMP_EARN_EMP_D1_${sun2}`).get();
+    const oldestCreditSnap = await db.doc(`companies/${cid}/comp_off_ledger/${expectedDeductedCreditId}`).get();
     assert.equal(oldestCreditSnap.data().status, 'Used');
     assert.equal(oldestCreditSnap.data().usedLeaveRequestId, compLeaveId);
 
     // 6. Attempt month-end payout WITHOUT grossSalary configured -> 400 (never invent salary!)
     const rNoSalPayout = await callApi(compOffHandler, {
       token: tokens.ADMIN,
-      body: { action: 'generate_payout', employeeId: 'EMP_D1', monthKey: payoutMonthKey },
+      body: { action: 'generate_payout', employeeId: 'EMP_D1', monthKey: effectivePayoutMonthKey },
     });
     assert.equal(rNoSalPayout.statusCode, 400);
     assert.match(rNoSalPayout.body.error, /grossSalary/i);
 
-    // 7. Set actual EMP_D1 grossSalary = ₹30,000 -> Payout pays ₹1,000.00 ONLY for remaining 1 Available credit (sun1)!
+    // 7. Set actual EMP_D1 grossSalary = ₹30,000 -> Payout pays ₹1,000.00 ONLY for remaining Available credit(s)!
     await db.doc(`companies/${cid}/employees/EMP_D1`).update({ grossSalary: 30000 });
     const rPayout = await callApi(compOffHandler, {
       token: tokens.ADMIN,
-      body: { action: 'generate_payout', employeeId: 'EMP_D1', monthKey: payoutMonthKey },
+      body: { action: 'generate_payout', employeeId: 'EMP_D1', monthKey: effectivePayoutMonthKey },
     });
     assert.equal(rPayout.statusCode, 200);
     assert.equal(rPayout.body.payout.grossSalary, 30000);
     assert.equal(rPayout.body.payout.perDayRate, 1000);
-    assert.equal(rPayout.body.payout.creditsPaidCount, 1);
-    assert.equal(rPayout.body.payout.totalPayoutAmount, 1000);
-    assert.deepEqual(rPayout.body.payout.creditIds, [`COMP_EARN_EMP_D1_${sun1}`]);
+    assert.equal(rPayout.body.payout.creditsPaidCount, expectedPaidCreditIds.length);
+    assert.equal(rPayout.body.payout.totalPayoutAmount, expectedPaidCreditIds.length * 1000);
+    assert.deepEqual([...rPayout.body.payout.creditIds].sort(), [...expectedPaidCreditIds].sort());
 
     // Verify Used credit remained Used (never paid), Paid credit is Paid, and duplicate monthly payout returns 409
-    const usedStillUsed = await db.doc(`companies/${cid}/comp_off_ledger/COMP_EARN_EMP_D1_${sun2}`).get();
-    const paidNowPaid = await db.doc(`companies/${cid}/comp_off_ledger/COMP_EARN_EMP_D1_${sun1}`).get();
+    const usedStillUsed = await db.doc(`companies/${cid}/comp_off_ledger/${expectedDeductedCreditId}`).get();
+    const paidNowPaid = await db.doc(`companies/${cid}/comp_off_ledger/${expectedPaidCreditIds[0]}`).get();
     assert.equal(usedStillUsed.data().status, 'Used');
     assert.equal(usedStillUsed.data().payoutId, undefined);
     assert.equal(paidNowPaid.data().status, 'Paid');
 
     const rDupPayout = await callApi(compOffHandler, {
       token: tokens.ADMIN,
-      body: { action: 'generate_payout', employeeId: 'EMP_D1', monthKey: payoutMonthKey },
+      body: { action: 'generate_payout', employeeId: 'EMP_D1', monthKey: effectivePayoutMonthKey },
     });
     assert.equal(rDupPayout.statusCode, 409);
 
@@ -528,7 +580,7 @@ test('Track D Regression (Emulator): Comp Off, Advance Exclusion, Bike Rate ₹4
 
     assert.equal(jan01.status, 'Holiday');
     assert.equal(jan15.status, 'Holiday');
-    assert.equal(jan02.status, 'Weekend');
+    assert.equal(jan02.status, 'Weekly Off – Pending Approval');
     assert.equal(jan02.checkIn, '09:00 AM'); // Historical punch preserved on weekly off!
     assert.equal(jan03.status, 'Present'); // Sunday is NOT auto-Weekend when weeklyOffDays=[6]!
 
@@ -538,7 +590,11 @@ test('Track D Regression (Emulator): Comp Off, Advance Exclusion, Bike Rate ₹4
 
     // Site allowance respects company settings holidays & weeklyOffDays in Firestore:
     const wd = getCurrentMonthWeekdayIst();
-    const prevMonth = wd.monthKey === '2026-12' ? '2026-11' : wd.monthKey;
+    const todayIstStr = dateUtils.getIstNowParts().dateStr;
+    const [wdY, wdM] = wd.monthKey.split('-').map(Number);
+    const wdPrevDate = new Date(Date.UTC(wdY, wdM - 2, 1));
+    const wdPrevMonthKey = `${wdPrevDate.getUTCFullYear()}-${String(wdPrevDate.getUTCMonth() + 1).padStart(2, '0')}`;
+    const prevMonth = wd.monthKey === '2026-12' || todayIstStr < `${wd.monthKey}-04` ? wdPrevMonthKey : wd.monthKey;
     const targetHolDate = `${prevMonth}-03`;
     const targetWorkDate = `${prevMonth}-04`;
     await db.doc(`companies/${cid}/settings/attendance`).set({
@@ -849,14 +905,24 @@ test('Track D Regression (Emulator): Comp Off, Advance Exclusion, Bike Rate ₹4
     const activeSessionToken = await exchangeCustomTokenForIdToken(rChange1.body.customToken);
 
     // Verify active session currently succeeds on verified API
+    const futureLeaveDate = (() => {
+      const todayStr = dateUtils.getIstNowParts().dateStr;
+      const baseMs = Date.parse(`${todayStr}T00:00:00Z`);
+      for (let off = 1; off <= 7; off++) {
+        const d = new Date(baseMs + off * 86400000);
+        const dow = d.getUTCDay();
+        if (dow >= 1 && dow <= 5) return d.toISOString().slice(0, 10);
+      }
+      return todayStr;
+    })();
     const rPreResetCheck = await callApi(approvalsHandler, {
       token: activeSessionToken,
       body: {
         action: 'submit_leave',
         category: 'Leave',
         leaveType: 'Casual Leave',
-        fromDate: '2026-12-28',
-        toDate: '2026-12-28',
+        fromDate: futureLeaveDate,
+        toDate: futureLeaveDate,
         reason: 'Valid session before admin password reset',
       },
     });

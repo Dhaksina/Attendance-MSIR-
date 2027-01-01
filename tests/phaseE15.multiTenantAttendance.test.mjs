@@ -144,10 +144,11 @@ test('Phase E1.5 Unit 1: Attendance Go-Live Date marks prior dates Not Applicabl
     systemDate,
     policy
   );
-  // Dec 1..9 are Not Applicable; Dec 10,11,14,15 are working days (Dec 12,13 Sat/Sun)
+  // Dec 1..9 are Not Applicable; Dec 10 Present, Dec 11 & 14 Absent (2), Dec 15 (today) Not Marked
   assert.equal(summary.totalWorkingDays, 4);
   assert.equal(summary.daysPresent, 1);
-  assert.equal(summary.daysAbsent, 3);
+  assert.equal(summary.daysAbsent, 2);
+  assert.equal(summary.dailyRecords.find((d) => d.date === '2026-12-15')?.status, 'Not Marked');
   assert.equal(summary.dailyRecords.find((d) => d.date === '2026-12-08')?.status, 'Not Applicable');
   // Original historical array was never mutated/deleted
   assert.equal(historicalRecords.length, 2);
@@ -428,11 +429,11 @@ test(
     assert.equal(blockedPunch.statusCode, 400);
     assert.match(blockedPunch.body.error, /Go-Live Date/i);
 
-    // Payroll / Comp Off payout remains independent of attendanceCycleStartDay=26
-    await db.doc(`companies/${companyA}/attendance/EMP_A1_2026-12-11`).set({
+    // Payroll / Comp Off payout remains independent of attendanceCycleStartDay=26 (use completed month 2026-11)
+    await db.doc(`companies/${companyA}/attendance/EMP_A1_2026-11-13`).set({
       companyId: companyA,
       employeeId: 'EMP_A1',
-      date: '2026-12-11', // Friday (Company A weekly off)
+      date: '2026-11-13', // Friday (Company A weekly off)
       checkIn: '08:00 AM',
       checkOut: '04:30 PM',
       status: 'Present',
@@ -440,13 +441,13 @@ test(
     });
     const earnRes = await callApi(compOffHandler, {
       token: adminAToken,
-      body: { action: 'earn_sunday', employeeId: 'EMP_A1', date: '2026-12-11' },
+      body: { action: 'earn_sunday', employeeId: 'EMP_A1', date: '2026-11-13' },
     });
     assert.equal(earnRes.statusCode, 200);
 
     const payoutRes = await callApi(compOffHandler, {
       token: adminAToken,
-      body: { action: 'generate_payout', employeeId: 'EMP_A1', monthKey: '2026-12' },
+      body: { action: 'generate_payout', employeeId: 'EMP_A1', monthKey: '2026-11' },
     });
     assert.equal(payoutRes.statusCode, 200);
     assert.equal(payoutRes.body.payout.totalPayoutPaise, 100000); // 30000 / 30 = ₹1,000 unchanged

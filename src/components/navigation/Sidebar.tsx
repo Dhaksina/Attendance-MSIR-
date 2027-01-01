@@ -4,8 +4,7 @@ import { PageId } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { useAttendance } from '../../context/AttendanceContext';
 import { useClaims } from '../../context/ClaimsContext';
-import { getAssignedEmployeesForManager } from '../../utils/managerScope';
-import { getPendingSundayAttendanceApprovals } from '../../utils/compOffHelpers';
+import { computeManagerPendingBadgeCounts, getAssignedEmployeesForManager } from '../../utils/managerScope';
 import { BrandLogo } from '../common/BrandLogo';
 import { UserAvatar } from '../ui';
 import {
@@ -35,6 +34,7 @@ export function useNavigationBadges(): NavBadges {
     pendingRegularizationCount,
     leaveRequests,
     regularizationRequests,
+    overtimeRequests,
     attendanceHistory,
     compOffCredits,
     attendanceCalendarPolicy,
@@ -46,33 +46,21 @@ export function useNavigationBadges(): NavBadges {
   const pendingLeaveCount = leaveRequests.filter((l) => l.status === 'Pending').length;
   const adminApprovals = pendingRegularizationCount + pendingLeaveCount;
 
-  const employeeMetaById = new Map(
-    employees.map((e) => [
-      e.employeeId.toLowerCase(),
-      { joiningDate: e.joiningDate, relievingDate: e.relievingDate, status: e.status },
-    ])
-  );
   const assignedEmployeeIds = new Set(
     getAssignedEmployeesForManager(employees, user?.employeeId || '').map((e) => e.employeeId.toLowerCase())
   );
-  const managerPendingLeaves = leaveRequests.filter(
-    (l) => l.status === 'Pending' && l.employeeId && assignedEmployeeIds.has(l.employeeId.toLowerCase())
-  ).length;
-  const managerPendingRegs = regularizationRequests.filter(
-    (r) => r.status === 'Pending' && r.employeeId && assignedEmployeeIds.has(r.employeeId.toLowerCase())
-  ).length;
-  const managerPendingSundays =
-    role === 'manager'
-      ? getPendingSundayAttendanceApprovals({
-          attendanceHistory,
-          compOffCredits,
-          allowedEmployeeIds: assignedEmployeeIds,
-          excludeEmployeeId: user?.employeeId,
-          weeklyOffDays: attendanceCalendarPolicy?.weeklyOffDays,
-          holidays: attendanceCalendarPolicy?.holidays,
-          employeeById: employeeMetaById,
-        }).length
-      : 0;
+  const managerCounts = computeManagerPendingBadgeCounts({
+    role,
+    managerEmployeeId: user?.employeeId,
+    employees,
+    leaveRequests,
+    regularizationRequests,
+    overtimeRequests,
+    attendanceHistory,
+    compOffCredits,
+    weeklyOffDays: attendanceCalendarPolicy?.weeklyOffDays,
+    holidays: attendanceCalendarPolicy?.holidays,
+  });
 
   const managerClaims = claimsEnabled
     ? claims.filter(
@@ -89,7 +77,7 @@ export function useNavigationBadges(): NavBadges {
   return {
     adminApprovals,
     adminClaims,
-    managerApprovals: managerPendingLeaves + managerPendingRegs + managerPendingSundays,
+    managerApprovals: managerCounts.total,
     managerClaims,
   };
 }

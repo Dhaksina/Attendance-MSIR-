@@ -487,6 +487,7 @@ test('Track C2 Integration (Emulator): Secure Claims submission, validation, Sto
     assert.equal(rFuture.statusCode, 400);
 
     // Hotel stay check-out before check-in
+    const prevCheckOutDate = new Date(Date.parse(`${ist.dateStr}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
     const rHotel = await callApi(submitHandler, {
       token: e1.token,
       body: {
@@ -496,7 +497,7 @@ test('Track C2 Integration (Emulator): Secure Claims submission, validation, Sto
           id: 'V1', customerName: 'Ansell', siteLocation: 'Erode', travelScope: 'Outstation', startDate: `${ist.monthKey}-01`, endDate: ist.dateStr,
           expenses: [{
             id: 'EXP_BUS', date: ist.dateStr, category: 'lodge_hotel', travelScope: 'Outstation',
-            stayCheckInDate: ist.dateStr, stayCheckOutDate: `${ist.monthKey}-01`,
+            stayCheckInDate: ist.dateStr, stayCheckOutDate: prevCheckOutDate,
             claimedAmount: 1500, paymentSource: 'personal', receipts: [validReceipt1],
           }],
         }],

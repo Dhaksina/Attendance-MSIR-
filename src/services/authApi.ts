@@ -1,4 +1,23 @@
 import { getFirebaseAuth } from '../lib/firebase';
+import type {
+  AttendanceEarlyDeparturePolicy,
+  AttendanceGeofencePolicy,
+  AttendanceLatePolicy,
+  AttendanceMigrationStateDoc,
+  AttendancePolicyPointerDoc,
+  AttendancePolicyVersionConfig,
+  AttendanceShiftDefinition,
+  AttendanceShiftWorkingHourThresholds,
+  CompanyHolidayConfig,
+  LeaveCreditRunRecord,
+  LeavePolicyConfig,
+  LeavePolicyVersionSnapshot,
+} from '../types';
+
+export interface ApiHttpError extends Error {
+  status?: number;
+  code?: string;
+}
 
 async function parseApiResponse<T>(res: Response): Promise<T> {
   let payload: any = null;
@@ -8,7 +27,10 @@ async function parseApiResponse<T>(res: Response): Promise<T> {
     payload = null;
   }
   if (!res.ok) {
-    throw new Error(payload?.error || `Request failed (${res.status}).`);
+    const err = new Error(payload?.error || `Request failed (${res.status}).`) as ApiHttpError;
+    err.status = res.status;
+    if (payload?.code) err.code = String(payload.code);
+    throw err;
   }
   return payload as T;
 }
@@ -69,8 +91,11 @@ export async function adminEmployeesApi<T = any>(body: {
 }
 
 export async function punchAttendanceApi<T = any>(body: {
-  action: 'check-in' | 'check-out';
-  location: Record<string, any>;
+  action: 'check-in' | 'check-out' | 'break_start' | 'break_end';
+  location?: Record<string, any> | null;
+  shiftId?: string;
+  idempotencyKey?: string;
+  eventTimestampMs?: number;
 }): Promise<T> {
   const token = await getBearerToken();
   const res = await fetch('/api/attendance/punch', {
@@ -232,6 +257,7 @@ export async function updateClaimsSettingsApi<T = { success: boolean; settings: 
 
 export async function submitLeaveRequestApi<T = { success: boolean; request: any }>(body: {
   category?: 'Leave' | 'Permission';
+  categoryCode?: string;
   leaveType: string;
   fromDate: string;
   toDate: string;
@@ -239,6 +265,9 @@ export async function submitLeaveRequestApi<T = { success: boolean; request: any
   days?: number;
   reason: string;
   attachmentName?: string;
+  attachmentPath?: string;
+  attachmentContentType?: string;
+  attachmentSizeBytes?: number;
 }): Promise<T> {
   const token = await getBearerToken();
   const res = await fetch('/api/approvals/action', {
@@ -267,8 +296,45 @@ export async function cancelLeaveRequestApi<T = { success: boolean; requestId: s
   return parseApiResponse<T>(res);
 }
 
+export async function requestLeaveCancellationApi<T = { success: boolean; request: any }>(body: {
+  requestId: string;
+  mode?: 'full' | 'half_day' | 'partial';
+  selectedDates?: string[];
+  cancelDays?: number;
+  reason: string;
+}): Promise<T> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/approvals/action', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ action: 'request_leave_cancellation', ...body }),
+  });
+  return parseApiResponse<T>(res);
+}
+
+export async function reviewLeaveCancellationApi<T = { success: boolean; request: any }>(body: {
+  requestId: string;
+  decision: 'Approved' | 'Rejected';
+  remarks?: string;
+}): Promise<T> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/approvals/action', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ action: 'review_leave_cancellation', ...body }),
+  });
+  return parseApiResponse<T>(res);
+}
+
 export async function submitRegularizationApi<T = { success: boolean; request: any }>(body: {
   date: string;
+  shiftId?: string;
   punchType: string;
   requestedCheckIn: string;
   requestedCheckOut: string;
@@ -358,11 +424,16 @@ export async function updateAttendanceSettingsApi(body: {
   return parseApiResponse(res);
 }
 
-export async function triggerAbsenceProcessingApi(targetDate?: string): Promise<{
+export async function triggerAbsenceProcessingApi(
+  targetDate?: string,
+  options?: { retryFailedOnly?: boolean; action?: 'process_absences' | 'retry_failed' }
+): Promise<{
   success: boolean;
   result: Record<string, any>;
 }> {
   const token = await getBearerToken();
+  const action =
+    options?.action || (options?.retryFailedOnly ? 'retry_failed' : 'process_absences');
   const res = await fetch('/api/attendance/punch', {
     method: 'POST',
     headers: {
@@ -370,8 +441,9 @@ export async function triggerAbsenceProcessingApi(targetDate?: string): Promise<
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({
-      action: 'process_absences',
+      action,
       ...(targetDate ? { targetDate } : {}),
+      ...(options?.retryFailedOnly ? { retryFailedOnly: true } : {}),
     }),
   });
   return parseApiResponse(res);
@@ -655,6 +727,106 @@ export async function listSaasCompaniesApi(cursor?: string): Promise<{
   const token = await getBearerToken();
   const qs = cursor ? `?action=list_companies&cursor=${encodeURIComponent(cursor)}` : '?action=list_companies';
   const res = await fetch(`/api/saas${qs}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export interface SaasLeaveGovernanceCompanySummary {
+  companyId: string;
+  companyName: string;
+  companyStatus: string;
+  policyConfigured: boolean;
+  activeVersionId: string | null;
+  effectiveFrom: string | null;
+  leaveYearType: string | null;
+  enabledCategories: Array<{
+    code: string;
+    name: string;
+    enabled: boolean;
+    isCustom: boolean;
+  }>;
+  latestCreditRun: {
+    runId: string;
+    runType?: string | null;
+    status: string;
+    periodKey: string | null;
+    leaveYearKey: string | null;
+    processedCount: number;
+    creditedCount: number;
+    skippedCount: number;
+    failedCount: number;
+    startedAt: string | null;
+    finishedAt: string | null;
+  } | null;
+  latestMigrationRun: {
+    batchId: string;
+    strategy: string | null;
+    status: string;
+    effectiveFrom: string | null;
+    processedCount: number;
+    skippedCount: number;
+    blockedCount: number;
+    createdAt: string | null;
+    completedAt: string | null;
+  } | null;
+  settlementCounts: {
+    pendingAdmin: number;
+    postponedPendingLeave: number;
+    approved: number;
+    rejected: number;
+    reversed: number;
+    total: number;
+  };
+  healthStatus: 'Healthy' | 'Needs Attention';
+  healthIssues: string[];
+}
+
+export interface SaasLeaveSchedulerSweepSummary {
+  sweepKey: string;
+  status: string;
+  lastRunId: string | null;
+  targetDate: string | null;
+  processedCompaniesTotal: number;
+  lastProcessedCount: number;
+  pausedCount: number;
+  failedCount: number;
+  lockedCount: number;
+  deferredReason: string | null;
+  lastError: string | null;
+  startedAt: string | null;
+  updatedAt: string | null;
+  completedAt: string | null;
+  deferredAt: string | null;
+}
+
+export async function getSaasLeaveGovernanceApi(params?: {
+  limit?: number;
+  cursor?: string | null;
+}): Promise<{
+  success: boolean;
+  companies: SaasLeaveGovernanceCompanySummary[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}> {
+  const token = await getBearerToken();
+  const search = new URLSearchParams({ action: 'get_leave_governance' });
+  if (params?.limit) search.set('limit', String(params.limit));
+  if (params?.cursor) search.set('cursor', params.cursor);
+  const res = await fetch(`/api/saas?${search.toString()}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function getSaasLeaveSchedulerStatusApi(): Promise<{
+  success: boolean;
+  sweeps: SaasLeaveSchedulerSweepSummary[];
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/saas?action=get_leave_scheduler_status', {
     method: 'GET',
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -1195,6 +1367,709 @@ export async function requestCompanySubscriptionUpgradeApi(payload: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export async function fetchLeavePolicyApi(): Promise<{
+  policy: LeavePolicyConfig | null;
+  effectivePolicy?: LeavePolicyConfig | null;
+  upcomingPolicy?: LeavePolicyConfig | null;
+  companyToday?: string;
+  versions: LeavePolicyVersionSnapshot[];
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/admin/settings?op=leave-policy', {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function saveLeavePolicyVersionApi(payload: {
+  policy: Omit<LeavePolicyConfig, 'companyId' | 'activeVersionId'> & {
+    versionId?: string;
+    changeReason?: string;
+  };
+}): Promise<{
+  success: boolean;
+  policy: LeavePolicyConfig;
+  effectivePolicy?: LeavePolicyConfig | null;
+  upcomingPolicy?: LeavePolicyConfig | null;
+  scheduledFuture?: boolean;
+  companyToday?: string;
+  version: LeavePolicyVersionSnapshot;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/admin/settings?op=leave-policy', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export interface LeaveCreditRunHistoryItem extends LeaveCreditRunRecord {
+  targetDate?: string;
+  creditedCount?: number;
+  skippedCount?: number;
+  duplicateSkippedCount?: number;
+  cycleCursorDate?: string | null;
+  hasMoreCycles?: boolean;
+}
+
+export interface LeaveCreditExecutionResult {
+  runId: string;
+  companyId: string;
+  runType: LeaveCreditRunRecord['runType'];
+  cycleKey: string;
+  targetDate: string;
+  status: LeaveCreditRunRecord['status'] | 'skipped_no_policy' | 'skipped_not_effective' | 'locked';
+  policyVersionId?: string;
+  processedCount: number;
+  creditedCount: number;
+  skippedCount: number;
+  duplicateSkippedCount: number;
+  failedEmployeeIds: string[];
+  cursorEmpId: string | null;
+  cycleCursorDate?: string | null;
+  hasMoreCycles?: boolean;
+  hasMore: boolean;
+}
+
+export async function fetchLeaveCreditRunsApi(): Promise<{
+  success: boolean;
+  runs: LeaveCreditRunHistoryItem[];
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/approvals/action?op=leave-scheduler', {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function triggerLeaveCreditRunApi(payload: {
+  targetDate?: string;
+  runType?: LeaveCreditRunRecord['runType'];
+  runId?: string;
+  cursorEmpId?: string | null;
+  cycleCursorDate?: string | null;
+  retryFailedOnly?: boolean;
+}): Promise<{
+  success: boolean;
+  result: LeaveCreditExecutionResult;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/approvals/action?op=leave-scheduler', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export interface LeaveMigrationReadinessCheck {
+  key: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface LeaveMigrationReadinessReport {
+  ready: boolean;
+  companyId: string;
+  expectedEffectiveFrom: string;
+  policyVersionId: string | null;
+  leaveYearKey: string | null;
+  checks: LeaveMigrationReadinessCheck[];
+  effectivePolicy: LeavePolicyConfig | null;
+}
+
+export interface LeaveMigrationDryRunPlanItem {
+  employeeId: string;
+  categoryCode: 'CL' | 'SL' | 'EL';
+  categoryName: string;
+  priorAvailable: number;
+  txId: string;
+  ledgerEntry: {
+    id: string;
+    daysDelta: number;
+    txType: string;
+    reason: string;
+  };
+}
+
+export interface LeaveMigrationDryRunReport {
+  batchId: string;
+  companyId: string;
+  strategy: 'OPTION_A_CLEAN_CUTOVER';
+  effectiveFrom: string;
+  leaveYearKey: string;
+  totalEmployeesScanned: number;
+  items: LeaveMigrationDryRunPlanItem[];
+  skippedAlreadyMigratedTxIds: string[];
+}
+
+export async function fetchLeaveMigrationStatusApi(expectedEffectiveFrom?: string): Promise<{
+  success: boolean;
+  readiness: LeaveMigrationReadinessReport;
+  runs: import('../types').LeaveMigrationRunManifest[];
+}> {
+  const token = await getBearerToken();
+  const qs = expectedEffectiveFrom
+    ? `&expectedEffectiveFrom=${encodeURIComponent(expectedEffectiveFrom)}`
+    : '';
+  const res = await fetch(`/api/admin/settings?op=leave-migration${qs}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function runLeaveMigrationDryRunApi(payload?: {
+  expectedEffectiveFrom?: string;
+}): Promise<{
+  success: boolean;
+  readiness: LeaveMigrationReadinessReport;
+  manifest: import('../types').LeaveMigrationRunManifest;
+  dryRunReport: LeaveMigrationDryRunReport;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/admin/settings?op=leave-migration', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      action: 'dry_run',
+      ...(payload?.expectedEffectiveFrom ? { expectedEffectiveFrom: payload.expectedEffectiveFrom } : {}),
+    }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function executeLeaveMigrationCutoverApi(payload: {
+  confirmExecute: true;
+  expectedEffectiveFrom: string;
+  batchId?: string;
+  cursorEmpId?: string | null;
+}): Promise<{
+  success: boolean;
+  status: import('../types').LeaveMigrationRunManifest['status'] | 'locked';
+  fencedByNewerExecution?: boolean;
+  manifest?: import('../types').LeaveMigrationRunManifest;
+  error?: string;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/admin/settings?op=leave-migration', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      action: 'execute_cutover',
+      ...payload,
+    }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function rollbackLeaveMigrationCutoverApi(payload: {
+  confirmRollback: true;
+  batchId: string;
+  cursorEmpId?: string | null;
+}): Promise<{
+  success: boolean;
+  status: import('../types').LeaveMigrationRunManifest['status'] | 'locked';
+  fencedByNewerExecution?: boolean;
+  manifest?: import('../types').LeaveMigrationRunManifest;
+  error?: string;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/admin/settings?op=leave-migration', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      action: 'rollback_cutover',
+      ...payload,
+    }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function fetchLeaveSettlementProposalsApi(params?: {
+  limit?: number;
+  cursor?: string;
+  status?: string;
+  periodKey?: string;
+  runsLimit?: number;
+  runsCursor?: string;
+}): Promise<{
+  success: boolean;
+  proposals: import('../types').LeaveSettlementProposal[];
+  hasMore?: boolean;
+  nextCursor?: string | null;
+  runs?: import('../types').LeaveCreditRunRecord[];
+  runsHasMore?: boolean;
+  runsNextCursor?: string | null;
+}> {
+  const token = await getBearerToken();
+  const qs = new URLSearchParams({ op: 'leave-settlement' });
+  if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params?.cursor) qs.set('cursor', params.cursor);
+  if (params?.status) qs.set('status', params.status);
+  if (params?.periodKey) qs.set('periodKey', params.periodKey);
+  if (params?.runsLimit !== undefined) qs.set('runsLimit', String(params.runsLimit));
+  if (params?.runsCursor) qs.set('runsCursor', params.runsCursor);
+  const res = await fetch(`/api/approvals/action?${qs.toString()}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function initiateLeaveAllocationCycleApi(payload?: {
+  targetDate?: string;
+  runId?: string;
+  cursorEmpId?: string | null;
+}): Promise<{
+  success: boolean;
+  result: {
+    runId: string;
+    companyId: string;
+    targetDate: string;
+    status: string;
+    policyVersionId?: string;
+    processedCount: number;
+    draftCreatedCount: number;
+    postponedCount: number;
+    skippedCount: number;
+    failedEmployeeIds: string[];
+    cursorEmpId: string | null;
+    hasMore: boolean;
+  };
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/approvals/action?op=leave-settlement', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      action: 'initiate_cycle_close',
+      ...(payload || {}),
+    }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function approveLeaveAllocationProposalApi(payload: {
+  proposalId: string;
+  reviewRemarks?: string;
+}): Promise<{
+  success: boolean;
+  status: string;
+  proposal?: import('../types').LeaveSettlementProposal;
+  approvedLedgerTxIds?: string[];
+  error?: string;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/approvals/action?op=leave-settlement', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      action: 'approve_proposal',
+      ...payload,
+    }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function rejectLeaveAllocationProposalApi(payload: {
+  proposalId: string;
+  reviewRemarks: string;
+}): Promise<{
+  success: boolean;
+  status: string;
+  proposal?: import('../types').LeaveSettlementProposal;
+  error?: string;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/approvals/action?op=leave-settlement', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      action: 'reject_proposal',
+      ...payload,
+    }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function recalculateLeaveAllocationProposalApi(payload: {
+  proposalId: string;
+}): Promise<{
+  success: boolean;
+  status: string;
+  proposal?: import('../types').LeaveSettlementProposal;
+  error?: string;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/approvals/action?op=leave-settlement', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      action: 'recalculate_proposal',
+      ...payload,
+    }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function processCarryForwardExpiryApi(payload?: {
+  targetDate?: string;
+}): Promise<{
+  success: boolean;
+  status: string;
+  targetDate: string;
+  expiredCount: number;
+  expiredDaysTotal: number;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/approvals/action?op=leave-settlement', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      action: 'process_carry_forward_expiry',
+      ...(payload || {}),
+    }),
+  });
+  return parseApiResponse(res);
+}
+
+export interface AttendancePolicyGetResponse {
+  companyId: string;
+  pointer: AttendancePolicyPointerDoc | null;
+  effectiveVersion: AttendancePolicyVersionConfig | null;
+  activeVersion: AttendancePolicyVersionConfig | null;
+  scheduledFutureVersions: AttendancePolicyVersionConfig[];
+  versions: AttendancePolicyVersionConfig[];
+  migrationState: AttendanceMigrationStateDoc | null;
+}
+
+export interface AttendancePolicyPublishPayload {
+  action?: 'publish';
+  expectedActiveVersionId?: string | null;
+  effectiveFrom?: string;
+  changeReason: string;
+  confirmRetroactive?: boolean;
+  timezone: string;
+  attendanceGoLiveDate?: string | null;
+  attendanceCycleStartDay?: number;
+  allowMultipleShiftsPerDay: boolean;
+  maxShiftsPerEmployeePerDay: number;
+  defaultShiftId: string;
+  shifts: AttendanceShiftDefinition[];
+  dayWorkingHourThresholds?: AttendanceShiftWorkingHourThresholds | null;
+  weeklyOffDays: number[];
+  holidays: CompanyHolidayConfig[];
+  absenceProcessingDelayMinutes: number;
+  autoCheckout: boolean;
+  geofencePolicy: AttendanceGeofencePolicy;
+  latePolicy: AttendanceLatePolicy;
+  earlyDeparturePolicy: AttendanceEarlyDeparturePolicy;
+}
+
+export interface AttendancePolicyPublishResponse {
+  success: boolean;
+  version: AttendancePolicyVersionConfig;
+  pointer: AttendancePolicyPointerDoc;
+}
+
+export async function getAttendancePolicyApi(): Promise<AttendancePolicyGetResponse> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/admin/settings?op=attendance-policy', {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse<AttendancePolicyGetResponse>(res);
+}
+
+export async function saveAttendancePolicyApi(
+  payload: AttendancePolicyPublishPayload
+): Promise<AttendancePolicyPublishResponse> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/admin/settings?op=attendance-policy', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      action: 'publish',
+      ...payload,
+    }),
+  });
+  return parseApiResponse<AttendancePolicyPublishResponse>(res);
+}
+
+export async function listShiftAssignmentsApi(employeeId?: string): Promise<{
+  employeeId: string;
+  assignments: any[];
+}> {
+  const token = await getBearerToken();
+  const qs = employeeId ? `&employeeId=${encodeURIComponent(employeeId)}` : '';
+  const res = await fetch(`/api/admin/employees?op=shift-assignments${qs}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function mutateShiftAssignmentApi(body: {
+  action: 'create' | 'update' | 'delete';
+  employeeId: string;
+  assignmentId?: string;
+  shiftId?: string;
+  effectiveFrom?: string;
+  effectiveTo?: string | null;
+  slotOrder?: number;
+}): Promise<any> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/admin/employees?op=shift-assignments', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(body),
+  });
+  return parseApiResponse(res);
+}
+
+export async function submitOvertimeApi(body: {
+  date: string;
+  shiftId?: string;
+  reason: string;
+}): Promise<{ request: any }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/approvals/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'submit_overtime', ...body }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function reviewOvertimeApi(body: {
+  requestId: string;
+  decision: 'Approved' | 'Rejected';
+  remarks?: string;
+}): Promise<{ request: any }> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/approvals/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'review_overtime', ...body }),
+  });
+  return parseApiResponse(res);
+}
+
+// ============================================================================
+// AtomSI L5-B Stage 3: Server-Side Leave Queues, Admin Ops & Payroll Exports
+// ============================================================================
+
+export async function fetchLeaveQueuesApi(params?: {
+  view?: 'pending_cancellations' | 'pending_leaves';
+  limit?: number;
+  cursor?: string | null;
+}): Promise<{
+  success: boolean;
+  view: 'pending_cancellations' | 'pending_leaves';
+  items: import('../types').LeaveRequest[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}> {
+  const token = await getBearerToken();
+  const qs = new URLSearchParams({ op: 'leave-queues' });
+  if (params?.view) qs.set('view', params.view);
+  if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params?.cursor) qs.set('cursor', params.cursor);
+  const res = await fetch(`/api/approvals/action?${qs.toString()}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export interface AdminLeaveBalanceRow {
+  employeeId: string;
+  fullName: string;
+  department: string;
+  designation: string;
+  status: string;
+  role: string;
+  balances: {
+    casualLeave: { available: number; total: number; used: number };
+    sickLeave: { available: number; total: number; used: number };
+    earnedLeave: { available: number; total: number; used: number };
+    permissionsRemaining: number;
+    permissionsTotal: number;
+    unpaidLeaveUsed: number;
+    categories: Record<string, any>;
+    activePolicyVersionId: string | null;
+    leaveYearKey: string | null;
+    updatedAt: string | null;
+  } | null;
+}
+
+export async function fetchAdminLeaveBalancesApi(params?: {
+  limit?: number;
+  cursor?: string | null;
+  search?: string;
+  department?: string;
+  status?: string;
+}): Promise<{
+  success: boolean;
+  view: 'balances';
+  items: AdminLeaveBalanceRow[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}> {
+  const token = await getBearerToken();
+  const qs = new URLSearchParams({ op: 'leave-admin-ops', view: 'balances' });
+  if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params?.cursor) qs.set('cursor', params.cursor);
+  if (params?.search) qs.set('search', params.search);
+  if (params?.department && params.department !== 'All') qs.set('department', params.department);
+  if (params?.status && params.status !== 'All') qs.set('status', params.status);
+  const res = await fetch(`/api/admin/settings?${qs.toString()}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function fetchAdminLeaveLedgerApi(params?: {
+  limit?: number;
+  cursor?: string | null;
+  employeeId?: string;
+  categoryCode?: string;
+  txType?: string;
+  fromDate?: string;
+  toDate?: string;
+}): Promise<{
+  success: boolean;
+  view: 'ledger';
+  entries: import('../types').LeaveLedgerEntry[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}> {
+  const token = await getBearerToken();
+  const qs = new URLSearchParams({ op: 'leave-admin-ops', view: 'ledger' });
+  if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params?.cursor) qs.set('cursor', params.cursor);
+  if (params?.employeeId) qs.set('employeeId', params.employeeId);
+  if (params?.categoryCode) qs.set('categoryCode', params.categoryCode);
+  if (params?.txType) qs.set('txType', params.txType);
+  if (params?.fromDate) qs.set('fromDate', params.fromDate);
+  if (params?.toDate) qs.set('toDate', params.toDate);
+  const res = await fetch(`/api/admin/settings?${qs.toString()}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function applyManualLeaveAdjustmentApi(payload: {
+  employeeId: string;
+  categoryCode: string;
+  adjustmentType: 'MANUAL_ADJUSTMENT_ADD' | 'MANUAL_ADJUSTMENT_DEDUCT';
+  days: number;
+  reason: string;
+  idempotencyKey: string;
+}): Promise<{
+  success: boolean;
+  idempotentReplay?: boolean;
+  entry: import('../types').LeaveLedgerEntry;
+  categoryBalance?: any;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/admin/settings?op=leave-admin-ops', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'manual_adjustment', ...payload }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function reverseManualLeaveAdjustmentApi(payload: {
+  originalTxId: string;
+  reason: string;
+  idempotencyKey: string;
+}): Promise<{
+  success: boolean;
+  idempotentReplay?: boolean;
+  entry: import('../types').LeaveLedgerEntry;
+  categoryBalance?: any;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/admin/settings?op=leave-admin-ops', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'reverse_manual_adjustment', ...payload }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function fetchPayrollExportBatchesApi(params?: {
+  limit?: number;
+  cursor?: string | null;
+  exportType?: import('../types').PayrollExportType;
+}): Promise<{
+  success: boolean;
+  batches: Array<Omit<import('../types').PayrollExportBatchRecord, 'rows'>>;
+  hasMore: boolean;
+  nextCursor: string | null;
+}> {
+  const token = await getBearerToken();
+  const qs = new URLSearchParams({ op: 'payroll-export' });
+  if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params?.cursor) qs.set('cursor', params.cursor);
+  if (params?.exportType) qs.set('exportType', params.exportType);
+  const res = await fetch(`/api/admin/settings?${qs.toString()}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function fetchPayrollExportBatchDetailApi(batchId: string): Promise<{
+  success: boolean;
+  idempotentRedownload: boolean;
+  batch: import('../types').PayrollExportBatchRecord;
+  rows: Array<Record<string, any>>;
+  csv: string;
+}> {
+  const token = await getBearerToken();
+  const qs = new URLSearchParams({ op: 'payroll-export', batchId });
+  const res = await fetch(`/api/admin/settings?${qs.toString()}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseApiResponse(res);
+}
+
+export async function createPayrollExportBatchApi(payload: {
+  exportType: import('../types').PayrollExportType;
+  payrollPeriod: string;
+  periodKey?: string;
+  monthKey?: string;
+  idempotencyKey: string;
+}): Promise<{
+  success: boolean;
+  idempotentReplay?: boolean;
+  batch: import('../types').PayrollExportBatchRecord;
+  rows: Array<Record<string, any>>;
+  csv: string;
+}> {
+  const token = await getBearerToken();
+  const res = await fetch('/api/admin/settings?op=payroll-export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: 'create_export_batch', ...payload }),
   });
   return parseApiResponse(res);
 }

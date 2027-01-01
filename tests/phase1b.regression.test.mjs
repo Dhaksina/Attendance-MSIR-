@@ -804,9 +804,21 @@ test('Phase 1B: Atomic Lifecycle/Rollback (C-03), Rate-Limit/Proxy/Audit (H-08) 
       }),
     ]);
     assert.ok([200, 401].includes(rConcChgPwd.statusCode));
-    assert.equal(rConcStatus.statusCode, 200);
+    assert.ok(
+      [200, 409].includes(rConcStatus.statusCode),
+      'Concurrent set_status must succeed (200) or fail closed on employee auth lock (409)'
+    );
+    assert.ok(
+      rConcChgPwd.statusCode === 200 || rConcStatus.statusCode === 200,
+      'At least one serialized concurrent operation must succeed'
+    );
     const syncedEmp = (await db.doc(`companies/${cid}/employees/${resetTargetId}`).get()).data();
     const syncedUser = await auth.getUser(targetUid);
+    if (rConcStatus.statusCode === 200) {
+      assert.equal(syncedEmp.status, 'On Probation');
+    } else {
+      assert.notEqual(syncedEmp.status, 'On Probation', '409 lock conflict must not leave partial status mutation');
+    }
     assert.equal(syncedUser.customClaims?.authVersion, syncedEmp.authVersion);
   });
 
@@ -1114,7 +1126,9 @@ test('Phase 1B: Atomic Lifecycle/Rollback (C-03), Rate-Limit/Proxy/Audit (H-08) 
     );
     assert.equal(decReport.totalWorkingDays, 4, 'Post-relieving days Dec 7-14 must NOT inflate workingDays');
     assert.equal(decReport.daysAbsent, 0, 'Post-relieving days must NOT count as Absent');
-    assert.equal(decReport.dailyRecords.find((d) => d.date === '2026-12-07')?.status, 'Post-Relieving');
+    const postRelievingDay = decReport.dailyRecords.find((d) => d.date === '2026-12-07');
+    assert.equal(postRelievingDay?.status, 'Not Applicable');
+    assert.ok(postRelievingDay?.notes?.includes('After relieving date'));
 
     const decCal = empCal.computeEmployeeMonthCalendar(
       empWithRelieve,

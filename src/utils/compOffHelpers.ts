@@ -1,5 +1,5 @@
 import { CompOffCredit, CompOffPayout, CompanyHolidayConfig, DailyAttendanceRecord, EmployeeDirectoryItem } from '../types';
-import { DEFAULT_COMPANY_HOLIDAYS } from './monthlyAttendanceReport';
+import type { CompanyHoliday } from './monthlyAttendanceReport';
 import {
   DEFAULT_WEEKLY_OFF_DAYS,
   getIstDateString,
@@ -72,9 +72,9 @@ export function getPendingWeeklyOffAttendanceApprovals(params: {
   const holidayDateSet = new Set<string>(
     Array.isArray(holidays)
       ? holidays
-          .map((h) => (typeof h === 'string' ? normalizeToIsoDateString(h) : normalizeToIsoDateString(h?.date)))
-          .filter(Boolean)
-      : DEFAULT_COMPANY_HOLIDAYS.map((h) => h.date)
+        .map((h) => (typeof h === 'string' ? normalizeToIsoDateString(h) : normalizeToIsoDateString(h?.date)))
+        .filter(Boolean)
+      : []
   );
 
   const excludedLower = (excludeEmployeeId || '').trim().toLowerCase();
@@ -182,18 +182,18 @@ export function getCompOffCreditPaidPaise(
 export function getCompOffPayoutAmountsPaise(
   payout:
     | Partial<
-        Pick<
-          CompOffPayout,
-          | 'id'
-          | 'grossSalary'
-          | 'grossSalaryPaise'
-          | 'perDayRate'
-          | 'perDayRatePaise'
-          | 'totalPayoutAmount'
-          | 'totalPayoutPaise'
-          | 'perCreditPaiseList'
-        >
+      Pick<
+        CompOffPayout,
+        | 'id'
+        | 'grossSalary'
+        | 'grossSalaryPaise'
+        | 'perDayRate'
+        | 'perDayRatePaise'
+        | 'totalPayoutAmount'
+        | 'totalPayoutPaise'
+        | 'perCreditPaiseList'
       >
+    >
     | null
     | undefined,
   options: Omit<DualMoneyReadOptions, 'defaultPaise' | 'strictOnMismatch'> = {}
@@ -276,6 +276,37 @@ export function isLegacyRetrospectiveCompOffCredit(credit: Partial<CompOffCredit
   return usedDate <= earnedDate || (Boolean(awardDate) && usedDate <= awardDate);
 }
 
+export interface CompOffDisplayState {
+  label: 'Available' | 'Pending Payout' | 'Used' | 'Paid Out' | 'Expired' | 'Rejected';
+  isLeaveUsable: boolean;
+  isPendingPayout: boolean;
+  tone: 'success' | 'warning' | 'info' | 'neutral' | 'danger';
+}
+
+export function getCompOffDisplayState(
+  credit: Partial<CompOffCredit>,
+  currentMonthKey?: string
+): CompOffDisplayState {
+  if (credit.status === 'Used') {
+    return { label: 'Used', isLeaveUsable: false, isPendingPayout: false, tone: 'info' };
+  }
+  if (credit.status === 'Paid') {
+    return { label: 'Paid Out', isLeaveUsable: false, isPendingPayout: false, tone: 'info' };
+  }
+  if (credit.status === 'Expired') {
+    return { label: 'Expired', isLeaveUsable: false, isPendingPayout: false, tone: 'neutral' };
+  }
+  if (credit.status === 'Rejected') {
+    return { label: 'Rejected', isLeaveUsable: false, isPendingPayout: false, tone: 'danger' };
+  }
+  const activeMonth = (currentMonthKey || getIstDateString().slice(0, 7)).slice(0, 7);
+  const earnedMonth = normalizeToIsoDateString(credit.earnedDate).slice(0, 7);
+  if (earnedMonth && activeMonth && earnedMonth < activeMonth) {
+    return { label: 'Pending Payout', isLeaveUsable: false, isPendingPayout: true, tone: 'warning' };
+  }
+  return { label: 'Available', isLeaveUsable: true, isPendingPayout: false, tone: 'success' };
+}
+
 export interface CompOffLedgerSummary {
   earned: number;
   available: number;
@@ -283,6 +314,10 @@ export interface CompOffLedgerSummary {
   paidOut: number;
   expired: number;
   rejected: number;
+}
+
+export interface CompOffLedgerSummaryWithPending extends CompOffLedgerSummary {
+  pendingPayout: number;
 }
 
 export function summarizeCompOffCredits(credits: Array<Partial<CompOffCredit>>): CompOffLedgerSummary {
@@ -304,6 +339,34 @@ export function summarizeCompOffCredits(credits: Array<Partial<CompOffCredit>>):
     else if (c.status === 'Expired') expired += 1;
   }
   return { earned, available, used, paidOut, expired, rejected };
+}
+
+export function summarizeCompOffCreditsWithPendingPayout(
+  credits: Array<Partial<CompOffCredit>>,
+  currentMonthKey?: string
+): CompOffLedgerSummaryWithPending {
+  let earned = 0;
+  let available = 0;
+  let pendingPayout = 0;
+  let used = 0;
+  let paidOut = 0;
+  let expired = 0;
+  let rejected = 0;
+  for (const c of credits) {
+    if (c.status === 'Rejected') {
+      rejected += 1;
+      continue;
+    }
+    earned += 1;
+    if (c.status === 'Available') {
+      const display = getCompOffDisplayState(c, currentMonthKey);
+      if (display.isPendingPayout) pendingPayout += 1;
+      else available += 1;
+    } else if (c.status === 'Used') used += 1;
+    else if (c.status === 'Paid') paidOut += 1;
+    else if (c.status === 'Expired') expired += 1;
+  }
+  return { earned, available, pendingPayout, used, paidOut, expired, rejected };
 }
 
 export interface EligibleCompOffPayoutRow {

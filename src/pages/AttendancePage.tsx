@@ -15,8 +15,9 @@ import {
 } from 'lucide-react';
 import { useAttendance } from '../context/AttendanceContext';
 import { useAuth } from '../context/AuthContext';
-import { getCompanyDateString, getIstDateString, IST_TIMEZONE, normalizeToIsoDateString } from '../utils/dateUtils';
+import { getCompanyDateString, IST_TIMEZONE, normalizeToIsoDateString } from '../utils/dateUtils';
 import { resolvePolicyForDate } from '../utils/attendanceStatusEngine';
+import { formatMinutesToHoursText } from '../utils/monthlyAttendanceReport';
 import { AttendanceCard } from '../components/attendance/AttendanceCard';
 import { AttendanceCalendar } from '../components/attendance/AttendanceCalendar';
 import { RegularizationModal } from '../components/attendance/RegularizationModal';
@@ -31,13 +32,21 @@ export const AttendancePage: React.FC = () => {
     checkOutTime,
     workingDuration,
     todayStatus,
-    attendanceHistory,
-    regularizationRequests,
-    employees,
+    attendanceHistory = [],
+    regularizationRequests = [],
+    employees = [],
     getEmployeeTodayStatus,
     checkInLocation,
     checkOutLocation,
     attendanceCalendarPolicy,
+    applicableShifts = [],
+    hasNoValidShiftAssignment,
+    selectedShiftId,
+    setSelectedShiftId,
+    todayShiftRecords = [],
+    selectedShiftRecord,
+    shiftAssignmentsError,
+    totalBreakMinutes,
   } = useAttendance();
 
   const companyTz = attendanceCalendarPolicy?.timezone || IST_TIMEZONE;
@@ -45,6 +54,14 @@ export const AttendancePage: React.FC = () => {
   const effectiveShiftPolicy = useMemo(
     () => resolvePolicyForDate(attendanceCalendarPolicy, todayCompanyIso),
     [attendanceCalendarPolicy, todayCompanyIso]
+  );
+  const selectedShift = useMemo(
+    () =>
+      (Array.isArray(applicableShifts)
+        ? applicableShifts.find((s) => s.shiftId === selectedShiftId)
+        : undefined) ||
+      (Array.isArray(applicableShifts) && applicableShifts.length === 1 ? applicableShifts[0] : null),
+    [applicableShifts, selectedShiftId]
   );
   const formatHhmm12 = (hhmm: string) => {
     const [hStr, mStr] = String(hhmm || '').split(':');
@@ -55,16 +72,20 @@ export const AttendancePage: React.FC = () => {
     const hour12 = h % 12 === 0 ? 12 : h % 12;
     return `${String(hour12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${suffix}`;
   };
-  const shiftStartLabel = formatHhmm12(effectiveShiftPolicy.shiftStart);
-  const shiftEndLabel = formatHhmm12(effectiveShiftPolicy.shiftEnd);
+  const shiftStartLabel = formatHhmm12(selectedShift?.startTime || effectiveShiftPolicy.shiftStart);
+  const shiftEndLabel = formatHhmm12(selectedShift?.endTime || effectiveShiftPolicy.shiftEnd);
 
-  const todayIst = getIstDateString();
   const empIdLower = (user?.employeeId || '').trim().toLowerCase();
-  const todayRecord = attendanceHistory.find(
-    (r) =>
-      normalizeToIsoDateString(r.date) === todayIst &&
-      (!empIdLower || (r.employeeId && r.employeeId.trim().toLowerCase() === empIdLower))
-  );
+  const todayRecord =
+    selectedShiftRecord ||
+    (applicableShifts.length <= 1
+      ? attendanceHistory.find(
+        (r) =>
+          normalizeToIsoDateString(r.date) === todayCompanyIso &&
+          r.recordKind !== 'multi_shift_rollup' &&
+          (!empIdLower || (r.employeeId && r.employeeId.trim().toLowerCase() === empIdLower))
+      )
+      : undefined);
   const myRegularizations = regularizationRequests.filter(
     (r) => !empIdLower || (r.employeeId && r.employeeId.trim().toLowerCase() === empIdLower)
   );
@@ -99,13 +120,11 @@ export const AttendancePage: React.FC = () => {
       {/* Compact PageHeader */}
       <PageHeader
         title="Attendance"
-        subtitle={`${currentDateFormatted}${currentTime ? ` · ${currentTime}` : ''} · ${
-          checkInLocation?.city || user?.assignedGeofence || user?.workLocation || 'Assigned Work Location'
-        }${
-          isCheckedOut && checkOutLocation
+        subtitle={`${currentDateFormatted}${currentTime ? ` · ${currentTime}` : ''} · ${checkInLocation?.city || user?.assignedGeofence || user?.workLocation || 'Assigned Work Location'
+          }${isCheckedOut && checkOutLocation
             ? ` · Checked Out: ${checkOutLocation.city || 'Assigned Work Location'}`
             : ''
-        }`}
+          }`}
         actions={
           <div className="flex items-center gap-2.5 flex-wrap">
             <StatusBadge
@@ -114,8 +133,8 @@ export const AttendancePage: React.FC = () => {
                 isCheckedOut
                   ? 'success'
                   : isCheckedIn
-                  ? 'info'
-                  : 'warning'
+                    ? 'info'
+                    : 'warning'
               }
             />
             <button
@@ -133,6 +152,62 @@ export const AttendancePage: React.FC = () => {
       {/* Primary Check In / Check Out Card */}
       <AttendanceCard />
 
+      {/* Assigned Shifts Strip (Company Timezone) */}
+      {(applicableShifts.length > 0 || hasNoValidShiftAssignment || shiftAssignmentsError) && (
+        <div className="bg-white rounded-[12px] p-4 border border-[#E2E8F0] space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold uppercase tracking-wider text-[#0F172A]">
+              Today&apos;s Assigned Shifts ({todayCompanyIso} · {companyTz})
+            </span>
+            {applicableShifts.length > 1 && !selectedShiftId && (
+              <span className="text-[11px] font-bold text-[#B45309]">
+                Select a shift to check in, take a break, or check out
+              </span>
+            )}
+          </div>
+          {shiftAssignmentsError && (
+            <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+              {shiftAssignmentsError}
+            </p>
+          )}
+          {hasNoValidShiftAssignment ? (
+            <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+              No valid shift is assigned for today. Please contact your Company Admin.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {applicableShifts.map((s) => {
+                const rec = todayShiftRecords.find((r) => r.shiftId === s.shiftId);
+                const isSel = selectedShiftId === s.shiftId;
+                return (
+                  <button
+                    key={s.shiftId}
+                    type="button"
+                    onClick={() => setSelectedShiftId(s.shiftId)}
+                    className={`text-left p-3 rounded-xl border transition-colors ${isSel
+                      ? 'bg-[#EFF6FF] border-[#1D4ED8]'
+                      : 'bg-[#F8FAFC] border-[#E2E8F0] hover:bg-[#F1F5F9]'
+                      }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-[#0F172A]">
+                        {s.name} ({s.code})
+                      </span>
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white border border-[#CBD5E1] text-[#334155]">
+                        {rec?.checkOut ? 'Completed' : rec?.checkIn ? 'Checked In' : 'Pending'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono text-[#475569] mt-1">
+                      {s.startTime} – {s.endTime}{s.isOvernight ? ' (Overnight)' : ''} · Break: {s.breakPolicy.mode}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Detailed Status Breakdown Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
         <div className="bg-white p-4 rounded-[12px] border border-[#E2E8F0]">
@@ -140,20 +215,19 @@ export const AttendancePage: React.FC = () => {
           <span className="text-lg font-bold tabular-nums text-[#0F172A] mt-1 block">
             {checkInTime || '--:--'}
           </span>
-          <span className={`text-[11px] font-semibold mt-0.5 block ${
-            !isCheckedIn
-              ? 'text-[#5B6B7F]'
-              : effectiveTodayStatus === 'Half Day Leave' || effectiveTodayStatus === 'Half Day' || effectiveTodayStatus === 'Late'
+          <span className={`text-[11px] font-semibold mt-0.5 block ${!isCheckedIn
+            ? 'text-[#5B6B7F]'
+            : effectiveTodayStatus === 'Half Day Leave' || effectiveTodayStatus === 'Half Day' || effectiveTodayStatus === 'Late'
               ? 'text-[#92400E]'
               : 'text-[#047857]'
-          }`}>
+            }`}>
             {!isCheckedIn
               ? 'Not checked in'
               : effectiveTodayStatus === 'Half Day Leave' || effectiveTodayStatus === 'Half Day'
-              ? 'Half Day (After grace cutoff)'
-              : effectiveTodayStatus === 'Late'
-              ? 'Late Arrival'
-              : 'On Time'}
+                ? 'Half Day (After grace cutoff)'
+                : effectiveTodayStatus === 'Late'
+                  ? 'Late Arrival'
+                  : 'On Time'}
           </span>
         </div>
 
@@ -168,19 +242,31 @@ export const AttendancePage: React.FC = () => {
         </div>
 
         <div className="bg-white p-4 rounded-[12px] border border-[#E2E8F0]">
-          <span className="text-xs text-[#5B6B7F] font-medium block">Working Hours</span>
+          <span className="text-xs text-[#5B6B7F] font-medium block">Working Hours (Net / Gross)</span>
           <span className="text-lg font-bold tabular-nums text-[#0F2D52] mt-1 block">
-            {isCheckedIn ? workingDuration : '0h 0m'}
+            {isCheckedIn
+              ? todayRecord?.netWorkedMinutes && todayRecord.netWorkedMinutes > 0
+                ? formatMinutesToHoursText(todayRecord.netWorkedMinutes)
+                : workingDuration
+              : '0h 0m'}
           </span>
           <span className="text-[11px] text-[#5B6B7F] font-medium mt-0.5 block">
-            Minimum 8.0h requirement
+            {typeof todayRecord?.grossWorkedMinutes === 'number' && todayRecord.grossWorkedMinutes > 0
+              ? `Gross: ${formatMinutesToHoursText(todayRecord.grossWorkedMinutes)}`
+              : 'Minimum 8.0h requirement'}
           </span>
         </div>
 
         <div className="bg-white p-4 rounded-[12px] border border-[#E2E8F0]">
           <span className="text-xs text-[#5B6B7F] font-medium block">Break Duration</span>
           <span className="text-lg font-bold tabular-nums text-[#92400E] mt-1 block">
-            {todayRecord?.breakDuration && todayRecord.breakDuration !== '-' ? todayRecord.breakDuration : '0m'}
+            {typeof todayRecord?.deductedBreakMinutes === 'number' && todayRecord.deductedBreakMinutes > 0
+              ? `${todayRecord.deductedBreakMinutes}m deducted`
+              : totalBreakMinutes > 0
+                ? `${totalBreakMinutes}m`
+                : todayRecord?.breakDuration && todayRecord.breakDuration !== '-'
+                  ? todayRecord.breakDuration
+                  : '0m'}
           </span>
           <span className="text-[11px] text-[#5B6B7F] font-medium mt-0.5 block">
             Shift: {shiftStartLabel} – {shiftEndLabel}
@@ -190,22 +276,25 @@ export const AttendancePage: React.FC = () => {
         <div className="bg-white p-4 rounded-[12px] border border-[#E2E8F0] col-span-2 sm:col-span-1">
           <span className="text-xs text-[#667085] font-medium block">Attendance Status</span>
           <span
-            className={`text-lg font-extrabold mt-1 flex items-center gap-1.5 ${
-              effectiveTodayStatus === 'Half Day Leave' || effectiveTodayStatus === 'Half Day' || effectiveTodayStatus === 'Late'
+            className={`text-lg font-extrabold mt-1 flex items-center gap-1.5 ${effectiveTodayStatus === 'Absent'
+              ? 'text-red-600'
+              : effectiveTodayStatus === 'Half Day Leave' || effectiveTodayStatus === 'Half Day' || effectiveTodayStatus === 'Late'
                 ? 'text-orange-600'
                 : isCheckedIn
-                ? 'text-emerald-600'
-                : 'text-[#667085]'
-            }`}
+                  ? 'text-emerald-600'
+                  : 'text-[#667085]'
+              }`}
           >
             <CheckCircle2 className="w-5 h-5" />
             <span>
               {isCheckedIn
-                ? effectiveTodayStatus === 'Half Day Leave' || effectiveTodayStatus === 'Half Day'
-                  ? 'Half Day Leave'
-                  : effectiveTodayStatus === 'Late'
-                  ? 'Late'
-                  : 'Present'
+                ? effectiveTodayStatus === 'Absent'
+                  ? 'Absent'
+                  : effectiveTodayStatus === 'Half Day Leave' || effectiveTodayStatus === 'Half Day'
+                    ? 'Half Day Leave'
+                    : effectiveTodayStatus === 'Late'
+                      ? 'Late'
+                      : 'Present'
                 : 'Pending'}
             </span>
           </span>
@@ -251,51 +340,50 @@ export const AttendancePage: React.FC = () => {
             </div>
           ) : (
             myRegularizations.slice(0, 3).map((item) => (
-            <div
-              key={item.id}
-              className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex flex-col md:flex-row md:items-center justify-between gap-4"
-            >
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-extrabold text-[#172033] flex items-center gap-1">
-                    <Calendar className="w-3.5 h-3.5 text-[#3D78C5]" />
-                    Missed Date: {item.date}
-                  </span>
-                  <span className="text-xs text-[#667085] font-mono">({item.punchType})</span>
-                  <span className="text-[10px] font-bold px-2 py-0.2 rounded-md bg-[#EAF2FB] text-[#3D78C5]">
-                    {item.category}
-                  </span>
+              <div
+                key={item.id}
+                className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex flex-col md:flex-row md:items-center justify-between gap-4"
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-extrabold text-[#172033] flex items-center gap-1">
+                      <Calendar className="w-3.5 h-3.5 text-[#3D78C5]" />
+                      Missed Date: {item.date}
+                    </span>
+                    <span className="text-xs text-[#667085] font-mono">({item.punchType})</span>
+                    <span className="text-[10px] font-bold px-2 py-0.2 rounded-md bg-[#EAF2FB] text-[#3D78C5]">
+                      {item.category}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#667085] line-clamp-1">{item.reason}</p>
+                  <div className="flex items-center gap-3 text-[11px] text-[#667085] pt-1">
+                    <span>Requested: <strong className="font-mono text-[#172033]">{item.requestedCheckIn} - {item.requestedCheckOut}</strong></span>
+                    <span>•</span>
+                    <span>Applied: {item.appliedDate}</span>
+                  </div>
                 </div>
-                <p className="text-xs text-[#667085] line-clamp-1">{item.reason}</p>
-                <div className="flex items-center gap-3 text-[11px] text-[#667085] pt-1">
-                  <span>Requested: <strong className="font-mono text-[#172033]">{item.requestedCheckIn} - {item.requestedCheckOut}</strong></span>
-                  <span>•</span>
-                  <span>Applied: {item.appliedDate}</span>
-                </div>
-              </div>
 
-              <div className="flex items-center gap-2 flex-shrink-0">
-                <span
-                  className={`text-xs font-bold px-3 py-1 rounded-full flex items-center gap-1.5 ${
-                    item.status === 'Approved'
+                <div className="flex items-center gap-2 flex-shrink-0">
+                  <span
+                    className={`text-xs font-bold px-3 py-1 rounded-full flex items-center gap-1.5 ${item.status === 'Approved'
                       ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                       : item.status === 'Pending'
-                      ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                      : 'bg-red-50 text-red-600 border border-red-200'
-                  }`}
-                >
-                  {item.status === 'Approved' ? (
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                  ) : item.status === 'Pending' ? (
-                    <Clock className="w-3.5 h-3.5" />
-                  ) : (
-                    <AlertCircle className="w-3.5 h-3.5" />
-                  )}
-                  <span>{item.status === 'Pending' ? 'Pending Admin Approval' : item.status}</span>
-                </span>
+                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                        : 'bg-red-50 text-red-600 border border-red-200'
+                      }`}
+                  >
+                    {item.status === 'Approved' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    ) : item.status === 'Pending' ? (
+                      <Clock className="w-3.5 h-3.5" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5" />
+                    )}
+                    <span>{item.status === 'Pending' ? 'Pending Admin Approval' : item.status}</span>
+                  </span>
+                </div>
               </div>
-            </div>
-          )))}
+            )))}
         </div>
       </div>
 
@@ -303,7 +391,7 @@ export const AttendancePage: React.FC = () => {
       <RegularizationModal
         isOpen={isRegModalOpen}
         onClose={() => setIsRegModalOpen(false)}
-        defaultDate={todayIst}
+        defaultDate={todayCompanyIso}
       />
     </div>
   );

@@ -1,4 +1,5 @@
-import React, { useState, useRef } from 'react';
+import React, { useCallback, useEffect, useState, useRef } from 'react';
+import { ModalPortal, UserAvatar } from '../ui';
 import {
   Upload,
   Download,
@@ -54,16 +55,27 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
 
-  if (!isOpen) return null;
-
-  const resetAndClose = () => {
+  const resetAndClose = useCallback(() => {
     setParsedEmployees([]);
     setParseErrors([]);
     setImportSummary(null);
     setErrorMsg(null);
     setCsvText('');
     onClose();
-  };
+  }, [onClose]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isProcessing) {
+        resetAndClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, isProcessing, resetAndClose]);
+
+  if (!isOpen) return null;
 
   const downloadSampleTemplate = () => {
     const blob = new Blob([SAMPLE_CSV], { type: 'text/csv;charset=utf-8;' });
@@ -194,7 +206,7 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
         todayStatus: 'Absent',
         joiningDate: todayIst,
         geofenceEnabled: true,
-        assignedGeofence: 'Science & Industrial Resources (Chromepet, Tambaram • 2km)',
+        assignedGeofence: 'Office Geofence',
         avatarUrl: `https://ui-avatars.com/api/?name=${encodeURIComponent(fullName)}&background=${isManager ? '123B66' : '3D78C5'}&color=fff`,
       });
     });
@@ -251,10 +263,23 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in overflow-y-auto">
-      <div className="bg-white rounded-3xl p-6 sm:p-8 max-w-3xl w-full border border-[#E4EAF1] shadow-soft-2xl relative my-8 max-h-[90vh] overflow-y-auto">
+    <ModalPortal>
+    <div
+      className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in overflow-y-auto"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !isProcessing) resetAndClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Upload Employee & Manager Data"
+        className="bg-white rounded-3xl p-6 sm:p-8 max-w-3xl w-full border border-[#E4EAF1] shadow-soft-2xl relative my-8 max-h-[90vh] overflow-y-auto"
+      >
         <button
+          type="button"
           onClick={resetAndClose}
+          aria-label="Close bulk upload"
           className="absolute top-6 right-6 p-2 rounded-full bg-[#F8FAFC] text-[#667085] hover:bg-[#EAF2FB] transition-colors"
         >
           <X className="w-5 h-5" />
@@ -412,10 +437,11 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
               {parsedEmployees.map((emp) => (
                 <div key={emp.employeeId} className="p-3 flex items-center justify-between text-xs hover:bg-[#F8FAFC]">
                   <div className="flex items-center gap-3">
-                    <img
+                    <UserAvatar
+                      name={emp.fullName}
                       src={emp.avatarUrl}
-                      alt={emp.fullName}
-                      className="w-8 h-8 rounded-full object-cover border border-[#E4EAF1]"
+                      size="sm"
+                      className="border-[#E4EAF1]"
                     />
                     <div>
                       <div className="flex items-center gap-1.5">
@@ -478,6 +504,7 @@ export const BulkEmployeeUploadModal: React.FC<BulkEmployeeUploadModalProps> = (
         </div>
       </div>
     </div>
+    </ModalPortal>
   );
 };
 

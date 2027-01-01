@@ -41,6 +41,7 @@ import {
   SaasBillingTabs,
   SaasPortalTab,
 } from '../components/saas/SaasBillingTabs';
+import { LeaveGovernanceTab } from '../components/saas/LeaveGovernanceTab';
 import { dispatchSaasTab, getActiveSaasTab, SAAS_TAB_EVENT } from '../config/navigation';
 import {
   ActionMenu,
@@ -127,11 +128,17 @@ export const SuperAdminDashboardPage: React.FC = () => {
     try {
       const [data, reqData] = await Promise.all([
         listSaasCompaniesApi(),
-        listSaasStorageRequestsApi().catch(() => ({ success: true, requests: [] })),
+        listSaasStorageRequestsApi().catch((err: any) => {
+          console.warn('SaaS storage requests load failed:', err?.status || 'unknown');
+          return { success: false, requests: [], error: err?.message || 'Unable to load storage quota requests.' };
+        }),
       ]);
       const list = data.companies || [];
       setCompanies(list);
       setStorageRequests(reqData.requests || []);
+      if (!reqData.success && (reqData as any).error) {
+        setError((prev) => prev || (reqData as any).error);
+      }
       const resolvedEntries = await Promise.all(
         list.map(async (c) => [c.companyId, await resolveCompanyLogoDownloadUrl(c.branding?.logoPath)] as const)
       );
@@ -496,7 +503,9 @@ export const SuperAdminDashboardPage: React.FC = () => {
         </div>
       )}
 
-      {activeTab !== 'companies' && (
+      {activeTab === 'leave-governance' && <LeaveGovernanceTab />}
+
+      {activeTab !== 'companies' && activeTab !== 'leave-governance' && (
         <SaasBillingTabs
           activeTab={activeTab}
           companies={companies}

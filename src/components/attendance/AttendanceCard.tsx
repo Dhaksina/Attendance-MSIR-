@@ -3,6 +3,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
+  Coffee,
   Compass,
   Crosshair,
   ExternalLink,
@@ -16,8 +17,9 @@ import { useAttendance } from '../../context/AttendanceContext';
 import { useAuth } from '../../context/AuthContext';
 import { LocationMarkingModal } from './LocationMarkingModal';
 import { resolvePolicyForDate } from '../../utils/attendanceStatusEngine';
+import { resolveAttendanceCardStatus } from '../../utils/attendanceShiftHelpers';
 import { getCompanyDateString, IST_TIMEZONE } from '../../utils/dateUtils';
-import { StatusBadge, StatusTone } from '../ui';
+import { StatusBadge } from '../ui';
 
 export interface AttendanceCardProps {
   variant?: 'hero' | 'compact';
@@ -51,6 +53,7 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
 }) => {
   const { user } = useAuth();
   const {
+    attendanceHistory = [],
     isCheckedIn,
     isCheckedOut,
     checkInTime,
@@ -61,6 +64,20 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
     isTrackingLocation,
     locationError,
     attendanceCalendarPolicy,
+    activeV21Policy,
+    applicableShifts = [],
+    requiresExplicitShiftSelection,
+    hasNoValidShiftAssignment,
+    selectedShiftId,
+    setSelectedShiftId,
+    todayShiftRecords = [],
+    selectedShiftRecord,
+    activeBreakId,
+    todayBreaks = [],
+    totalBreakMinutes,
+    isBreakLoading,
+    startBreak,
+    endBreak,
     checkIn,
     checkOut,
   } = useAttendance();
@@ -77,12 +94,28 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
     [attendanceCalendarPolicy, todayIso]
   );
 
-  const shiftStartLabel = formatTime24To12(effectivePolicy.shiftStart);
-  const shiftEndLabel = formatTime24To12(effectivePolicy.shiftEnd);
-  const graceCutoffLabel = computeGraceCutoffTime(
-    effectivePolicy.shiftStart,
-    effectivePolicy.gracePeriodMinutes
+  const selectedShift = useMemo(
+    () =>
+      applicableShifts.find((s) => s.shiftId === selectedShiftId) ||
+      (applicableShifts.length === 1 ? applicableShifts[0] : null),
+    [applicableShifts, selectedShiftId]
   );
+
+  const activeShiftStart = selectedShift?.startTime || effectivePolicy.shiftStart;
+  const activeShiftEnd = selectedShift?.endTime || effectivePolicy.shiftEnd;
+  const activeShiftGrace = selectedShift?.gracePeriodMinutes ?? effectivePolicy.gracePeriodMinutes;
+
+  const shiftStartLabel = formatTime24To12(activeShiftStart);
+  const shiftEndLabel = formatTime24To12(activeShiftEnd);
+  const graceCutoffLabel = computeGraceCutoffTime(activeShiftStart, activeShiftGrace);
+
+  const breakMode = selectedShift?.breakPolicy?.mode;
+  const isBreakControlVisible = breakMode === 'punch_tracked';
+  const maxBreaksPerShift = selectedShift?.breakPolicy?.maxBreaksPerShift ?? null;
+  const maxBreaksReached =
+    !activeBreakId && maxBreaksPerShift !== null && todayBreaks.length >= maxBreaksPerShift;
+  const shiftSelectionMissing =
+    (requiresExplicitShiftSelection && !selectedShiftId) || hasNoValidShiftAssignment;
 
   // Strict tenant-aware location label: never hardcode MSIR/Chromepet/Tambaram
   const configuredLocationLabel =
@@ -92,19 +125,30 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
     user?.workLocation?.trim() ||
     'Assigned Work Location';
 
-  const currentStatusLabel = !isCheckedIn
-    ? 'Not Marked'
-    : isCheckedOut
-    ? 'Shift Completed'
-    : 'Checked In';
-  const currentStatusTone: StatusTone = !isCheckedIn
-    ? 'warning'
-    : isCheckedOut
-    ? 'success'
-    : 'info';
+  const todayRecord = useMemo(() => {
+    if (selectedShiftRecord) return selectedShiftRecord;
+    if (applicableShifts.length > 1) return undefined;
+    const empId = (user?.employeeId || '').trim().toLowerCase();
+    return attendanceHistory.find(
+      (r) =>
+        r.date === todayIso &&
+        r.recordKind !== 'multi_shift_rollup' &&
+        (!empId || r.employeeId?.trim().toLowerCase() === empId)
+    );
+  }, [selectedShiftRecord, applicableShifts.length, attendanceHistory, todayIso, user?.employeeId]);
+
+  const {
+    label: currentStatusLabel,
+    tone: currentStatusTone,
+    isBelowMinHoursAbsent: isZeroMinuteAbsent,
+  } = resolveAttendanceCardStatus({
+    isCheckedIn,
+    isCheckedOut,
+    todayRecordStatus: todayRecord?.status,
+  });
 
   const handlePrimaryPunch = async () => {
-    if (isTrackingLocation) return;
+    if (isTrackingLocation || isBreakLoading) return;
     setActionError(null);
     setActionSuccess(null);
     try {
@@ -117,6 +161,23 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
       }
     } catch (err: any) {
       setActionError(err?.message || 'Unable to record attendance.');
+    }
+  };
+
+  const handleBreakToggle = async () => {
+    if (isBreakLoading || isTrackingLocation || !isCheckedIn || isCheckedOut) return;
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      if (activeBreakId) {
+        await endBreak();
+        setActionSuccess('Break ended successfully.');
+      } else {
+        await startBreak();
+        setActionSuccess('Break started successfully.');
+      }
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to record break punch.');
     }
   };
 
@@ -144,6 +205,9 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
       employeeName={user?.name || 'Employee'}
       geofenceEnabled={user?.geofenceEnabled}
       fieldWorkAuthorized={user?.fieldWorkAuthorized}
+      assignedGeofence={user?.assignedGeofence}
+      workLocation={user?.workLocation}
+      geofencePolicy={activeV21Policy?.geofencePolicy || null}
     />
   );
 
@@ -169,9 +233,35 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
                   <StatusBadge label={currentStatusLabel} tone={currentStatusTone} />
                 </div>
                 <p className="text-[11px] text-[#5B6B7F] mt-0.5">
-                  Shift: <strong className="text-[#0F172A]">{shiftStartLabel} – {shiftEndLabel}</strong>
+                  Shift: <strong className="text-[#0F172A]">{selectedShift ? `${selectedShift.name} (` : ''}{shiftStartLabel} – {shiftEndLabel}{selectedShift ? ')' : ''}</strong>
                   <span className="hidden sm:inline"> · Grace cutoff {graceCutoffLabel}</span>
                 </p>
+                {applicableShifts.length > 1 && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-semibold text-[#475569]">Select Shift:</span>
+                    {applicableShifts.map((s) => {
+                      const rec = todayShiftRecords.find((r) => r.shiftId === s.shiftId);
+                      const isSel = selectedShiftId === s.shiftId;
+                      return (
+                        <button
+                          key={s.shiftId}
+                          type="button"
+                          onClick={() => {
+                            setActionError(null);
+                            setSelectedShiftId(s.shiftId);
+                          }}
+                          className={`px-2 py-1 rounded-md text-[11px] font-semibold border transition-colors ${isSel
+                            ? 'bg-[#0F2D52] text-white border-[#0F2D52]'
+                            : 'bg-[#F8FAFC] text-[#334155] border-[#CBD5E1] hover:bg-[#EFF6FF]'
+                            }`}
+                        >
+                          {s.name} ({s.startTime}–{s.endTime})
+                          {rec?.checkOut ? ' · Done' : rec?.checkIn ? ' · Active' : ''}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -216,7 +306,12 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
                   setLocationModalMode(!isCheckedIn ? 'check-in' : 'check-out');
                   setIsLocationModalOpen(true);
                 }}
-                disabled={isTrackingLocation}
+                disabled={
+                  isTrackingLocation ||
+                  isBreakLoading ||
+                  shiftSelectionMissing ||
+                  (isCheckedIn && Boolean(activeBreakId))
+                }
                 className="min-h-[44px] px-3 py-2 rounded-[8px] border border-[#CBD5E1] bg-white text-xs font-semibold text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A] inline-flex items-center gap-1.5 transition-colors disabled:opacity-60"
                 title="Pinpoint location on map before punching"
               >
@@ -229,7 +324,7 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
               <button
                 type="button"
                 onClick={() => void handlePrimaryPunch()}
-                disabled={isTrackingLocation}
+                disabled={isTrackingLocation || shiftSelectionMissing}
                 className="min-h-[44px] px-4 py-2 rounded-[8px] bg-[#0F2D52] hover:bg-[#163F73] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60 flex-1 sm:flex-none"
               >
                 {isTrackingLocation ? (
@@ -240,19 +335,62 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
                 <span>{isTrackingLocation ? 'Locating...' : 'Check In'}</span>
               </button>
             ) : !isCheckedOut ? (
-              <button
-                type="button"
-                onClick={() => void handlePrimaryPunch()}
-                disabled={isTrackingLocation}
-                className="min-h-[44px] px-4 py-2 rounded-[8px] bg-[#B45309] hover:bg-[#92400E] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60 flex-1 sm:flex-none"
-              >
-                {isTrackingLocation ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <LogOut className="w-4 h-4" />
+              <>
+                {isBreakControlVisible && (
+                  <button
+                    type="button"
+                    onClick={() => void handleBreakToggle()}
+                    disabled={isBreakLoading || isTrackingLocation || maxBreaksReached || shiftSelectionMissing}
+                    className={`min-h-[44px] px-3.5 py-2 rounded-[8px] border text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60 ${activeBreakId
+                      ? 'bg-[#FFFBEB] border-[#F59E0B] text-[#B45309] hover:bg-[#FEF3C7]'
+                      : 'bg-white border-[#CBD5E1] text-[#334155] hover:bg-[#F1F5F9]'
+                      }`}
+                    title={
+                      maxBreaksReached
+                        ? `Max breaks (${maxBreaksPerShift}) reached`
+                        : activeBreakId
+                          ? 'End active break'
+                          : 'Start break'
+                    }
+                  >
+                    {isBreakLoading ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Coffee className="w-4 h-4" />
+                    )}
+                    <span>
+                      {isBreakLoading
+                        ? 'Updating...'
+                        : activeBreakId
+                          ? 'End Break'
+                          : maxBreaksReached
+                            ? `Break Limit (${maxBreaksPerShift})`
+                            : totalBreakMinutes > 0
+                              ? `Start Break (${totalBreakMinutes}m)`
+                              : 'Start Break'}
+                    </span>
+                  </button>
                 )}
-                <span>{isTrackingLocation ? 'Locating...' : 'Check Out'}</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePrimaryPunch()}
+                  disabled={isTrackingLocation || isBreakLoading || Boolean(activeBreakId) || shiftSelectionMissing}
+                  title={activeBreakId ? 'End your active break before checking out' : 'Check out for today'}
+                  className="min-h-[44px] px-4 py-2 rounded-[8px] bg-[#B45309] hover:bg-[#92400E] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60 flex-1 sm:flex-none"
+                >
+                  {isTrackingLocation ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <LogOut className="w-4 h-4" />
+                  )}
+                  <span>{isTrackingLocation ? 'Locating...' : 'Check Out'}</span>
+                </button>
+              </>
+            ) : isZeroMinuteAbsent ? (
+              <span className="min-h-[38px] px-3.5 py-2 rounded-[8px] bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-xs font-semibold inline-flex items-center gap-1.5">
+                <AlertCircle className="w-4 h-4" />
+                <span>Absent (Below Min Hours)</span>
+              </span>
             ) : (
               <span className="min-h-[38px] px-3.5 py-2 rounded-[8px] bg-[#ECFDF5] border border-[#A7F3D0] text-[#047857] text-xs font-semibold inline-flex items-center gap-1.5">
                 <CheckCircle2 className="w-4 h-4" />
@@ -322,7 +460,13 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-white/15 text-white border border-white/15">
               <span
                 className={`w-2 h-2 rounded-full ${
-                  !isCheckedIn ? 'bg-amber-300' : isCheckedOut ? 'bg-emerald-300' : 'bg-sky-300'
+                  currentStatusTone === 'warning'
+                    ? 'bg-amber-300'
+                    : currentStatusTone === 'danger'
+                      ? 'bg-red-400'
+                      : currentStatusTone === 'success'
+                        ? 'bg-emerald-300'
+                        : 'bg-sky-300'
                 }`}
               />
               {currentStatusLabel}
@@ -337,15 +481,29 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
                 Geofence Active
               </span>
             )}
+            {isCheckedIn && !isCheckedOut && activeBreakId && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-400/20 text-amber-200 border border-amber-300/30">
+                <Coffee className="w-3.5 h-3.5 shrink-0" />
+                On Break{totalBreakMinutes > 0 ? ` · ${totalBreakMinutes}m` : ''}
+              </span>
+            )}
+            {isCheckedIn && !activeBreakId && totalBreakMinutes > 0 && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-white/10 text-white/90 border border-white/10">
+                <Coffee className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                Break: {totalBreakMinutes}m
+              </span>
+            )}
           </div>
 
           <div>
             <h2 className="text-lg sm:text-xl font-bold text-white tracking-tight">
               {!isCheckedIn
                 ? 'Ready to record today’s attendance'
-                : isCheckedOut
-                ? 'Today’s shift is complete'
-                : 'You are currently checked in'}
+                : isZeroMinuteAbsent
+                  ? 'Shift marked Absent (Below Min Hours)'
+                  : isCheckedOut
+                    ? 'Today’s shift is complete'
+                    : 'You are currently checked in'}
             </h2>
             <p className="text-xs sm:text-[13px] text-white/80 mt-1">
               Shift: <strong className="text-white">{shiftStartLabel} – {shiftEndLabel}</strong> · Grace cutoff{' '}
@@ -395,11 +553,17 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
+                      disabled={
+                        isTrackingLocation ||
+                        isBreakLoading ||
+                        shiftSelectionMissing ||
+                        (isCheckedIn && Boolean(activeBreakId))
+                      }
                       onClick={() => {
                         setLocationModalMode('check-in');
                         setIsLocationModalOpen(true);
                       }}
-                      className="min-h-[36px] px-2.5 py-1.5 rounded-[8px] bg-white/15 hover:bg-white/25 text-white font-semibold text-[11px] inline-flex items-center gap-1 border border-white/15"
+                      className="min-h-[36px] px-2.5 py-1.5 rounded-[8px] bg-white/15 hover:bg-white/25 text-white font-semibold text-[11px] inline-flex items-center gap-1 border border-white/15 disabled:opacity-60"
                     >
                       <Crosshair className="w-3.5 h-3.5" /> Pin
                     </button>
@@ -434,6 +598,64 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
                     Map <ExternalLink className="w-3 h-3" />
                   </a>
                 </div>
+              )}
+            </div>
+          )}
+
+          {applicableShifts.length > 1 && (
+            <div className="bg-white/10 rounded-[12px] p-3 border border-white/15 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-amber-200">
+                  Assigned Shifts Today — Select a Shift
+                </span>
+                {!selectedShiftId && (
+                  <span className="text-[11px] font-bold text-amber-300">Selection required</span>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {applicableShifts.map((s) => {
+                  const rec = todayShiftRecords.find((r) => r.shiftId === s.shiftId);
+                  const isSel = selectedShiftId === s.shiftId;
+                  return (
+                    <button
+                      key={s.shiftId}
+                      type="button"
+                      onClick={() => {
+                        setActionError(null);
+                        setSelectedShiftId(s.shiftId);
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${isSel
+                        ? 'bg-white text-[#0F2D52] border-white'
+                        : 'bg-white/10 text-white border-white/20 hover:bg-white/20'
+                        }`}
+                    >
+                      {s.name} ({s.startTime}–{s.endTime})
+                      {rec?.checkOut ? ' · Completed' : rec?.checkIn ? ' · Checked In' : ''}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {hasNoValidShiftAssignment && (
+            <div className="bg-red-500/20 border border-red-300/40 rounded-[10px] p-2.5 text-xs text-red-100">
+              No valid shift is currently assigned for today. Contact your Company Admin.
+            </div>
+          )}
+
+          {todayBreaks.length > 0 && (
+            <div className="bg-white/10 rounded-[10px] px-3 py-2 border border-white/15 text-[11px] text-white/90 flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-amber-200">Breaks:</span>
+              {todayBreaks.map((brk, idx) => (
+                <span key={brk.breakId || idx} className="px-2 py-0.5 rounded bg-white/10 font-mono">
+                  {brk.breakOutTime}–{brk.breakInTime || 'Active'} ({brk.durationMinutes ?? 0}m)
+                </span>
+              ))}
+              {typeof todayRecord?.deductedBreakMinutes === 'number' && todayRecord.deductedBreakMinutes > 0 && (
+                <span className="ml-auto font-semibold text-amber-200">
+                  Deducted: {todayRecord.deductedBreakMinutes}m
+                </span>
               )}
             </div>
           )}
@@ -485,7 +707,7 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
             <button
               type="button"
               onClick={() => void handlePrimaryPunch()}
-              disabled={isTrackingLocation}
+              disabled={isTrackingLocation || shiftSelectionMissing}
               className="min-h-[48px] px-5 py-3 rounded-[10px] bg-white hover:bg-[#F1F5F9] text-[#0F2D52] font-bold text-sm shadow-soft-md transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-70"
             >
               {isTrackingLocation ? (
@@ -496,19 +718,66 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
               <span>{isTrackingLocation ? 'Locating GPS...' : 'Check In'}</span>
             </button>
           ) : !isCheckedOut ? (
-            <button
-              type="button"
-              onClick={() => void handlePrimaryPunch()}
-              disabled={isTrackingLocation}
-              className="min-h-[48px] px-5 py-3 rounded-[10px] bg-amber-400 hover:bg-amber-300 text-[#0F172A] font-bold text-sm shadow-soft-md transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-70"
-            >
-              {isTrackingLocation ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <LogOut className="w-4 h-4" />
+            <>
+              {isBreakControlVisible && (
+                <button
+                  type="button"
+                  onClick={() => void handleBreakToggle()}
+                  disabled={isBreakLoading || isTrackingLocation || maxBreaksReached || shiftSelectionMissing}
+                  title={
+                    maxBreaksReached
+                      ? `Maximum breaks (${maxBreaksPerShift}) reached for this shift`
+                      : activeBreakId
+                        ? 'End active break'
+                        : 'Start break'
+                  }
+                  className={`min-h-[44px] px-4 py-2.5 rounded-[10px] font-semibold text-xs sm:text-sm shadow-soft-md transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-60 ${activeBreakId
+                    ? 'bg-[#FFFBEB] hover:bg-[#FEF3C7] text-[#B45309] border border-[#F59E0B]'
+                    : 'bg-white/15 hover:bg-white/25 text-white border border-white/20'
+                    }`}
+                >
+                  {isBreakLoading ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Coffee className="w-4 h-4" />
+                  )}
+                  <span>
+                    {isBreakLoading
+                      ? 'Updating...'
+                      : activeBreakId
+                        ? 'End Break'
+                        : maxBreaksReached
+                          ? `Break Limit (${maxBreaksPerShift})`
+                          : totalBreakMinutes > 0
+                            ? `Start Break (${totalBreakMinutes}m)`
+                            : 'Start Break'}
+                  </span>
+                </button>
               )}
-              <span>{isTrackingLocation ? 'Locating GPS...' : 'Check Out'}</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => void handlePrimaryPunch()}
+                disabled={isTrackingLocation || isBreakLoading || Boolean(activeBreakId) || shiftSelectionMissing}
+                title={
+                  activeBreakId
+                    ? 'End your active break before checking out'
+                    : 'Check out for today'
+                }
+                className="min-h-[48px] px-5 py-3 rounded-[10px] bg-amber-400 hover:bg-amber-300 text-[#0F172A] font-bold text-sm shadow-soft-md transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-60"
+              >
+                {isTrackingLocation ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <LogOut className="w-4 h-4" />
+                )}
+                <span>{isTrackingLocation ? 'Locating GPS...' : 'Check Out'}</span>
+              </button>
+            </>
+          ) : isZeroMinuteAbsent ? (
+            <div className="min-h-[48px] px-4 py-3 rounded-[10px] bg-red-500/20 border border-red-300/40 text-center flex items-center justify-center gap-2 text-sm font-semibold text-red-100">
+              <AlertCircle className="w-4 h-4 text-red-300" />
+              <span>Absent (Below Min Hours)</span>
+            </div>
           ) : (
             <div className="min-h-[48px] px-4 py-3 rounded-[10px] bg-white/15 border border-white/20 text-center flex items-center justify-center gap-2 text-sm font-semibold text-white">
               <CheckCircle2 className="w-4 h-4 text-emerald-300" />
@@ -524,7 +793,17 @@ export const AttendanceCard: React.FC<AttendanceCardProps> = ({
                 setLocationModalMode(!isCheckedIn ? 'check-in' : 'check-out');
                 setIsLocationModalOpen(true);
               }}
-              disabled={isTrackingLocation}
+              disabled={
+                isTrackingLocation ||
+                isBreakLoading ||
+                shiftSelectionMissing ||
+                (isCheckedIn && Boolean(activeBreakId))
+              }
+              title={
+                isCheckedIn && activeBreakId
+                  ? 'End your active break before checking out'
+                  : 'Pinpoint location on map before punching'
+              }
               className="min-h-[44px] px-4 py-2 rounded-[10px] bg-white/10 hover:bg-white/20 text-white text-xs font-semibold border border-white/15 inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60"
             >
               <MapPin className="w-3.5 h-3.5 text-amber-300" />

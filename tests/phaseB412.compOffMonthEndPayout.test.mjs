@@ -158,111 +158,138 @@ test(
         status: 'Active',
         authUid: revaAdminUser.uid,
       }),
-      // Older month (Oct 2026): 1 Available -> must NEVER leak into Nov 2026 payout
-      db.doc('companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_2026-10-04').set({
-        id: 'COMP_EARN_EMP41005_2026-10-04',
+    ]);
+    const istNow = new Date(Date.now() + 330 * 60 * 1000);
+    const curY = istNow.getUTCFullYear();
+    const curM0 = istNow.getUTCMonth();
+    const fmtMonth = (y, m0) => {
+      const dt = new Date(Date.UTC(y, m0, 1));
+      return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`;
+    };
+    const sundaysInMonth = (monthKey) => {
+      const [y, m] = monthKey.split('-').map(Number);
+      const res = [];
+      for (let d = 1; d <= 28; d++) {
+        const dt = new Date(Date.UTC(y, m - 1, d));
+        if (dt.getUTCDay() === 0) res.push(dt.toISOString().slice(0, 10));
+      }
+      return res;
+    };
+    const prevPrevMonthKey = fmtMonth(curY, curM0 - 2);
+    const completedMonthKey = fmtMonth(curY, curM0 - 1);
+    const currentMonthKey = fmtMonth(curY, curM0);
+    const futureMonthKey = fmtMonth(curY, curM0 + 1);
+    const octSun = sundaysInMonth(prevPrevMonthKey)[0];
+    const [novSun1, novSun2] = sundaysInMonth(completedMonthKey);
+    const decSun = sundaysInMonth(currentMonthKey)[0];
+    const novUsedDate = `${completedMonthKey}-20`;
+
+    await Promise.all([
+      // Older month (prevPrevMonthKey): 1 Available -> must NEVER leak into completedMonthKey payout
+      db.doc(`companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_${octSun}`).set({
+        id: `COMP_EARN_EMP41005_${octSun}`,
         companyId: 'MSIR',
         employeeId: 'EMP41005',
         employeeName: 'Sangeetha',
-        earnedDate: '2026-10-04',
+        earnedDate: octSun,
         status: 'Available',
       }),
-      // Completed month (Nov 2026): 1 Available + 1 Used
-      db.doc('companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_2026-11-08').set({
-        id: 'COMP_EARN_EMP41005_2026-11-08',
+      // Completed month (completedMonthKey): 1 Available + 1 Used
+      db.doc(`companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_${novSun1}`).set({
+        id: `COMP_EARN_EMP41005_${novSun1}`,
         companyId: 'MSIR',
         employeeId: 'EMP41005',
         employeeName: 'Sangeetha',
-        earnedDate: '2026-11-08',
+        earnedDate: novSun1,
         status: 'Available',
       }),
-      db.doc('companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_2026-11-15').set({
-        id: 'COMP_EARN_EMP41005_2026-11-15',
+      db.doc(`companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_${novSun2}`).set({
+        id: `COMP_EARN_EMP41005_${novSun2}`,
         companyId: 'MSIR',
         employeeId: 'EMP41005',
         employeeName: 'Sangeetha',
-        earnedDate: '2026-11-15',
+        earnedDate: novSun2,
         usedLeaveRequestId: 'LR_NOV_USED',
-        usedDate: '2026-11-20',
+        usedDate: novUsedDate,
         status: 'Used',
       }),
-      // Current month (Dec 2026): 1 Available -> must NOT be settled during Dec 2026
-      db.doc('companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_2026-12-06').set({
-        id: 'COMP_EARN_EMP41005_2026-12-06',
+      // Current month (currentMonthKey): 1 Available -> must NOT be settled during currentMonthKey
+      db.doc(`companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_${decSun}`).set({
+        id: `COMP_EARN_EMP41005_${decSun}`,
         companyId: 'MSIR',
         employeeId: 'EMP41005',
         employeeName: 'Sangeetha',
-        earnedDate: '2026-12-06',
+        earnedDate: decSun,
         status: 'Available',
       }),
     ]);
 
-    // 1. Current-month (2026-12) payout must be REJECTED (400)
+    // 1. Current-month payout must be REJECTED (400)
     const curMonthRes = await callApi(compOffHandler, {
       token: adminUser.idToken,
-      body: { action: 'generate_payout', employeeId: 'EMP41005', monthKey: '2026-12' },
+      body: { action: 'generate_payout', employeeId: 'EMP41005', monthKey: currentMonthKey },
     });
     assert.equal(curMonthRes.statusCode, 400);
-    assert.ok(String(curMonthRes.body.error).includes('2027-01-01'));
+    assert.ok(String(curMonthRes.body.error).includes(`${futureMonthKey}-01`));
 
-    // 2. Future-month (2027-01) payout must be REJECTED (400)
+    // 2. Future-month payout must be REJECTED (400)
     const futureMonthRes = await callApi(compOffHandler, {
       token: adminUser.idToken,
-      body: { action: 'generate_payout', employeeId: 'EMP41005', monthKey: '2027-01' },
+      body: { action: 'generate_payout', employeeId: 'EMP41005', monthKey: futureMonthKey },
     });
     assert.equal(futureMonthRes.statusCode, 400);
 
-    // 3. Role & tenant isolation checks on completed month (2026-11)
+    // 3. Role & tenant isolation checks on completed month
     const mgrAttempt = await callApi(compOffHandler, {
       token: mgrUser.idToken,
-      body: { action: 'generate_payout', employeeId: 'EMP41005', monthKey: '2026-11' },
+      body: { action: 'generate_payout', employeeId: 'EMP41005', monthKey: completedMonthKey },
     });
     assert.equal(mgrAttempt.statusCode, 403);
 
     const crossTenant = await callApi(compOffHandler, {
       token: revaAdminUser.idToken,
-      body: { action: 'generate_payout', companyId: 'MSIR', employeeId: 'EMP41005', monthKey: '2026-11' },
+      body: { action: 'generate_payout', companyId: 'MSIR', employeeId: 'EMP41005', monthKey: completedMonthKey },
     });
     assert.equal(crossTenant.statusCode, 403);
 
-    // 4. Previous completed month (2026-11) payout succeeds for Available Nov 08 credit only (Nov 15 Used excluded)
+    // 4. Previous completed month payout succeeds for Available novSun1 credit only (novSun2 Used excluded)
     const novPayout = await callApi(compOffHandler, {
       token: adminUser.idToken,
-      body: { action: 'generate_payout', employeeId: 'EMP41005', monthKey: '2026-11' },
+      body: { action: 'generate_payout', employeeId: 'EMP41005', monthKey: completedMonthKey },
     });
     assert.equal(novPayout.statusCode, 200);
-    assert.equal(novPayout.body.payout.id, 'COMP_PAY_2026-11_EMP41005');
+    assert.equal(novPayout.body.payout.id, `COMP_PAY_${completedMonthKey}_EMP41005`);
     assert.equal(novPayout.body.payout.totalPayoutPaise, 100000);
     assert.equal(novPayout.body.payout.creditsPaidCount, 1);
-    assert.deepEqual(novPayout.body.payout.creditIds, ['COMP_EARN_EMP41005_2026-11-08']);
-    // Confirm October 2026 credit was NOT swept into November 2026 payout
-    const octAfterNovPayout = await db.doc('companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_2026-10-04').get();
+    assert.deepEqual(novPayout.body.payout.creditIds, [`COMP_EARN_EMP41005_${novSun1}`]);
+    // Confirm older-month credit was NOT swept into completedMonthKey payout
+    const octAfterNovPayout = await db.doc(`companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_${octSun}`).get();
     assert.equal(octAfterNovPayout.data().status, 'Available');
 
     // Duplicate payout is blocked (409)
     const dupNov = await callApi(compOffHandler, {
       token: adminUser.idToken,
-      body: { action: 'generate_payout', employeeId: 'EMP41005', monthKey: '2026-11' },
+      body: { action: 'generate_payout', employeeId: 'EMP41005', monthKey: completedMonthKey },
     });
     assert.equal(dupNov.statusCode, 409);
 
-    // 5. Reverse payout: restores Nov 08 to Available, preserves Nov 15 Used, marks payout Reversed, logs audit
+    // 5. Reverse payout: restores novSun1 to Available, preserves novSun2 Used, marks payout Reversed, logs audit
     const revRes = await callApi(compOffHandler, {
       token: adminUser.idToken,
       body: {
         action: 'reverse_payout',
-        payoutId: 'COMP_PAY_2026-11_EMP41005',
+        payoutId: `COMP_PAY_${completedMonthKey}_EMP41005`,
         reason: 'Premature test payout reversal verification',
       },
     });
     assert.equal(revRes.statusCode, 200);
     assert.equal(revRes.body.payout.status, 'Reversed');
-    assert.deepEqual(revRes.body.restoredCreditIds, ['COMP_EARN_EMP41005_2026-11-08']);
+    assert.deepEqual(revRes.body.restoredCreditIds, [`COMP_EARN_EMP41005_${novSun1}`]);
 
     const [restoredNov08, preservedNov15, reversedPayoutSnap, reversalAuditSnap] = await Promise.all([
-      db.doc('companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_2026-11-08').get(),
-      db.doc('companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_2026-11-15').get(),
-      db.doc('companies/MSIR/comp_off_payouts/COMP_PAY_2026-11_EMP41005').get(),
+      db.doc(`companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_${novSun1}`).get(),
+      db.doc(`companies/MSIR/comp_off_ledger/COMP_EARN_EMP41005_${novSun2}`).get(),
+      db.doc(`companies/MSIR/comp_off_payouts/COMP_PAY_${completedMonthKey}_EMP41005`).get(),
       db.collection('companies/MSIR/audit_logs').where('action', '==', 'COMP_OFF_PAYOUT_REVERSED').get(),
     ]);
     assert.equal(restoredNov08.data().status, 'Available');
@@ -276,7 +303,7 @@ test(
       token: adminUser.idToken,
       body: {
         action: 'reverse_payout',
-        payoutId: 'COMP_PAY_2026-11_EMP41005',
+        payoutId: `COMP_PAY_${completedMonthKey}_EMP41005`,
         reason: 'Duplicate reversal attempt',
       },
     });
@@ -285,7 +312,7 @@ test(
     // 7. Reversed credit becomes eligible again and can be re-settled once without duplicate payment
     const reSettleRes = await callApi(compOffHandler, {
       token: adminUser.idToken,
-      body: { action: 'generate_payout', employeeId: 'EMP41005', monthKey: '2026-11' },
+      body: { action: 'generate_payout', employeeId: 'EMP41005', monthKey: completedMonthKey },
     });
     assert.equal(reSettleRes.statusCode, 200);
     assert.equal(reSettleRes.body.payout.totalPayoutPaise, 100000);

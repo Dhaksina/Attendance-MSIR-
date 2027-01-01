@@ -110,6 +110,13 @@ async function requireCompanyAdminForBilling(req: VercelRequest): Promise<{
   if (!compSnap.exists || !empSnap.exists) {
     throw Object.assign(new Error('Company or Admin profile not found.'), { statusCode: 403 });
   }
+  const compData = compSnap.data() || {};
+  if (compData.status === 'Suspended' && compData.suspensionReason !== 'billing_nonpayment') {
+    throw Object.assign(
+      new Error('Company account is administratively suspended. Contact platform support.'),
+      { statusCode: 403 }
+    );
+  }
   const empData = empSnap.data() || {};
   if (empData.status === 'Inactive' || empData.authUid !== decoded.uid) {
     throw Object.assign(new Error('Account is inactive or credential mismatch.'), { statusCode: 403 });

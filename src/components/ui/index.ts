@@ -14,5 +14,7 @@ export { ActionMenu } from './ActionMenu';
 export type { ActionMenuProps, ActionMenuItem } from './ActionMenu';
 export { ModalShell } from './ModalShell';
 export type { ModalShellProps } from './ModalShell';
+export { ModalPortal } from './ModalPortal';
+export type { ModalPortalProps } from './ModalPortal';
 export { SlideOverDrawer } from './SlideOverDrawer';
 export type { SlideOverDrawerProps } from './SlideOverDrawer';

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo } from 'react';
 import {
   Users,
   Plus,
@@ -16,6 +16,7 @@ import {
   Mail,
   Phone,
   Calendar,
+  CalendarClock,
   CheckCircle2,
   Trash2,
   AlertTriangle,
@@ -42,7 +43,8 @@ import { EmployeeDirectoryItem } from '../types';
 import { EmployeeLocationModal } from '../components/attendance/EmployeeLocationModal';
 import { EmployeeMonthlyCalendarView } from '../components/attendance/EmployeeMonthlyCalendarView';
 import { BulkEmployeeUploadModal } from '../components/common/BulkEmployeeUploadModal';
-import { verifyGeofence, OFFICE_GEOFENCE } from '../utils/geofence';
+import { ShiftAssignmentsModal } from '../components/employees/ShiftAssignmentsModal';
+import { previewTenantGeofence } from '../utils/geofence';
 import { isEmployeeAssignedToManager } from '../utils/managerScope';
 import { getEmployeeGrossSalaryPaise } from '../utils/compOffHelpers';
 import { fromPaise, tryParseExactInputPaise } from '../utils/moneyEngine';
@@ -51,9 +53,10 @@ import {
   ALL_CALIBRATION_DEPARTMENT_NAMES,
   getRolesForDepartment,
 } from '../data/calibrationRoles';
-import { PageHeader, StatCard, StateBanner } from '../components/ui';
+import { ModalPortal, PageHeader, StatCard, StateBanner, UserAvatar } from '../components/ui';
 
 export const EmployeeManagementPage: React.FC = () => {
+  const [shiftAssignEmployee, setShiftAssignEmployee] = useState<EmployeeDirectoryItem | null>(null);
   const {
     employees,
     addEmployee,
@@ -65,6 +68,7 @@ export const EmployeeManagementPage: React.FC = () => {
     importEmployees,
     clearAllData,
     addNotification,
+    activeV21Policy,
   } = useAttendance();
 
   const [searchTerm, setSearchTerm] = useState('');
@@ -74,6 +78,15 @@ export const EmployeeManagementPage: React.FC = () => {
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
   const [viewEmployee, setViewEmployee] = useState<EmployeeDirectoryItem | null>(null);
+
+  useEffect(() => {
+    if (!viewEmployee) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setViewEmployee(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [viewEmployee]);
   const [selectedLocationEmployee, setSelectedLocationEmployee] = useState<EmployeeDirectoryItem | null>(null);
 
   // Multi-select for bulk Geofence actions
@@ -796,14 +809,57 @@ export const EmployeeManagementPage: React.FC = () => {
       <div className="bg-white rounded-3xl border border-[#E4EAF1] shadow-soft-xs overflow-hidden">
         {/* Mobile Card View */}
         <div className="grid grid-cols-1 gap-3 p-4 md:hidden">
+          {filteredEmployees.length > 0 && (
+            <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs">
+              <label className="inline-flex items-center gap-2 font-bold text-[#172033] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={
+                    filteredEmployees.length > 0 &&
+                    selectedEmployeeIds.length === filteredEmployees.length
+                  }
+                  onChange={handleSelectAll}
+                  className="w-4 h-4 rounded text-[#123B66] focus:ring-[#123B66] cursor-pointer"
+                />
+                <span>Select All ({filteredEmployees.length})</span>
+              </label>
+              {selectedEmployeeIds.length > 0 && (
+                <span className="font-mono font-bold text-[#3D78C5]">
+                  {selectedEmployeeIds.length} selected
+                </span>
+              )}
+            </div>
+          )}
           {filteredEmployees.length === 0 ? (
             <div className="py-10 text-center text-[#667085] text-sm">
               No employees matching the current filters.
             </div>
           ) : (
             filteredEmployees.map((emp) => {
+              const hasEmpCoords =
+                typeof emp.todayCoordinates?.lat === 'number' &&
+                typeof emp.todayCoordinates?.lng === 'number';
+              const lat = hasEmpCoords ? emp.todayCoordinates!.lat : null;
+              const lng = hasEmpCoords ? emp.todayCoordinates!.lng : null;
+              const geo =
+                lat !== null && lng !== null
+                  ? previewTenantGeofence({
+                      lat,
+                      lng,
+                      geofencePolicy: activeV21Policy?.geofencePolicy || null,
+                    })
+                  : null;
               const isInactive = emp.status === 'Inactive';
+              const isGeofenceMandatory = emp.geofenceEnabled !== false;
               const isSelected = selectedEmployeeIds.includes(emp.id);
+              const managerLabel = emp.isManager
+                ? `Manager (${employees.filter((e) => isEmployeeAssignedToManager(e, emp.employeeId)).length} reports)`
+                : emp.manager ||
+                  (emp.managerEmployeeId
+                    ? employees.find((m) => m.employeeId === emp.managerEmployeeId)?.fullName ||
+                      emp.managerEmployeeId
+                    : 'Unassigned');
+
               return (
                 <div
                   key={`mobile-${emp.id}`}
@@ -827,10 +883,11 @@ export const EmployeeManagementPage: React.FC = () => {
                           className="w-4 h-4 rounded text-[#123B66] focus:ring-[#123B66] cursor-pointer"
                         />
                       </div>
-                      <img
+                      <UserAvatar
+                        name={emp.fullName}
                         src={emp.avatarUrl}
-                        alt={emp.fullName}
-                        className={`w-10 h-10 rounded-xl object-cover border shrink-0 ${
+                        size="md"
+                        className={`rounded-xl ${
                           isInactive ? 'border-red-300 grayscale' : 'border-[#E4EAF1]'
                         }`}
                       />
@@ -840,6 +897,9 @@ export const EmployeeManagementPage: React.FC = () => {
                           {emp.employeeId} • {emp.designation}
                         </p>
                         <p className="text-[11px] text-[#667085] truncate">{emp.department}</p>
+                        <p className="text-[11px] text-[#475569] truncate mt-0.5">
+                          Mgr: <span className="font-semibold">{managerLabel}</span>
+                        </p>
                       </div>
                     </div>
 
@@ -856,6 +916,67 @@ export const EmployeeManagementPage: React.FC = () => {
                     </span>
                   </div>
 
+                  {/* Mobile Geofence Policy & Live Punch GPS Strip */}
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E4EAF1]/70 text-xs"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={`text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-md border inline-flex items-center gap-1 ${
+                          isGeofenceMandatory
+                            ? 'bg-blue-50 text-[#123B66] border-blue-200'
+                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                        }`}
+                      >
+                        {isGeofenceMandatory ? (
+                          <ShieldCheck className="w-3 h-3 text-[#3D78C5]" />
+                        ) : (
+                          <Compass className="w-3 h-3 text-amber-600" />
+                        )}
+                        <span>{isGeofenceMandatory ? 'Geofence: Required' : 'Geofence: Exempted'}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => toggleEmployeeGeofence(emp.id)}
+                        className="text-[11px] text-[#667085] hover:text-[#123B66] underline font-medium"
+                      >
+                        {isGeofenceMandatory ? 'Exempt' : 'Enforce'}
+                      </button>
+                    </div>
+
+                    {emp.todayLocation ? (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedLocationEmployee(emp)}
+                        className={`inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-lg transition-colors border ${
+                          !isGeofenceMandatory || !geo?.hasConfiguredOfficeCoords
+                            ? 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                            : geo.isWithin
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                            : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                        }`}
+                      >
+                        {!geo || geo.isWithin ? (
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        ) : (
+                          <ShieldAlert className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        )}
+                        <span>
+                          {!geo || !geo.hasConfiguredOfficeCoords
+                            ? 'GPS Captured'
+                            : geo.isWithin
+                            ? `Within Geofence${geo.distance !== null ? ` (${geo.distance}m)` : ''}`
+                            : `Outside Geofence${geo.distance !== null ? ` (${geo.distance}m)` : ''}`}
+                        </span>
+                      </button>
+                    ) : (
+                      <span className="text-[#667085] text-[11px]">
+                        {emp.todayCheckIn ? 'Office HQ (Verified)' : 'No Punch Recorded'}
+                      </span>
+                    )}
+                  </div>
+
                   <div
                     onClick={(e) => e.stopPropagation()}
                     className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-[#E4EAF1]"
@@ -869,7 +990,7 @@ export const EmployeeManagementPage: React.FC = () => {
                       <span>Attendance &amp; Leave</span>
                     </button>
 
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => {
@@ -880,6 +1001,23 @@ export const EmployeeManagementPage: React.FC = () => {
                         title="Quick profile modal"
                       >
                         <Eye className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isResettingPasswordFor === emp.employeeId}
+                        onClick={() => void handleResetTempPassword(emp)}
+                        className="p-1.5 rounded-lg text-[#667085] hover:text-amber-700 hover:bg-amber-50 border border-[#E4EAF1] transition-colors disabled:opacity-40"
+                        title={`Reset one-time temporary password for ${emp.fullName}`}
+                      >
+                        <KeyRound className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShiftAssignEmployee(emp)}
+                        className="p-1.5 rounded-lg text-[#667085] hover:text-[#123B66] hover:bg-white border border-[#E4EAF1] transition-colors"
+                        title="Manage shift assignments"
+                      >
+                        <CalendarClock className="w-4 h-4" />
                       </button>
                       <button
                         type="button"
@@ -899,6 +1037,23 @@ export const EmployeeManagementPage: React.FC = () => {
                         }`}
                       >
                         {isInactive ? 'Activate' : 'Deactivate'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeactivateError(null);
+                          setDeleteTarget(emp);
+                          setRelieveDate(
+                            emp.relievingDate ||
+                              new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+                          );
+                          setRelieveReason('Resignation (Notice Period Served)');
+                          setRelieveNotes('');
+                        }}
+                        className="p-1.5 rounded-lg text-rose-500 hover:text-rose-700 hover:bg-rose-50 border border-[#E4EAF1] transition-colors"
+                        title="Relieve / mark exit date"
+                      >
+                        <UserX className="w-4 h-4" />
                       </button>
                     </div>
                   </div>
@@ -941,9 +1096,19 @@ export const EmployeeManagementPage: React.FC = () => {
                 </tr>
               ) : (
                 filteredEmployees.map((emp) => {
-                  const lat = emp.todayCoordinates?.lat || OFFICE_GEOFENCE.latitude;
-                  const lng = emp.todayCoordinates?.lng || OFFICE_GEOFENCE.longitude;
-                  const geo = verifyGeofence(lat, lng);
+                  const hasEmpCoords =
+                    typeof emp.todayCoordinates?.lat === 'number' &&
+                    typeof emp.todayCoordinates?.lng === 'number';
+                  const lat = hasEmpCoords ? emp.todayCoordinates!.lat : null;
+                  const lng = hasEmpCoords ? emp.todayCoordinates!.lng : null;
+                  const geo =
+                    lat !== null && lng !== null
+                      ? previewTenantGeofence({
+                          lat,
+                          lng,
+                          geofencePolicy: activeV21Policy?.geofencePolicy || null,
+                        })
+                      : null;
                   const isInactive = emp.status === 'Inactive';
                   const isGeofenceMandatory = emp.geofenceEnabled !== false;
                   const isSelected = selectedEmployeeIds.includes(emp.id);
@@ -982,10 +1147,11 @@ export const EmployeeManagementPage: React.FC = () => {
                       {/* Employee Name, Email, Phone */}
                       <td className="py-4 px-6">
                         <div className="flex items-center gap-3">
-                          <img
+                          <UserAvatar
+                            name={emp.fullName}
                             src={emp.avatarUrl}
-                            alt={emp.fullName}
-                            className={`w-9 h-9 rounded-xl object-cover border ${
+                            size="sm"
+                            className={`w-9 h-9 rounded-xl ${
                               isInactive ? 'border-red-300 grayscale' : 'border-[#E4EAF1]'
                             }`}
                           />
@@ -1036,7 +1202,16 @@ export const EmployeeManagementPage: React.FC = () => {
                         ) : (
                           <div className="flex items-center gap-1.5 text-xs text-[#172033] font-medium bg-[#F8FAFC] border border-[#E4EAF1] px-2.5 py-1 rounded-xl w-fit">
                             <Briefcase className="w-3.5 h-3.5 text-[#3D78C5]" />
-                            <span>{emp.manager || 'Not Assigned'}</span>
+                            <span>
+                              {emp.manager ||
+                                (emp.managerEmployeeId
+                                  ? employees.find(
+                                      (m) =>
+                                        m.employeeId.toLowerCase() ===
+                                        emp.managerEmployeeId!.toLowerCase()
+                                    )?.fullName || emp.managerEmployeeId
+                                  : 'Not Assigned')}
+                            </span>
                           </div>
                         )}
                       </td>
@@ -1129,22 +1304,34 @@ export const EmployeeManagementPage: React.FC = () => {
                                 setSelectedLocationEmployee(emp);
                               }}
                               className={`flex items-center gap-1.5 text-xs font-semibold px-2 py-0.5 rounded-lg transition-colors border max-w-[210px] text-left ${
-                                !isGeofenceMandatory
+                                !isGeofenceMandatory || !geo?.hasConfiguredOfficeCoords
                                   ? 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                                   : geo.isWithin
                                   ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
                                   : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
                               }`}
-                              title={`Click to inspect coordinates (${lat}° N, ${lng}° E) on map`}
+                              title={
+                                lat !== null && lng !== null
+                                  ? `Click to inspect coordinates (${lat}° N, ${lng}° E) on map`
+                                  : 'Click to inspect punch location'
+                              }
                             >
-                              {geo.isWithin ? (
+                              {!geo || geo.isWithin ? (
                                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0" />
                               ) : (
                                 <ShieldAlert className="w-3.5 h-3.5 text-amber-600 flex-shrink-0" />
                               )}
                               <div className="truncate">
-                                <span>{geo.isWithin ? 'Within Geofence' : 'Outside Geofence'}</span>
-                                <span className="text-[10px] text-slate-500 ml-1">({geo.distance}m)</span>
+                                {!geo || !geo.hasConfiguredOfficeCoords ? (
+                                  <span>GPS Captured</span>
+                                ) : (
+                                  <>
+                                    <span>{geo.isWithin ? 'Within Geofence' : 'Outside Geofence'}</span>
+                                    {geo.distance !== null && (
+                                      <span className="text-[10px] text-slate-500 ml-1">({geo.distance}m)</span>
+                                    )}
+                                  </>
+                                )}
                               </div>
                             </button>
                           ) : (
@@ -1193,6 +1380,14 @@ export const EmployeeManagementPage: React.FC = () => {
                           </button>
 
                           <button
+                            type="button"
+                            onClick={() => setShiftAssignEmployee(emp)}
+                            className="p-1.5 rounded-lg text-[#667085] hover:text-[#123B66] hover:bg-[#F1F5F9] transition-colors"
+                            title="Manage shift assignments"
+                          >
+                            <CalendarClock className="w-4 h-4" />
+                          </button>
+                          <button
                             onClick={() => openEditModal(emp)}
                             className="p-1.5 rounded-lg text-[#667085] hover:text-[#123B66] hover:bg-[#F1F5F9] transition-colors"
                             title="Edit employee details, manager, and geofence"
@@ -1229,7 +1424,8 @@ export const EmployeeManagementPage: React.FC = () => {
 
       {/* 2. Employee Creation Modal with Geofence Selection (Requirement 2, 3, 4) */}
       {isAddModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-3xl p-6 sm:p-8 max-w-xl w-full border border-[#E4EAF1] shadow-soft-xl relative max-h-[92vh] overflow-y-auto">
             <button
               onClick={() => setIsAddModalOpen(false)}
@@ -1569,10 +1765,11 @@ export const EmployeeManagementPage: React.FC = () => {
                                   onChange={() => toggleSubordinate(emp.employeeId)}
                                   className="w-4 h-4 rounded text-[#123B66] border-[#E4EAF1] focus:ring-[#3D78C5] cursor-pointer"
                                 />
-                                <img
+                                <UserAvatar
+                                  name={emp.fullName}
                                   src={emp.avatarUrl}
-                                  alt={emp.fullName}
-                                  className="w-7 h-7 rounded-full object-cover border border-slate-200"
+                                  size="xs"
+                                  className="border-slate-200"
                                 />
                                 <div className="flex-1 min-w-0">
                                   <div className="flex items-center gap-2">
@@ -1723,11 +1920,13 @@ export const EmployeeManagementPage: React.FC = () => {
             </form>
           </div>
         </div>
+        </ModalPortal>
       )}
 
       {/* Edit Employee & Reporting Manager & Geofence Modal */}
       {editTarget && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-3xl p-6 sm:p-8 max-w-xl w-full border border-[#E4EAF1] shadow-soft-xl relative max-h-[92vh] overflow-y-auto">
             <button
               onClick={() => setEditTarget(null)}
@@ -2026,10 +2225,11 @@ export const EmployeeManagementPage: React.FC = () => {
                                   onChange={() => toggleEditSubordinate(emp.employeeId)}
                                   className="w-4 h-4 rounded text-[#123B66] border-[#E4EAF1] focus:ring-[#3D78C5] cursor-pointer"
                                 />
-                                <img
+                                <UserAvatar
+                                  name={emp.fullName}
                                   src={emp.avatarUrl}
-                                  alt={emp.fullName}
-                                  className="w-7 h-7 rounded-full object-cover border border-slate-200"
+                                  size="xs"
+                                  className="border-slate-200"
                                 />
                                 <div className="flex-1 min-w-0">
                                   <div className="flex items-center gap-2">
@@ -2184,24 +2384,39 @@ export const EmployeeManagementPage: React.FC = () => {
             </form>
           </div>
         </div>
+        </ModalPortal>
       )}
 
       {/* View Employee Detail Modal */}
       {viewEmployee && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
-          <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-md w-full border border-[#E4EAF1] shadow-soft-xl relative">
+        <ModalPortal>
+        <div
+          className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setViewEmployee(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Employee Details — ${viewEmployee.fullName}`}
+            className="bg-white rounded-3xl p-6 sm:p-7 max-w-md w-full border border-[#E4EAF1] shadow-soft-xl relative"
+          >
             <button
+              type="button"
               onClick={() => setViewEmployee(null)}
+              aria-label="Close employee profile"
               className="absolute top-5 right-5 p-1.5 rounded-full bg-[#F8FAFC] text-[#667085] hover:bg-[#EAF2FB] transition-colors"
             >
               <X className="w-5 h-5" />
             </button>
 
             <div className="flex items-center gap-4 pb-4 border-b border-[#E4EAF1]">
-              <img
+              <UserAvatar
+                name={viewEmployee.fullName}
                 src={viewEmployee.avatarUrl}
-                alt={viewEmployee.fullName}
-                className="w-14 h-14 rounded-2xl object-cover border border-[#E4EAF1]"
+                size="xl"
+                className="rounded-2xl border-[#E4EAF1]"
               />
               <div>
                 <h4 className="font-bold text-lg text-[#172033]">{viewEmployee.fullName}</h4>
@@ -2334,11 +2549,17 @@ export const EmployeeManagementPage: React.FC = () => {
             </div>
           </div>
         </div>
+        </ModalPortal>
       )}
 
       {/* Deactivate / Relieve Employee Modal */}
+      <ShiftAssignmentsModal
+        employee={shiftAssignEmployee}
+        onClose={() => setShiftAssignEmployee(null)}
+      />
       {deleteTarget && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
           <form
             onSubmit={handleConfirmDelete}
             className="bg-white rounded-3xl p-6 sm:p-8 max-w-lg w-full border border-rose-100 shadow-soft-xl relative max-h-[92vh] overflow-y-auto"
@@ -2369,10 +2590,11 @@ export const EmployeeManagementPage: React.FC = () => {
             </div>
 
             <div className="mt-5 p-4 rounded-2xl bg-rose-50/40 border border-rose-100 flex items-center gap-3.5">
-              <img
+              <UserAvatar
+                name={deleteTarget.fullName}
                 src={deleteTarget.avatarUrl}
-                alt={deleteTarget.fullName}
-                className="w-12 h-12 rounded-xl object-cover border border-[#E4EAF1]"
+                size="lg"
+                className="rounded-xl border-[#E4EAF1]"
               />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center justify-between gap-2">
@@ -2471,6 +2693,7 @@ export const EmployeeManagementPage: React.FC = () => {
             </div>
           </form>
         </div>
+        </ModalPortal>
       )}
 
       {/* Employee Location Map Viewer Modal */}
@@ -2502,6 +2725,7 @@ export const EmployeeManagementPage: React.FC = () => {
 
       {/* One-Time Temporary Password Modal (Displayed once only; never saved in Firestore or logs) */}
       {tempPasswordModal && (
+        <ModalPortal>
         <div className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-md w-full border border-[#E4EAF1] shadow-soft-xl relative space-y-4">
             <button
@@ -2593,6 +2817,7 @@ export const EmployeeManagementPage: React.FC = () => {
             </div>
           </div>
         </div>
+        </ModalPortal>
       )}
     </div>
   );

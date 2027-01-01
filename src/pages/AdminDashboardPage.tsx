@@ -42,6 +42,7 @@ import { dispatchSettingsTab } from '../config/navigation';
 import { useAuth } from '../context/AuthContext';
 import { dbService } from '../services/dbService';
 import { getRollingStartDate, mergeQueryBucketsById } from '../utils/queryHelpers';
+import { isSelfApprovalRequest } from '../utils/selfApproval';
 import type { DailyAttendanceRecord } from '../types';
 
 interface AdminDashboardPageProps {
@@ -56,6 +57,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
     regularizationRequests,
     compOffCredits,
     attendanceCalendarPolicy,
+    effectiveLeavePolicy,
     getEmployeeTodayStatus,
     approveRegularization,
     rejectRegularization,
@@ -85,7 +87,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
       .then((rows) => {
         if (!controller.signal.aborted) setRecentAttendanceSnap(rows);
       })
-      .catch(() => {});
+      .catch((err: any) => {
+        if (controller.signal.aborted) return;
+        console.warn('Admin dashboard attendance trend load failed:', err?.code || 'unknown');
+        setActionBanner((prev) => prev || { type: 'error', message: 'Unable to load recent attendance trend data. Please refresh to retry.' });
+      });
     return () => {
       controller.abort();
     };
@@ -106,18 +112,34 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
       .then((res) => {
         if (active && res?.success) setStorageStatus(res);
       })
-      .catch(() => {});
+      .catch((err: any) => {
+        if (active) {
+          console.warn('Storage status load failed:', err?.status || 'unknown');
+        }
+      });
     getCompanyBillingOverviewApi()
       .then((res) => {
         if (active && res?.success) setBillingOverview(res);
       })
-      .catch(() => {});
+      .catch((err: any) => {
+        if (active) {
+          console.warn('Billing overview load failed:', err?.status || 'unknown');
+        }
+      });
     return () => {
       active = false;
     };
   }, []);
 
   const handleRegDecision = async (id: string, decision: 'approve' | 'reject') => {
+    const targetReg = regularizationRequests.find((r) => r.id === id);
+    if (targetReg && isSelfApprovalRequest(targetReg.employeeId, user?.employeeId)) {
+      setActionBanner({
+        type: 'error',
+        message: 'Self-approval restricted: you cannot approve or reject your own regularization.',
+      });
+      return;
+    }
     setActionBanner(null);
     setBusyId(id);
     try {
@@ -226,6 +248,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
         systemDate: istNow,
         calendarPolicy: attendanceCalendarPolicy,
         compOffCredits,
+        leavePolicy: effectiveLeavePolicy,
       });
       const avg =
         summaries.length > 0
@@ -243,7 +266,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
       });
     }
     return points;
-  }, [activeEmployees, leaveRequests, regularizationRequests, mergedTrendAttendance, istParts.year, istParts.month0, attendanceCalendarPolicy]);
+  }, [activeEmployees, leaveRequests, regularizationRequests, mergedTrendAttendance, istParts.year, istParts.month0, attendanceCalendarPolicy, compOffCredits, effectiveLeavePolicy]);
 
   const peakTrendRate = monthlyTrendData.reduce((mx, d) => Math.max(mx, d.rate), 0);
   const previousMonthRate = monthlyTrendData.length >= 2 ? monthlyTrendData[monthlyTrendData.length - 2].rate : 0;
@@ -758,6 +781,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
 
                 <div className="flex items-center gap-2 flex-shrink-0">
                   {item.status === 'Pending' ? (
+                    isSelfApprovalRequest(item.employeeId, user?.employeeId) ? (
+                      <span className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                        Self-approval restricted
+                      </span>
+                    ) : (
                     <>
                       <button
                         disabled={busyId === item.id}
@@ -775,6 +803,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({ onNaviga
                         <span>{busyId === item.id ? 'Processing...' : 'Approve & Grant Present'}</span>
                       </button>
                     </>
+                    )
                   ) : (
                     <span
                       className={`text-xs font-bold px-3 py-1 rounded-full ${item.status === 'Approved'

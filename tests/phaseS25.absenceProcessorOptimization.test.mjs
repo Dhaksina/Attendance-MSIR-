@@ -591,8 +591,8 @@ test(
         }
         await delB.commit();
       }
-      await db.doc(`system_jobs/absence_processing_cron/runs/${periodKey}`).delete().catch(() => {});
-      await db.doc(`system_jobs/absence_processing_cron/locks/${periodKey}`).delete().catch(() => {});
+      await db.doc(`system_jobs/absence_processing_cron/runs/${periodKey}`).delete().catch(() => { });
+      await db.doc(`system_jobs/absence_processing_cron/locks/${periodKey}`).delete().catch(() => { });
 
       for (let i = 1; i <= 55; i++) {
         const cid = `CRON_CO_${String(i).padStart(3, '0')}`;

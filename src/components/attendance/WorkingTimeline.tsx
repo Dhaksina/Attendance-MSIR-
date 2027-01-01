@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { ModalPortal } from '../ui';
 import {
   Clock,
   LogIn,
@@ -153,7 +154,8 @@ export const WorkingTimeline: React.FC = () => {
 
       {/* Add activity modal */}
       {showAddModal && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl p-6 w-full max-w-sm border border-[#E4EAF1] shadow-soft-xl animate-fade-in">
             <h4 className="font-bold text-base text-[#172033]">Add Timeline Activity</h4>
             <p className="text-xs text-[#667085] mt-1">Log a break or client meeting timestamp.</p>
@@ -200,6 +202,7 @@ export const WorkingTimeline: React.FC = () => {
             </form>
           </div>
         </div>
+        </ModalPortal>
       )}
     </div>
   );

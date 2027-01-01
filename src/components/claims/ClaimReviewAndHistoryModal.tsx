@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ModalPortal } from '../ui';
 import {
   X,
   CheckCircle2,
@@ -328,7 +329,8 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto animate-fade-in">
+    <ModalPortal>
+    <div className="fixed inset-0 z-[60] bg-black/55 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto animate-fade-in">
       <div className="bg-white rounded-3xl max-w-5xl w-full border border-[#E4EAF1] shadow-soft-2xl flex flex-col max-h-[92vh] overflow-hidden">
         {/* Header */}
         <div className="p-5 sm:p-6 border-b border-[#E4EAF1] bg-[#F8FAFC] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -974,5 +976,6 @@ export const ClaimReviewAndHistoryModal: React.FC<ClaimReviewAndHistoryModalProp
         </div>
       </div>
     </div>
+    </ModalPortal>
   );
 };

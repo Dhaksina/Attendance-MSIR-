@@ -138,7 +138,8 @@ test('CALC-02: Employee with zero attendance history gets 0 present days and zer
     [],
     [],
     [],
-    systemDate
+    systemDate,
+    { holidays: monthlyReport.COMPANY_HOLIDAYS_2026, weeklyOffDays: [0, 6], timezone: 'Asia/Kolkata', shiftStart: '09:00', shiftEnd: '17:30' }
   );
 
   // Oct 1..12: Oct 2 = Holiday (1), Oct 3,4,10,11 = Weekends (4), Elapsed Work Days = Oct 1,5,6,7,8,9,12 (7)
@@ -147,12 +148,12 @@ test('CALC-02: Employee with zero attendance history gets 0 present days and zer
   assert.equal(summary.daysPresent, 0);
   assert.equal(summary.halfDays, 0);
   assert.equal(summary.daysAbsent, 7);
-  assert.equal(summary.holidays, 1);
-  assert.equal(summary.weeklyOffDays, 4);
+  assert.equal(summary.holidays, 2); // Oct 2 Gandhi Jayanti + Oct 20 Dussehra
+  assert.equal(summary.weeklyOffDays, 9); // All 9 Saturdays/Sundays in Oct 2026
   assert.equal(summary.totalCheckIns, 0);
   assert.equal(summary.totalWorkingMinutes, 0);
   assert.equal(summary.totalWorkingHours, '0h 00m');
-  assert.equal(summary.totalPayableDays, 5); // 1 Holiday + 4 Weekly Offs
+  assert.equal(summary.totalPayableDays, 11); // 2 Holidays + 9 Weekly Offs in Oct 2026
   assert.equal(summary.lossOfPayDays, 7);
 });
 
@@ -213,20 +214,35 @@ test('CALC-02/03: Real attendance history used for any employeeId, including Hal
     },
   ];
 
+  const approvedHalfDayLeave = [
+    {
+      id: 'LR-HALF',
+      employeeId: 'EMP41005',
+      category: 'Leave',
+      leaveType: 'Half Day Leave',
+      fromDate: '2026-10-05',
+      toDate: '2026-10-05',
+      days: 0.5,
+      reason: 'Personal',
+      status: 'Approved',
+      appliedDate: '2026-10-04',
+    },
+  ];
   const summary = monthlyReport.calculateEmployeeMonthlyAttendance(
     emp,
     2026,
     9,
-    [],
+    approvedHalfDayLeave,
     [],
     history,
-    systemDate
+    systemDate,
+    { holidays: monthlyReport.COMPANY_HOLIDAYS_2026, weeklyOffDays: [0, 6], timezone: 'Asia/Kolkata', shiftStart: '09:00', shiftEnd: '17:30' }
   );
 
   // Elapsed Mon-Fri Oct 1..7 excl Oct 2 holiday: Oct 1, 5, 6, 7 = 4 working days
   assert.equal(summary.totalWorkingDays, 4);
-  assert.equal(summary.daysPresent, 1); // Oct 1 (Oct 6 is Incomplete — missing check-out)
-  assert.equal(summary.halfDays, 1); // Oct 5 Half Day Leave
+  assert.equal(summary.daysPresent, 2); // Oct 1 + Oct 5 (half-day punch + approved 0.5-day leave = full payable)
+  assert.equal(summary.halfDays, 0);
   assert.equal(summary.daysAbsent, 1); // Oct 7 unpunched
   assert.equal(summary.totalCheckIns, 3);
   assert.equal(summary.totalCheckOuts, 2);
@@ -262,18 +278,28 @@ test('CALC-04: Mid-month joining date, future dates, weekends, holidays excluded
     [],
     [],
     [],
-    systemDate
+    systemDate,
+    { holidays: monthlyReport.COMPANY_HOLIDAYS_2026, weeklyOffDays: [0, 6], timezone: 'Asia/Kolkata', shiftStart: '09:00', shiftEnd: '17:30' }
   );
 
-  // Pre-joining Oct 1..14 must be Pre-Joining (so Oct 2 holiday & Oct 3,4,10,11 weekends are NOT counted!)
-  assert.equal(summary.dailyRecords.filter((d) => d.status === 'Pre-Joining').length, 14);
-  // Future Oct 23..31 must be Future (9 days; Oct 24,25,31 weekends are NOT counted!)
-  assert.equal(summary.dailyRecords.filter((d) => d.status === 'Future').length, 9);
+  // Pre-joining Oct 1..14 must be Not Applicable (so Oct 2 holiday & Oct 3,4,10,11 weekends are NOT counted!)
+  assert.equal(
+    summary.dailyRecords.filter((d) => d.date <= '2026-10-14' && d.status === 'Not Applicable').length,
+    14
+  );
+  // Future Oct 23..31 must be Upcoming / future Weekly Off (9 days; Oct 24,25,31 weekends are NOT counted!)
+  assert.equal(summary.dailyRecords.filter((d) => d.status === 'Upcoming').length, 6);
+  assert.equal(
+    summary.dailyRecords.filter(
+      (d) => d.date >= '2026-10-23' && (d.status === 'Upcoming' || d.status === 'Weekly Off')
+    ).length,
+    9
+  );
   // Remaining Oct 15..22 (8 days): Oct 17,18 Weekend (2), Oct 20 Dussehra Holiday (1), Working (15,16,19,21,22 = 5)
-  assert.equal(summary.weeklyOffDays, 2);
+  assert.equal(summary.weeklyOffDays, 5); // Oct 17, 18 elapsed + Oct 24, 25, 31 future weekly offs
   assert.equal(summary.holidays, 1);
   assert.equal(summary.totalWorkingDays, 5);
-  assert.equal(summary.totalPayableDays, 3); // 2 weekly offs + 1 holiday
+  assert.equal(summary.totalPayableDays, 6); // 5 weekly offs (Oct 17,18,24,25,31) + 1 holiday (Oct 20)
 
   // Month lengths Dec vs Nov
   assert.equal(dateUtils.getDaysInMonthUtc(2026, 10), 30); // Nov
@@ -312,7 +338,8 @@ test('LV-03/04: Working days exclude weekends & holidays; Pending leaves never o
     [],
     pendingLeave,
     [],
-    systemDate
+    systemDate,
+    { holidays: monthlyReport.COMPANY_HOLIDAYS_2026, weeklyOffDays: [0, 6], timezone: 'Asia/Kolkata', shiftStart: '09:00', shiftEnd: '17:30' }
   );
 
   const getCell = (dateStr) => cal.cells.find((c) => c.dateStr === dateStr);
@@ -387,7 +414,7 @@ test('RPT-01/02, SET-01 & MGR-03: Manager empty team scoping, no mock stats/HQ f
   const settingsSrc = fs.readFileSync('src/pages/SettingsPage.tsx', 'utf8');
   assert.equal(settingsSrc.includes('Manage Passkeys'), false);
   assert.equal(settingsSrc.includes('Two-Factor Authentication'), false);
-  assert.equal(settingsSrc.includes('saveAttendanceSettings'), true);
+  assert.equal(settingsSrc.includes('AttendancePolicyV2Editor'), true);
 
   const reportsSrc = fs.readFileSync('src/pages/ReportsPage.tsx', 'utf8');
   assert.equal(reportsSrc.includes('departmentStatsMock'), false);
@@ -676,7 +703,7 @@ test('CALC-06: Option A counts worked weekly-off/holiday hours & punches without
   assert.equal(sum1.totalWorkingMinutes, 510);
   assert.equal(sum1.totalWorkingHours, '8h 30m');
   assert.equal(sum1.avgDailyWorkingHours, '8h 30m');
-  assert.equal(sum1.totalPayableDays, 4, 'Base weekly off days unchanged; Comp Off stays separate');
+  assert.equal(sum1.totalPayableDays, 9, 'Monthly weekly offs + holidays payable; Comp Off stays separate');
   assert.equal(sum1.attendancePercentage, 0);
 
   const sum5 = monthlyReport.calculateEmployeeMonthlyAttendance(
@@ -694,7 +721,7 @@ test('CALC-06: Option A counts worked weekly-off/holiday hours & punches without
   assert.equal(sum5.workedOffDays, 0);
   assert.equal(sum5.totalWorkingMinutes, 518);
   assert.equal(sum5.totalWorkingHours, '8h 38m');
-  assert.equal(sum5.totalPayableDays, 5);
+  assert.equal(sum5.totalPayableDays, 10);
 
   // Worked Holiday + Worked Weekend with missing check-out
   const holEmp = makeEmp({ employeeId: 'EMP_HOL', joiningDate: '2026-09-01' });

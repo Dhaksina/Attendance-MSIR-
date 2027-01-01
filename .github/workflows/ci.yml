@@ -1,0 +1,321 @@
+name: AtomSI CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-and-unit:
+    name: TypeScript, Build, Lint & Unit Tests (14)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check PR or commit diff for whitespace and conflict markers
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --check "origin/${{ github.base_ref }}...HEAD"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            git diff --check HEAD~1..HEAD
+          else
+            git show --check --format="" HEAD
+          fi
+
+      - name: Frontend TypeScript type check
+        run: npx tsc --noEmit
+
+      - name: Backend API TypeScript type check
+        run: npx tsc -p tsconfig.api.json --noEmit
+
+      - name: Production build
+        run: npm run build
+
+      - name: Lint with oxlint
+        run: npx oxlint --quiet
+
+      - name: Verify Vercel API entrypoint (<= 12) and cron (<= 2) limits
+        run: |
+          entrypoints=$(find api -maxdepth 3 -name "*.ts" ! -path "*/_*" ! -name "_*" | wc -l | tr -d ' ')
+          echo "Vercel API entrypoints: $entrypoints"
+          test "$entrypoints" -le 12
+          crons=$(node -e "const v=JSON.parse(require('fs').readFileSync('vercel.json','utf8')); console.log((v.crons||[]).length)")
+          echo "Vercel crons: $crons"
+          test "$crons" -le 2
+
+      - name: Run all 14 pure unit test suites
+        run: |
+          node --test \
+            tests/phase1d2a.typesAndEngine.test.mjs \
+            tests/phase1d2c3.frontendClaimsPrecision.test.mjs \
+            tests/phaseB411.weeklyOffApprovalLifecycle.test.mjs \
+            tests/phaseE1.attendanceStatusEngine.test.mjs \
+            tests/phaseL12.frontendLeaveIntegration.test.mjs \
+            tests/phaseL5A.policyAndPayrollCorrectness.test.mjs \
+            tests/phaseL5B_stage3.frontendIntegration.test.mjs \
+            tests/phaseL5C_stage3.frontendParity.test.mjs \
+            tests/phaseL5D_stage4_step1.modalStacking.test.mjs \
+            tests/phaseL5D_stage4_step2.avatarStandardization.test.mjs \
+            tests/phaseL5D_stage4_step3.punchAndLeaveGuard.test.mjs \
+            tests/phaseL5D_stage4_step4.selfApprovalUi.test.mjs \
+            tests/phaseL5D_stage4_step5.errorAndNotifications.test.mjs \
+            tests/trackC5.regression.test.mjs
+
+  ci-security-and-leave:
+    name: Emulator — Security & Leave (13)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 25 for Firebase Emulator
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Firebase CLI
+        run: npm install -g firebase-tools@16.0.1
+
+      - name: Run shared sequential security & core leave suites (11)
+        run: |
+          npx firebase emulators:exec --project attendancemsir --config firebase.ci.json --only auth,firestore,storage \
+            "FIREBASE_PROJECT_ID=attendancemsir FIRESTORE_EMULATOR_HOST=127.0.0.1:38080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:39099 FIREBASE_STORAGE_EMULATOR_HOST=127.0.0.1:39199 node --test --test-concurrency=1 \
+              tests/phase1.security.test.mjs \
+              tests/phase1b.regression.test.mjs \
+              tests/phase1d2b.salaryAndCompOff.test.mjs \
+              tests/phase1d2d.migrationRehearsal.test.mjs \
+              tests/phaseB1.storageManagement.test.mjs \
+              tests/phaseB52_2.leaveDataArchitecture.test.mjs \
+              tests/phaseB52_3.leaveCreditEngine.test.mjs \
+              tests/phaseL11.leaveIntegration.test.mjs \
+              tests/phaseL2.schedulerAndCutover.test.mjs \
+              tests/phaseL3.allocationAndSettlement.test.mjs \
+              tests/phaseL4.attachmentsAndReversal.test.mjs"
+
+      - name: Run dedicated leave governance suite (1)
+        run: |
+          npx firebase emulators:exec --project attendancemsir --config firebase.ci.json --only auth,firestore \
+            "FIREBASE_PROJECT_ID=attendancemsir FIRESTORE_EMULATOR_HOST=127.0.0.1:38080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:39099 node --test tests/phaseS1_leaveGovernance.test.mjs"
+
+      - name: Run dedicated Track A regression suite (1)
+        run: |
+          npx firebase emulators:exec --project demo-aten-test --config firebase.ci.json --only auth,firestore \
+            "GCLOUD_PROJECT=demo-aten-test FIREBASE_PROJECT_ID=demo-aten-test FIRESTORE_EMULATOR_HOST=127.0.0.1:38080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:39099 node --test tests/trackA.regression.test.mjs"
+
+      - name: Upload emulator failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-logs-security-and-leave
+          path: |
+            firestore-debug.log
+            firebase-debug.log
+            auth-debug.log
+            storage-debug.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  ci-attendance-and-prh:
+    name: Emulator — Attendance & PRH (13)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 25 for Firebase Emulator
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Firebase CLI
+        run: npm install -g firebase-tools@16.0.1
+
+      - name: Run sequential attendance, policy engine & PRH suites (13)
+        run: |
+          npx firebase emulators:exec --project attendancemsir --config firebase.ci.json --only auth,firestore \
+            "FIREBASE_PROJECT_ID=attendancemsir FIRESTORE_EMULATOR_HOST=127.0.0.1:38080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:39099 node --test --test-concurrency=1 \
+              tests/phaseB412.compOffMonthEndPayout.test.mjs \
+              tests/phaseB_attendancePolicy.test.mjs \
+              tests/phaseC_unifiedAttendanceEngine.test.mjs \
+              tests/phaseD1.backendHardening.test.mjs \
+              tests/phaseD2.reportingAndPayrollExport.test.mjs \
+              tests/phaseD3_1.policyEditorAndArchive.test.mjs \
+              tests/phaseD3_2.shiftAndOvertimeUi.test.mjs \
+              tests/phaseD_advancedAttendanceEngine.test.mjs \
+              tests/phaseE15.multiTenantAttendance.test.mjs \
+              tests/phaseE16.effectiveDatedPolicies.test.mjs \
+              tests/prh1.policyPublishShiftGuard.test.mjs \
+              tests/prh2.stage1.policyAndShiftCorrectness.test.mjs \
+              tests/prh2.stage2.securityAndCleanup.test.mjs"
+
+      - name: Upload emulator failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-logs-attendance-and-prh
+          path: |
+            firestore-debug.log
+            firebase-debug.log
+            auth-debug.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  ci-e2-and-l5d:
+    name: Emulator — E2 & L5-D (9)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 25 for Firebase Emulator
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Firebase CLI
+        run: npm install -g firebase-tools@16.0.1
+
+      - name: Run shared sequential E2, L5-D & scalability suites (8)
+        run: |
+          npx firebase emulators:exec --project attendancemsir --config firebase.ci.json --only auth,firestore \
+            "FIREBASE_PROJECT_ID=attendancemsir FIRESTORE_EMULATOR_HOST=127.0.0.1:38080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:39099 node --test --test-concurrency=1 \
+              tests/phaseE2.absenceProcessing.test.mjs \
+              tests/phaseE2_stage2.policyAndLeaveIntegrity.test.mjs \
+              tests/phaseE2_stage3.notificationsAndRecovery.test.mjs \
+              tests/phaseL5D_stage1.financialAndIntegrity.test.mjs \
+              tests/phaseL5D_stage2.scalabilityAndDebt.test.mjs \
+              tests/phaseL5D_stage4_step6.remediation.test.mjs \
+              tests/phaseS21.policyHydration.test.mjs \
+              tests/phaseS25.absenceProcessorOptimization.test.mjs"
+
+      - name: Run dedicated E2 Stage 1 cron & resumability suite (1)
+        run: |
+          npx firebase emulators:exec --project attendancemsir --config firebase.ci.json --only auth,firestore \
+            "FIREBASE_PROJECT_ID=attendancemsir FIRESTORE_EMULATOR_HOST=127.0.0.1:38080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:39099 node --test tests/phaseE2_stage1.cronAndResumability.test.mjs"
+
+      - name: Upload emulator failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-logs-e2-and-l5d
+          path: |
+            firestore-debug.log
+            firebase-debug.log
+            auth-debug.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  ci-leave-claims-saas-dr:
+    name: Emulator — Leave, Claims, SaaS & DR (13)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 25 for Firebase Emulator
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Firebase CLI
+        run: npm install -g firebase-tools@16.0.1
+
+      - name: Run shared sequential Claims, SaaS, L5A-L5C & DR suites (12)
+        run: |
+          npx firebase emulators:exec --project attendancemsir --config firebase.ci.json --only auth,firestore,storage \
+            "FIREBASE_PROJECT_ID=attendancemsir FIRESTORE_EMULATOR_HOST=127.0.0.1:38080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:39099 FIREBASE_STORAGE_EMULATOR_HOST=127.0.0.1:39199 node --test --test-concurrency=1 \
+              tests/phase1d2c1.claimsCore.test.mjs \
+              tests/phase1d2c2.advancesPaymentsAllowance.test.mjs \
+              tests/phaseB1.saasSuperAdmin.test.mjs \
+              tests/phaseB2.subscriptionBilling.test.mjs \
+              tests/phaseL5A_stage1.foundations.test.mjs \
+              tests/phaseL5A_stage2.backendEnforcement.test.mjs \
+              tests/phaseL5B_stage1.adminOpsAndExports.test.mjs \
+              tests/phaseL5B_stage2.queuesAndReassignment.test.mjs \
+              tests/phaseL5C_stage2.notificationsAndIdempotency.test.mjs \
+              tests/trackC3.regression.test.mjs \
+              tests/trackC4.regression.test.mjs \
+              tests/phase45.drRestoreRehearsal.test.mjs"
+
+      - name: Run dedicated L5-C Stage 1 reliability & governance suite (1)
+        run: |
+          npx firebase emulators:exec --project attendancemsir --config firebase.ci.json --only auth,firestore \
+            "FIREBASE_PROJECT_ID=attendancemsir FIRESTORE_EMULATOR_HOST=127.0.0.1:38080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:39099 node --test tests/phaseL5C_stage1.reliabilityAndGovernance.test.mjs"
+
+      - name: Upload emulator failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-logs-leave-claims-saas-dr
+          path: |
+            firestore-debug.log
+            firebase-debug.log
+            auth-debug.log
+            storage-debug.log
+          retention-days: 7
+          if-no-files-found: ignore

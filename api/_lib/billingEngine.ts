@@ -163,9 +163,6 @@ export function validateSupplierConfigForInvoicing(cfg: any): { ok: true; config
   if (gstEnabled && gstRatePercent <= 0) {
     return { ok: false, error: 'GST is enabled but gstRatePercent is not configured (> 0).' };
   }
-  if (gstEnabled && !gstin) {
-    return { ok: false, error: 'Supplier GSTIN is required when GST is enabled.' };
-  }
 
   return {
     ok: true,
@@ -392,7 +389,11 @@ export async function countActiveSubscriptionEmployees(
   db: Firestore,
   companyId: string
 ): Promise<number> {
-  const snap = await db.collection(`companies/${companyId}/employees`).get();
+  const snap = await db
+    .collection(`companies/${companyId}/employees`)
+    .where('role', 'in', ['employee', 'manager', 'Employee', 'Manager'])
+    .select('role', 'status')
+    .get();
   let count = 0;
   for (const d of snap.docs) {
     if (isCountedSubscriptionEmployee(d.data())) {

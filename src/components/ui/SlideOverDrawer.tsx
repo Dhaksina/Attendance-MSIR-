@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
+import { ModalPortal } from './ModalPortal';
 
 export interface SlideOverDrawerProps {
   open: boolean;
@@ -41,8 +42,9 @@ export const SlideOverDrawer: React.FC<SlideOverDrawerProps> = ({
   if (!open) return null;
 
   return (
-    <div
-      className={`fixed inset-0 z-50 bg-[#0F172A]/45 backdrop-blur-[2px] flex ${
+    <ModalPortal>
+      <div
+        className={`fixed inset-0 z-[60] bg-[#0F172A]/45 backdrop-blur-[2px] flex ${
         side === 'right' ? 'justify-end' : 'justify-start'
       }`}
       onClick={(e) => {
@@ -78,5 +80,6 @@ export const SlideOverDrawer: React.FC<SlideOverDrawerProps> = ({
         )}
       </div>
     </div>
+    </ModalPortal>
   );
 };

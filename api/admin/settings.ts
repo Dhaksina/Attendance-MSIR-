@@ -1,4 +1,10 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { handleAttendancePolicyRequest } from './_attendanceFoundation.js';
+import { handleLeaveAdminOpsRequest } from './_leaveAdminOps.js';
+import { handleLeavePolicyRequest } from './_leaveFoundation.js';
+import { handleLeaveMigrationRequest } from './_leaveMigration.js';
+import { handlePayrollExportRequest } from './_payrollExport.js';
+import { runEffectiveToSortKeyBackfill } from './_shiftAssignments.js';
 import {
   appendAuditLogInTx,
   getAdminDb,
@@ -28,6 +34,52 @@ function parseHhMmToMinutes(val: string): number | null {
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  const op = String((req.query as Record<string, any>)?.op || '').trim();
+  if (op === 'leave-policy') {
+    return handleLeavePolicyRequest(req, res);
+  }
+  if (op === 'leave-migration') {
+    return handleLeaveMigrationRequest(req, res);
+  }
+  if (op === 'leave-admin-ops') {
+    return handleLeaveAdminOpsRequest(req, res);
+  }
+  if (op === 'payroll-export') {
+    return handlePayrollExportRequest(req, res);
+  }
+  if (op === 'attendance-policy') {
+    return handleAttendancePolicyRequest(req, res);
+  }
+  if (op === 'attendance-backfill') {
+    if (req.method !== 'POST') {
+      return sendJson(res, 405, { error: 'Method not allowed.' });
+    }
+    let backfillCaller;
+    try {
+      backfillCaller = await requireVerifiedCaller(req, ['admin']);
+    } catch (err: any) {
+      return sendJson(res, err?.statusCode || 401, {
+        error: err?.message || 'Forbidden: Company Admin access required.',
+      });
+    }
+    try {
+      const outcome = await runEffectiveToSortKeyBackfill(
+        getAdminDb(),
+        backfillCaller.companyId,
+        {
+          employeeId: backfillCaller.employeeId,
+          role: backfillCaller.role,
+          ipAddress: getClientIp(req),
+        },
+        { batchSize: (req.body as Record<string, any>)?.batchSize }
+      );
+      return sendJson(res, 200, outcome);
+    } catch (err: any) {
+      return sendJson(res, err?.statusCode || 500, {
+        error: err?.message || 'Failed to run shift assignment backfill.',
+      });
+    }
+  }
   if (req.method !== 'POST') {
     return sendJson(res, 405, { error: 'Method not allowed.' });
   }
