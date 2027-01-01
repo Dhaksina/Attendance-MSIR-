@@ -1,4 +1,5 @@
 import React from 'react';
+import { ModalPortal, UserAvatar } from '../ui';
 import {
   MapPin,
   Navigation,
@@ -14,8 +15,9 @@ import {
   Compass,
 } from 'lucide-react';
 import { EmployeeDirectoryItem } from '../../types';
-import { verifyGeofence } from '../../utils/geofence';
+import { previewTenantGeofence } from '../../utils/geofence';
 import { useAuth } from '../../context/AuthContext';
+import { useAttendance } from '../../context/AttendanceContext';
 
 interface EmployeeLocationModalProps {
   isOpen: boolean;
@@ -29,6 +31,7 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
   employee,
 }) => {
   const { companyBranding } = useAuth();
+  const { activeV21Policy } = useAttendance();
   const [activePin, setActivePin] = React.useState<'check-in' | 'check-out'>('check-in');
 
   React.useEffect(() => {
@@ -53,7 +56,13 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
   const checkInLat = hasCheckInCoords ? employee.todayCoordinates!.lat : null;
   const checkInLng = hasCheckInCoords ? employee.todayCoordinates!.lng : null;
   const checkInGeo =
-    checkInLat !== null && checkInLng !== null ? verifyGeofence(checkInLat, checkInLng) : null;
+    checkInLat !== null && checkInLng !== null
+      ? previewTenantGeofence({
+          lat: checkInLat,
+          lng: checkInLng,
+          geofencePolicy: activeV21Policy?.geofencePolicy || null,
+        })
+      : null;
   const checkInAddress =
     employee.todayLocation || (hasCheckInCoords ? 'GPS Coordinate Captured' : 'GPS Coordinates Unavailable / Not Captured');
   const checkInMapsUrl =
@@ -65,7 +74,13 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
   const checkOutLat = hasCheckOutCoords ? employee.todayCheckOutCoordinates!.lat : null;
   const checkOutLng = hasCheckOutCoords ? employee.todayCheckOutCoordinates!.lng : null;
   const checkOutGeo =
-    checkOutLat !== null && checkOutLng !== null ? verifyGeofence(checkOutLat, checkOutLng) : null;
+    checkOutLat !== null && checkOutLng !== null
+      ? previewTenantGeofence({
+          lat: checkOutLat,
+          lng: checkOutLng,
+          geofencePolicy: activeV21Policy?.geofencePolicy || null,
+        })
+      : null;
   const checkOutAddress =
     employee.todayCheckOutLocation ||
     (hasCheckOutCoords ? 'GPS Coordinate Captured' : 'GPS Coordinates Unavailable / Not Captured');
@@ -117,16 +132,18 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in">
+    <ModalPortal>
+    <div className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in">
       <div className="bg-white rounded-3xl w-full max-w-xl border border-[#E4EAF1] shadow-soft-2xl overflow-hidden my-4 flex flex-col">
         {/* Header */}
         <div className="bg-[#123B66] p-5 sm:p-6 text-white relative">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <img
+              <UserAvatar
+                name={employee.fullName}
                 src={employee.avatarUrl}
-                alt={employee.fullName}
-                className="w-12 h-12 rounded-2xl object-cover border-2 border-white/20 shadow-soft-sm"
+                size="lg"
+                className="rounded-2xl border-2 border-white/20 shadow-soft-sm"
               />
               <div>
                 <div className="flex items-center gap-2">
@@ -229,7 +246,9 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
                   ? 'GPS Unavailable'
                   : employee.geofenceEnabled === false
                   ? 'Geofence Exempted'
-                  : `${currentGeo!.badgeLabel} (${currentGeo!.distance}m)`}
+                  : !currentGeo?.hasConfiguredOfficeCoords
+                  ? 'GPS Captured'
+                  : `${currentGeo.isWithin ? 'Within Permitted Geofence' : 'Outside Office Geofence'} (${currentGeo.distance}m)`}
               </span>
             </div>
             <p className="text-sm font-bold text-[#172033] leading-snug">{currentAddress}</p>
@@ -253,7 +272,11 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
                   <span className="font-sans font-medium">
                     {employee.geofenceEnabled === false
                       ? 'Exempted from physical campus boundary'
-                      : currentGeo!.description}
+                      : !currentGeo?.hasConfiguredOfficeCoords
+                      ? 'Office geofence coordinates not configured for this tenant'
+                      : currentGeo.isWithin
+                      ? `Verified within office perimeter (${currentGeo.distance}m from Office Geofence, permitted ≤ ${currentGeo.permittedRadius}m)`
+                      : `Outside office perimeter (${currentGeo.distance}m from Office Geofence, max allowed: ${currentGeo.permittedRadius}m)`}
                   </span>
                 </>
               )}
@@ -319,5 +342,6 @@ export const EmployeeLocationModal: React.FC<EmployeeLocationModalProps> = ({
         </div>
       </div>
     </div>
+    </ModalPortal>
   );
 };

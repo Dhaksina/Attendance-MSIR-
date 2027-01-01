@@ -16,6 +16,7 @@ import {
   normalizeLoginId,
   sendJson,
   SuperAdminCaller,
+  withEmployeeAuthLock,
 } from '../_lib/firebaseAdmin.js';
 import {
   CompanyBrandingMetadata,
@@ -199,10 +200,17 @@ export async function createCompany(
         updatedAt: nowIso,
       });
 
+      const explicitShiftStart = typeof body.shiftStart === 'string' && /^([01]\d|2[0-3]):([0-5]\d)$/.test(body.shiftStart.trim())
+        ? body.shiftStart.trim()
+        : undefined;
+      const explicitShiftEnd = typeof body.shiftEnd === 'string' && /^([01]\d|2[0-3]):([0-5]\d)$/.test(body.shiftEnd.trim())
+        ? body.shiftEnd.trim()
+        : undefined;
+
       tx.set(settingsRef, {
         companyId,
-        shiftStart: '09:00',
-        shiftEnd: '17:30',
+        ...(explicitShiftStart ? { shiftStart: explicitShiftStart } : {}),
+        ...(explicitShiftEnd ? { shiftEnd: explicitShiftEnd } : {}),
         gracePeriodMinutes: 10,
         absenceProcessingDelayMinutes: 30,
         attendanceGoLiveDate: nowIso.slice(0, 10),
@@ -344,7 +352,7 @@ export async function setCompanyStatus(
         throw err;
       }
       const prev = snap.data() || {};
-      const prevStatus = prev.status === 'Suspended' ? 'Suspended' : 'Active';
+      const prevStatus = String(prev.status || 'Active');
 
       tx.update(companyRef, {
         status: targetStatus,
@@ -447,84 +455,94 @@ export async function resetCompanyAdminPassword(
   const clientIp = getClientIp(req);
 
   try {
-    const txRes = await db.runTransaction(async (tx) => {
-      const [compSnap, empSnap, mapSnap] = await Promise.all([
-        tx.get(db.doc(`companies/${companyId}`)),
-        tx.get(empRef),
-        tx.get(mapRef),
-      ]);
-      if (!compSnap.exists || !empSnap.exists || !mapSnap.exists) {
-        const err: any = new Error('Company or Company Admin record not found.');
-        err.statusCode = 404;
-        throw err;
-      }
-      const empData = empSnap.data() || {};
-      if (empData.role !== 'admin' || !empData.authUid) {
-        const err: any = new Error('Target user is not a valid Company Admin.');
-        err.statusCode = 400;
-        throw err;
-      }
-      const prevVersion = Number(empData.authVersion || 1);
-      const nextVersion = prevVersion + 1;
+    const txRes = await withEmployeeAuthLock(
+      db,
+      companyId,
+      adminEmployeeId,
+      'saas_reset_admin_password',
+      async () => {
+        const innerRes = await db.runTransaction(async (tx) => {
+          const [compSnap, empSnap, mapSnap] = await Promise.all([
+            tx.get(db.doc(`companies/${companyId}`)),
+            tx.get(empRef),
+            tx.get(mapRef),
+          ]);
+          if (!compSnap.exists || !empSnap.exists || !mapSnap.exists) {
+            const err: any = new Error('Company or Company Admin record not found.');
+            err.statusCode = 404;
+            throw err;
+          }
+          const empData = empSnap.data() || {};
+          if (empData.role !== 'admin' || !empData.authUid) {
+            const err: any = new Error('Target user is not a valid Company Admin.');
+            err.statusCode = 400;
+            throw err;
+          }
+          const prevVersion = Number(empData.authVersion || 1);
+          const nextVersion = prevVersion + 1;
 
-      tx.update(empRef, {
-        mustChangePassword: true,
-        forcePasswordChange: true,
-        authVersion: nextVersion,
-        updatedAt: nowIso,
-      });
-      tx.update(mapRef, {
-        mustChangePassword: true,
-        forcePasswordChange: true,
-        authVersion: nextVersion,
-      });
-      appendAuditLogInTx(tx, db, {
-        companyId: 'PLATFORM',
-        actorEmployeeId: caller.superAdminId,
-        actorRole: 'super_admin',
-        action: 'SAAS_COMPANY_ADMIN_PASSWORD_RESET',
-        targetType: 'employee',
-        targetId: `${companyId}__${adminEmployeeId}`,
-        ipAddress: clientIp,
-        before: { authVersion: prevVersion },
-        after: { authVersion: nextVersion, mustChangePassword: true },
-      });
-
-      return {
-        authUid: empData.authUid as string,
-        prevVersion,
-        nextVersion,
-        prevMustChange: Boolean(empData.mustChangePassword),
-        prevForceChange: Boolean(empData.forcePasswordChange),
-      };
-    });
-
-    try {
-      await auth.revokeRefreshTokens(txRes.authUid);
-      await auth.updateUser(txRes.authUid, { password: tempPassword });
-      await auth.setCustomUserClaims(txRes.authUid, {
-        companyId,
-        employeeId: adminEmployeeId,
-        role: 'admin',
-        authVersion: txRes.nextVersion,
-      });
-    } catch (authErr: any) {
-      await db
-        .runTransaction(async (tx) => {
           tx.update(empRef, {
-            mustChangePassword: txRes.prevMustChange,
-            forcePasswordChange: txRes.prevForceChange,
-            authVersion: txRes.prevVersion,
+            mustChangePassword: true,
+            forcePasswordChange: true,
+            authVersion: nextVersion,
+            updatedAt: nowIso,
           });
           tx.update(mapRef, {
-            mustChangePassword: txRes.prevMustChange,
-            forcePasswordChange: txRes.prevForceChange,
-            authVersion: txRes.prevVersion,
+            mustChangePassword: true,
+            forcePasswordChange: true,
+            authVersion: nextVersion,
           });
-        })
-        .catch(() => {});
-      throw authErr;
-    }
+          appendAuditLogInTx(tx, db, {
+            companyId: 'PLATFORM',
+            actorEmployeeId: caller.superAdminId,
+            actorRole: 'super_admin',
+            action: 'SAAS_COMPANY_ADMIN_PASSWORD_RESET',
+            targetType: 'employee',
+            targetId: `${companyId}__${adminEmployeeId}`,
+            ipAddress: clientIp,
+            before: { authVersion: prevVersion },
+            after: { authVersion: nextVersion, mustChangePassword: true },
+          });
+
+          return {
+            authUid: empData.authUid as string,
+            prevVersion,
+            nextVersion,
+            prevMustChange: Boolean(empData.mustChangePassword),
+            prevForceChange: Boolean(empData.forcePasswordChange),
+          };
+        });
+
+        try {
+          await auth.revokeRefreshTokens(innerRes.authUid);
+          await auth.updateUser(innerRes.authUid, { password: tempPassword });
+          await auth.setCustomUserClaims(innerRes.authUid, {
+            companyId,
+            employeeId: adminEmployeeId,
+            role: 'admin',
+            authVersion: innerRes.nextVersion,
+          });
+        } catch (authErr: any) {
+          await db
+            .runTransaction(async (tx) => {
+              tx.update(empRef, {
+                mustChangePassword: innerRes.prevMustChange,
+                forcePasswordChange: innerRes.prevForceChange,
+                authVersion: innerRes.prevVersion,
+              });
+              tx.update(mapRef, {
+                mustChangePassword: innerRes.prevMustChange,
+                forcePasswordChange: innerRes.prevForceChange,
+                authVersion: innerRes.prevVersion,
+              });
+            })
+            .catch(() => {});
+          throw authErr;
+        }
+
+        return innerRes;
+      }
+    );
 
     return sendJson(res, 200, {
       success: true,

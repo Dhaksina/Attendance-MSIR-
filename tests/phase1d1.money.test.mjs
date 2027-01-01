@@ -351,17 +351,29 @@ test('Phase 1D.1 Emulator Regression: F1D-01 Audit Scale, F1D-02 SiteAllowance S
   });
 
   await t.test('F1D-02: Site Allowance generate, adjust & reject synchronize totalClaimed, advanceApproved, grossApproved & totalApproved', async () => {
-    const claimId = `${companyId}_EMP602_${ist.monthKey}`;
-    // Seed 2 onsite working weekdays in ist.monthKey strictly <= ist.dateStr
-    const [yy, mm] = ist.monthKey.split('-').map(Number);
-    const onsiteDates = [];
-    for (let day = 1; day <= 28 && onsiteDates.length < 2; day++) {
-      const ds = `${ist.monthKey}-${String(day).padStart(2, '0')}`;
-      if (ds > ist.dateStr) break;
-      const dow = new Date(Date.UTC(yy, mm - 1, day)).getUTCDay();
-      if (dow >= 1 && dow <= 5) onsiteDates.push(ds);
+    // Seed 2 onsite working weekdays strictly <= ist.dateStr; if current month has < 2 (e.g. 1st of month), use previous completed month
+    const getWeekdaysInMonth = (monthKey) => {
+      const [yy, mm] = monthKey.split('-').map(Number);
+      const dates = [];
+      for (let day = 1; day <= 28 && dates.length < 2; day++) {
+        const ds = `${monthKey}-${String(day).padStart(2, '0')}`;
+        if (ds > ist.dateStr) break;
+        const dow = new Date(Date.UTC(yy, mm - 1, day)).getUTCDay();
+        if (dow >= 1 && dow <= 5) dates.push(ds);
+      }
+      return dates;
+    };
+    const [curY, curM] = ist.monthKey.split('-').map(Number);
+    const prevDate = new Date(Date.UTC(curY, curM - 2, 1));
+    const prevMonthKey = `${prevDate.getUTCFullYear()}-${String(prevDate.getUTCMonth() + 1).padStart(2, '0')}`;
+    let targetMonthKey = ist.monthKey;
+    let onsiteDates = getWeekdaysInMonth(targetMonthKey);
+    if (onsiteDates.length < 2) {
+      targetMonthKey = prevMonthKey;
+      onsiteDates = getWeekdaysInMonth(targetMonthKey);
     }
-    assert.equal(onsiteDates.length, 2, 'Expected at least 2 past/today weekdays in current month');
+    const claimId = `${companyId}_EMP602_${targetMonthKey}`;
+    assert.equal(onsiteDates.length, 2, 'Expected at least 2 past/today weekdays in target month');
 
     for (const d of onsiteDates) {
       await db.doc(`companies/${companyId}/attendance/EMP602_${d}`).set({
@@ -379,7 +391,7 @@ test('Phase 1D.1 Emulator Regression: F1D-01 Audit Scale, F1D-02 SiteAllowance S
       token: emp2Token,
       body: {
         action: 'submit',
-        claimMonthKey: ist.monthKey,
+        claimMonthKey: targetMonthKey,
         visits: [
           {
             id: 'V1',
@@ -411,7 +423,7 @@ test('Phase 1D.1 Emulator Regression: F1D-01 Audit Scale, F1D-02 SiteAllowance S
     // Generate site allowance: 2 days * ₹50 = ₹100 -> totalClaimed=400, grossApproved=400, totalApproved=400
     const gen = await callApi(siteAllowanceHandler, {
       token: adminToken,
-      body: { action: 'generate', employeeId: 'EMP602', claimMonthKey: ist.monthKey },
+      body: { action: 'generate', employeeId: 'EMP602', claimMonthKey: targetMonthKey },
     });
     assert.equal(gen.statusCode, 200);
     assert.equal(gen.body.claim.totalClaimed, 400);

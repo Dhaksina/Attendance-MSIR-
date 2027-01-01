@@ -22,7 +22,7 @@ import {
 import { PageId, UserRole } from '../types';
 import type { SaasPortalTab } from '../components/saas/SaasBillingTabs';
 
-export type SettingsTabTarget = 'profile' | 'billing' | 'storage';
+export type SettingsTabTarget = 'profile' | 'billing' | 'storage' | 'leave-policy';
 
 export interface NavItemConfig {
   id: string;
@@ -79,7 +79,8 @@ export function getActiveSaasTab(): SaasPortalTab {
       val === 'plans' ||
       val === 'invoices' ||
       val === 'billing-config' ||
-      val === 'storage'
+      val === 'storage' ||
+      val === 'leave-governance'
     ) {
       return val;
     }
@@ -132,6 +133,14 @@ export function getNavigationGroupsForRole(role: UserRole, claimsEnabled: boolea
             label: 'Storage Management',
             shortLabel: 'Storage',
             icon: HardDrive,
+          },
+          {
+            id: 'saas-leave-governance',
+            pageId: 'super-admin-dashboard',
+            saasTab: 'leave-governance',
+            label: 'Leave Governance',
+            shortLabel: 'Leave Gov',
+            icon: CalendarCheck,
           },
         ],
       },
@@ -467,6 +476,8 @@ export function getPageMeta(
         return { title: 'Platform Overview', group: 'Platform' };
       case 'storage':
         return { title: 'Storage Management', group: 'Platform' };
+      case 'leave-governance':
+        return { title: 'Leave Governance', group: 'Platform' };
       case 'plans':
         return { title: 'Subscription Plans', group: 'Commercial & Billing' };
       case 'invoices':

@@ -85,6 +85,25 @@ function getWeekdayDateInCurrentMonth(istDateStr) {
   return istDateStr;
 }
 
+function getCompletedPastWeekdayForSiteAllowance(istDateStr) {
+  const [y, m, d] = istDateStr.split('-').map(Number);
+  for (let day = d - 1; day >= 1; day--) {
+    const dt = new Date(Date.UTC(y, m - 1, day));
+    const dow = dt.getUTCDay();
+    if (dow >= 1 && dow <= 5) {
+      const dateStr = dt.toISOString().slice(0, 10);
+      return { dateStr, monthKey: dateStr.slice(0, 7) };
+    }
+  }
+  // On 1st of month (or when no prior weekday exists in current month), use last weekday of previous month
+  let cursor = new Date(Date.UTC(y, m - 1, 0));
+  while (cursor.getUTCDay() === 0 || cursor.getUTCDay() === 6) {
+    cursor = new Date(cursor.getTime() - 24 * 60 * 60 * 1000);
+  }
+  const dateStr = cursor.toISOString().slice(0, 10);
+  return { dateStr, monthKey: dateStr.slice(0, 7) };
+}
+
 test('Phase 1D.2c-2 Emulator Regression: Advances, Payments & Site Allowance Integer-Paise Precision', async (t) => {
   if (!getApps().length) {
     initAdminApp({ projectId: PROJECT_ID });
@@ -421,19 +440,20 @@ test('Phase 1D.2c-2 Emulator Regression: Advances, Payments & Site Allowance Int
         EMP_A2: { employeeId: 'EMP_A2', enabled: true, dailyRate: 60, dailyRatePaise: 7500 }, // paise authoritative ₹75.00
       },
     });
-    // Seed 2 onsite records on SAME weekday -> must count strictly once!
-    await db.doc(`companies/${companyId}/attendance/EMP_A2_${workDate}`).set({
-      id: `EMP_A2_${workDate}`,
+    const siteAllowanceTarget = getCompletedPastWeekdayForSiteAllowance(ist.dateStr);
+    // Seed onsite record on completed weekday -> must count strictly once!
+    await db.doc(`companies/${companyId}/attendance/EMP_A2_${siteAllowanceTarget.dateStr}`).set({
+      id: `EMP_A2_${siteAllowanceTarget.dateStr}`,
       companyId,
       employeeId: 'EMP_A2',
-      date: workDate,
+      date: siteAllowanceTarget.dateStr,
       status: 'Present',
       locationData: { locationType: 'Client On-Site', policyCompliant: true },
     });
 
     const genRes = await callApi(siteAllowanceHandler, {
       token: adminToken,
-      body: { action: 'generate', employeeId: 'EMP_A2', claimMonthKey: ist.monthKey },
+      body: { action: 'generate', employeeId: 'EMP_A2', claimMonthKey: siteAllowanceTarget.monthKey },
     });
     assert.equal(genRes.statusCode, 200, genRes.body?.error);
     assert.equal(genRes.body.run.dailyRatePaise, 7500);
@@ -447,7 +467,7 @@ test('Phase 1D.2c-2 Emulator Regression: Advances, Payments & Site Allowance Int
     // Duplicate generation blocked 409
     const genDup = await callApi(siteAllowanceHandler, {
       token: adminToken,
-      body: { action: 'generate', employeeId: 'EMP_A2', claimMonthKey: ist.monthKey },
+      body: { action: 'generate', employeeId: 'EMP_A2', claimMonthKey: siteAllowanceTarget.monthKey },
     });
     assert.equal(genDup.statusCode, 409);
 

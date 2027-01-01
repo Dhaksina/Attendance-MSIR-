@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { ModalPortal } from '../ui';
 import {
   AlertTriangle,
   Lock,
@@ -10,6 +11,7 @@ import { useAuth } from '../../context/AuthContext';
 import { DailyAttendanceRecord, RegularizationRequest } from '../../types';
 import { dbService } from '../../services/dbService';
 import { getIstDateString } from '../../utils/dateUtils';
+import { resolveEmployeeApplicableShifts } from '../../utils/attendanceShiftHelpers';
 
 interface RegularizationModalProps {
   isOpen: boolean;
@@ -23,10 +25,17 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
   defaultDate,
 }) => {
   const { user, companyId } = useAuth();
-  const { applyRegularization, attendanceHistory } = useAttendance();
+  const {
+    applyRegularization,
+    attendanceHistory = [],
+    assignedShifts = [],
+    activeV21Shifts = [],
+    activeV21Policy,
+  } = useAttendance();
 
   const initialDate = defaultDate || getIstDateString();
   const [date, setDate] = useState(initialDate);
+  const [selectedShiftId, setSelectedShiftId] = useState<string>('');
   const [punchType, setPunchType] = useState<RegularizationRequest['punchType']>('Both (Full Day)');
   const [requestedCheckIn, setRequestedCheckIn] = useState('09:00 AM');
   const [requestedCheckOut, setRequestedCheckOut] = useState('05:30 PM');
@@ -34,18 +43,55 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
   const [reason, setReason] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [fetchedRecord, setFetchedRecord] = useState<DailyAttendanceRecord | null>(null);
+  const [fetchedRecords, setFetchedRecords] = useState<DailyAttendanceRecord[]>([]);
   const [isLoadingExisting, setIsLoadingExisting] = useState(false);
+
+  const { shifts: applicableShiftsForDate } = useMemo(
+    () =>
+      resolveEmployeeApplicableShifts({
+        assignments: assignedShifts,
+        policyShifts: activeV21Shifts,
+        defaultShiftId: activeV21Policy?.defaultShiftId,
+        allowMultipleShiftsPerDay: activeV21Policy?.allowMultipleShiftsPerDay,
+        todayIso: date || getIstDateString(),
+      }),
+    [
+      assignedShifts,
+      activeV21Shifts,
+      activeV21Policy?.defaultShiftId,
+      activeV21Policy?.allowMultipleShiftsPerDay,
+      date,
+    ]
+  );
+
+  const requiresShiftSelection = applicableShiftsForDate.length > 1;
+  const shiftSelectionMissing = requiresShiftSelection && !selectedShiftId;
 
   useEffect(() => {
     setSubmitError(null);
     setDate(defaultDate || getIstDateString());
   }, [defaultDate, isOpen]);
 
+  useEffect(() => {
+    if (!isOpen) {
+      setSelectedShiftId('');
+      return;
+    }
+    if (applicableShiftsForDate.length === 1) {
+      setSelectedShiftId(applicableShiftsForDate[0].shiftId);
+    } else if (applicableShiftsForDate.length > 1) {
+      setSelectedShiftId((prev) =>
+        prev && applicableShiftsForDate.some((s) => s.shiftId === prev) ? prev : ''
+      );
+    } else {
+      setSelectedShiftId('');
+    }
+  }, [isOpen, date, applicableShiftsForDate]);
+
   // Fetch existing attendance for the selected date (supports both today and >62-day history)
   useEffect(() => {
     if (!isOpen || !companyId || !user?.employeeId || !date) {
-      setFetchedRecord(null);
+      setFetchedRecords([]);
       setIsLoadingExisting(false);
       return;
     }
@@ -59,13 +105,20 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
       )
       .then((rows) => {
         if (controller.signal.aborted) return;
-        const match = rows.find((r) => r.date === date && r.employeeId === user.employeeId) || null;
-        setFetchedRecord(match);
+        const matches = rows.filter(
+          (r) =>
+            r.date === date &&
+            r.employeeId === user.employeeId &&
+            r.recordKind !== 'multi_shift_rollup'
+        );
+        setFetchedRecords(matches);
         setIsLoadingExisting(false);
       })
-      .catch(() => {
+      .catch((err: any) => {
         if (controller.signal.aborted) return;
-        setFetchedRecord(null);
+        console.warn('Regularization existing-record lookup failed:', err?.code || 'unknown');
+        setFetchedRecords([]);
+        setSubmitError((prev) => prev || 'Unable to verify existing attendance for this date. Please retry.');
         setIsLoadingExisting(false);
       });
 
@@ -75,10 +128,34 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
   }, [isOpen, companyId, user?.employeeId, date]);
 
   const existingRecord = useMemo(() => {
-    if (fetchedRecord) return fetchedRecord;
     if (!user?.employeeId || !date) return null;
-    return attendanceHistory.find((r) => r.date === date && r.employeeId === user.employeeId) || null;
-  }, [fetchedRecord, attendanceHistory, user?.employeeId, date]);
+    if (requiresShiftSelection && !selectedShiftId) return null;
+    const pool =
+      fetchedRecords.length > 0
+        ? fetchedRecords
+        : attendanceHistory.filter(
+            (r) =>
+              r.date === date &&
+              r.employeeId === user.employeeId &&
+              r.recordKind !== 'multi_shift_rollup'
+          );
+    if (selectedShiftId) {
+      const exact = pool.find((r) => String(r.shiftId || '').trim() === selectedShiftId);
+      if (exact) return exact;
+      if (!requiresShiftSelection && pool.length === 1 && !pool[0].shiftId) {
+        return pool[0];
+      }
+      return null;
+    }
+    return pool[0] || null;
+  }, [
+    fetchedRecords,
+    attendanceHistory,
+    user?.employeeId,
+    date,
+    requiresShiftSelection,
+    selectedShiftId,
+  ]);
 
   const existingCheckIn = existingRecord?.checkIn ? String(existingRecord.checkIn).trim() : '';
   const existingCheckOut = existingRecord?.checkOut ? String(existingRecord.checkOut).trim() : '';
@@ -107,6 +184,11 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
     e.preventDefault();
     if (!reason.trim()) return;
 
+    if (shiftSelectionMissing) {
+      setSubmitError(`Multiple shifts apply on ${date}. Please select a shift before submitting.`);
+      return;
+    }
+
     if (punchType === 'Missed Check Out' && !existingCheckIn) {
       setSubmitError(
         `No existing check-in found for ${date}. Select "Both (Full Day Missed)" or "Missed Check In Only" instead.`
@@ -125,6 +207,7 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
           user?.avatarUrl ||
           'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=400&auto=format&fit=crop&q=80',
         date,
+        ...(selectedShiftId ? { shiftId: selectedShiftId } : {}),
         punchType,
         requestedCheckIn: punchType === 'Missed Check Out' ? existingCheckIn : requestedCheckIn.trim(),
         requestedCheckOut:
@@ -145,7 +228,8 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+    <ModalPortal>
+    <div className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
       <div className="bg-white rounded-3xl p-6 sm:p-8 max-w-lg w-full border border-[#E4EAF1] shadow-soft-xl relative max-h-[90vh] overflow-y-auto">
         <button
           type="button"
@@ -223,6 +307,38 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
                 <option value="Missed Check Out">Missed Check Out Only</option>
               </select>
             </div>
+
+            {requiresShiftSelection && (
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="reg-shift-select"
+                  className="text-xs font-bold text-[#172033] flex items-center justify-between gap-2 mb-1"
+                >
+                  <span>Shift (Required for Multi-Shift Date)</span>
+                  {shiftSelectionMissing && (
+                    <span className="text-[11px] font-semibold text-amber-700">Selection required</span>
+                  )}
+                </label>
+                <select
+                  id="reg-shift-select"
+                  aria-label="Shift"
+                  value={selectedShiftId}
+                  onChange={(e) => {
+                    setSelectedShiftId(e.target.value);
+                    setSubmitError(null);
+                  }}
+                  required
+                  className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5]"
+                >
+                  <option value="">Select a shift to regularize...</option>
+                  {applicableShiftsForDate.map((s) => (
+                    <option key={s.shiftId} value={s.shiftId}>
+                      {s.name} ({s.code || s.shiftId} · {s.startTime}–{s.endTime})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div>
               <label className="text-xs font-bold text-[#172033] flex items-center justify-between gap-1 mb-1">
@@ -333,7 +449,7 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || shiftSelectionMissing}
               className="px-6 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#1a4a7f] shadow-soft-xs transition-colors flex items-center gap-2 disabled:opacity-50"
             >
               <Send className="w-3.5 h-3.5 text-[#F5C542]" />
@@ -343,5 +459,6 @@ export const RegularizationModal: React.FC<RegularizationModalProps> = ({
         </form>
       </div>
     </div>
+    </ModalPortal>
   );
 };

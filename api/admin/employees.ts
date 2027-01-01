@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldPath, FieldValue } from 'firebase-admin/firestore';
+import { handleShiftAssignmentsRequest } from './_shiftAssignments.js';
+import { buildInitialLeaveBalanceInTx } from './_leaveFoundation.js';
 import {
   dispatchNotificationSafely,
   resolveCompanyAdminRecipients,
@@ -228,6 +230,185 @@ function validateAndParseGrossSalary(
   };
 }
 
+const OPEN_CLAIM_STATUSES = ['Draft', 'Submitted', 'Returned'] as const;
+const MAX_SAFE_TX_WRITES = 480;
+
+type PendingRequestRollback = {
+  path: string;
+  hasManagerEmployeeId: boolean;
+  managerEmployeeId: any;
+};
+
+type ClaimRollback = {
+  path: string;
+  hasManagerEmployeeId: boolean;
+  managerEmployeeId: any;
+  hasManagerName: boolean;
+  managerName: any;
+};
+
+type PendingWorkflowSnaps = {
+  pendingLeavesSnap: FirebaseFirestore.QuerySnapshot;
+  pendingCancelLeavesSnap: FirebaseFirestore.QuerySnapshot;
+  pendingRegsSnap: FirebaseFirestore.QuerySnapshot;
+  pendingOvertimeSnap: FirebaseFirestore.QuerySnapshot;
+  pendingSettlementsSnap: FirebaseFirestore.QuerySnapshot;
+  openClaimsSnap: FirebaseFirestore.QuerySnapshot;
+};
+
+async function readCompanyOpenWorkflowsInTx(
+  tx: FirebaseFirestore.Transaction,
+  db: FirebaseFirestore.Firestore,
+  companyId: string
+): Promise<PendingWorkflowSnaps> {
+  const [
+    pendingLeavesSnap,
+    pendingCancelLeavesSnap,
+    pendingRegsSnap,
+    pendingOvertimeSnap,
+    pendingSettlementsSnap,
+    openClaimsSnap,
+  ] = await Promise.all([
+    tx.get(db.collection(`companies/${companyId}/leave_requests`).where('status', '==', 'Pending')),
+    tx.get(
+      db
+        .collection(`companies/${companyId}/leave_requests`)
+        .where('cancellationStatus', '==', 'Pending')
+    ),
+    tx.get(
+      db
+        .collection(`companies/${companyId}/regularization_requests`)
+        .where('status', '==', 'Pending')
+    ),
+    tx.get(
+      db
+        .collection(`companies/${companyId}/overtime_requests`)
+        .where('status', '==', 'Pending')
+    ),
+    tx.get(
+      db
+        .collection(`companies/${companyId}/leave_settlement_proposals`)
+        .where('status', 'in', ['Pending_Admin', 'Pending'])
+    ),
+    tx.get(
+      db
+        .collection(`companies/${companyId}/claims`)
+        .where('status', 'in', [...OPEN_CLAIM_STATUSES])
+    ),
+  ]);
+  return {
+    pendingLeavesSnap,
+    pendingCancelLeavesSnap,
+    pendingRegsSnap,
+    pendingOvertimeSnap,
+    pendingSettlementsSnap,
+    openClaimsSnap,
+  };
+}
+
+function syncWorkflowsForEmployeeMapInTx(
+  tx: FirebaseFirestore.Transaction,
+  snaps: PendingWorkflowSnaps,
+  employeeTargetMap: Map<string, { managerEmployeeId: string | null; managerName: string }>,
+  pendingRequestRollbacks: PendingRequestRollback[],
+  claimRollbacks: ClaimRollback[],
+  baseWriteCount: number
+) {
+  if (employeeTargetMap.size === 0) return;
+
+  const seenReqPaths = new Set<string>();
+  const plannedReqUpdates: Array<{
+    docSnap: FirebaseFirestore.QueryDocumentSnapshot;
+    targetMgrId: string | null;
+  }> = [];
+
+  const collectReqDocs = (docs: FirebaseFirestore.QueryDocumentSnapshot[]) => {
+    for (const docSnap of docs) {
+      if (seenReqPaths.has(docSnap.ref.path)) continue;
+      const d = docSnap.data();
+      const empUpper = String(d?.employeeId || '').trim().toUpperCase();
+      const target = employeeTargetMap.get(empUpper);
+      if (!target) continue;
+      if (
+        normalizeOptionalEmployeeId(d?.managerEmployeeId) ===
+        normalizeOptionalEmployeeId(target.managerEmployeeId)
+      ) {
+        continue;
+      }
+      seenReqPaths.add(docSnap.ref.path);
+      plannedReqUpdates.push({ docSnap, targetMgrId: target.managerEmployeeId });
+    }
+  };
+
+  collectReqDocs(snaps.pendingLeavesSnap.docs);
+  collectReqDocs(snaps.pendingCancelLeavesSnap.docs);
+  collectReqDocs(snaps.pendingRegsSnap.docs);
+  collectReqDocs(snaps.pendingOvertimeSnap.docs);
+  collectReqDocs(snaps.pendingSettlementsSnap.docs);
+
+  const seenClaimPaths = new Set<string>();
+  const plannedClaimUpdates: Array<{
+    docSnap: FirebaseFirestore.QueryDocumentSnapshot;
+    targetMgrId: string | null;
+    targetMgrName: string;
+  }> = [];
+
+  for (const cl of snaps.openClaimsSnap.docs) {
+    if (seenClaimPaths.has(cl.ref.path)) continue;
+    const d = cl.data();
+    const st = String(d?.status || '');
+    if (st !== 'Draft' && st !== 'Submitted' && st !== 'Returned') continue;
+    const empUpper = String(d?.employeeId || '').trim().toUpperCase();
+    const target = employeeTargetMap.get(empUpper);
+    if (!target) continue;
+    const curMgrNorm = normalizeOptionalEmployeeId(d?.managerEmployeeId);
+    const nextMgrNorm = normalizeOptionalEmployeeId(target.managerEmployeeId);
+    if (curMgrNorm === nextMgrNorm && String(d?.managerName || '') === target.managerName) {
+      continue;
+    }
+    seenClaimPaths.add(cl.ref.path);
+    plannedClaimUpdates.push({
+      docSnap: cl,
+      targetMgrId: target.managerEmployeeId,
+      targetMgrName: target.managerName,
+    });
+  }
+
+  const totalWrites = baseWriteCount + plannedReqUpdates.length + plannedClaimUpdates.length;
+  if (totalWrites > MAX_SAFE_TX_WRITES) {
+    const err: any = new Error(
+      `Reassignment affects ${totalWrites} records, exceeding the safe single-transaction limit (${MAX_SAFE_TX_WRITES}). Please reassign subordinates in smaller batches.`
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  for (const item of plannedReqUpdates) {
+    const d = item.docSnap.data();
+    pendingRequestRollbacks.push({
+      path: item.docSnap.ref.path,
+      hasManagerEmployeeId: Object.prototype.hasOwnProperty.call(d, 'managerEmployeeId'),
+      managerEmployeeId: d.managerEmployeeId,
+    });
+    tx.update(item.docSnap.ref, { managerEmployeeId: normalizeOptionalEmployeeId(item.targetMgrId) });
+  }
+
+  for (const item of plannedClaimUpdates) {
+    const d = item.docSnap.data();
+    claimRollbacks.push({
+      path: item.docSnap.ref.path,
+      hasManagerEmployeeId: Object.prototype.hasOwnProperty.call(d, 'managerEmployeeId'),
+      managerEmployeeId: d.managerEmployeeId,
+      hasManagerName: Object.prototype.hasOwnProperty.call(d, 'managerName'),
+      managerName: d.managerName,
+    });
+    tx.update(item.docSnap.ref, {
+      managerEmployeeId: normalizeOptionalEmployeeId(item.targetMgrId),
+      managerName: item.targetMgrName,
+    });
+  }
+}
+
 function validateDatesOrder(joiningDate: string | null | undefined, relievingDate: string | null | undefined): string | null {
   if (joiningDate && !isValidIsoDate(joiningDate)) {
     return `Invalid joiningDate "${joiningDate}". Expected valid YYYY-MM-DD calendar date.`;
@@ -242,6 +423,10 @@ function validateDatesOrder(joiningDate: string | null | undefined, relievingDat
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  const op = String((req.query as Record<string, any>)?.op || (req.body as Record<string, any>)?.op || '').trim();
+  if (op === 'shift-assignments') {
+    return handleShiftAssignmentsRequest(req, res);
+  }
   if (req.method !== 'POST') {
     return sendJson(res, 405, { error: 'Method not allowed.' });
   }
@@ -257,8 +442,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const auth = getAdminAuth();
   const clientIp = getClientIp(req);
   const { action, payload, employees: batchRows } = (req.body || {}) as {
-    action?: 'create' | 'update' | 'set_status' | 'reset_password' | 'bulk_import' | 'toggle_geofence';
-    payload?: EmployeeInputPayload;
+    action?:
+    | 'create'
+    | 'update'
+    | 'set_status'
+    | 'reset_password'
+    | 'bulk_import'
+    | 'toggle_geofence'
+    | 'normalize_manager_ids';
+    payload?: EmployeeInputPayload & { batchSize?: number; dryRun?: boolean };
     employees?: EmployeeInputPayload[];
   };
 
@@ -288,8 +480,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         initialStatus === 'Inactive'
           ? (typeof p.relievingDate === 'string' && p.relievingDate.trim() ? p.relievingDate.trim() : istToday)
           : p.relievingDate
-          ? String(p.relievingDate).trim()
-          : null;
+            ? String(p.relievingDate).trim()
+            : null;
       const dateErr = validateDatesOrder(joiningDate, rawRelievingDate);
       if (dateErr) {
         return sendJson(res, 400, { error: dateErr });
@@ -328,7 +520,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           return sendJson(res, 400, { error: 'An employee cannot report to themselves.' });
         }
         const mgrSnap = await db.doc(`companies/${caller.companyId}/employees/${managerEmployeeId}`).get();
-        if (!mgrSnap.exists || mgrSnap.data()?.role !== 'manager' || mgrSnap.data()?.status === 'Inactive') {
+        if (
+          !mgrSnap.exists ||
+          String(mgrSnap.data()?.role || '').trim().toLowerCase() !== 'manager' ||
+          mgrSnap.data()?.status === 'Inactive'
+        ) {
           return sendJson(res, 400, {
             error: `Selected reporting manager (${managerEmployeeId}) must be an active Manager in this company.`,
           });
@@ -410,19 +606,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           relievingDate: rawRelievingDate,
           managerEmployeeId,
           manager: managerEmployeeId ? managerDisplayName : 'Executive Management',
-          shift: (p.shift || 'General Shift (09:00 AM - 05:30 PM)').trim(),
+          shift: (p.shift || 'Assigned Shift').trim(),
           status: initialStatus,
           geofenceEnabled: p.geofenceEnabled !== false,
           assignedGeofence:
             p.geofenceEnabled !== false
-              ? p.assignedGeofence || 'Science & Industrial Resources (Chromepet, Tambaram • 2km)'
+              ? p.assignedGeofence || 'Office Geofence'
               : 'Exempted / Flexible',
           ...(gsCheck.mode === 'set'
             ? {
-                grossSalary: gsCheck.rupees,
-                grossSalaryPaise: gsCheck.paise,
-                moneyPrecisionVersion: MONEY_PRECISION_VERSION,
-              }
+              grossSalary: gsCheck.rupees,
+              grossSalaryPaise: gsCheck.paise,
+              moneyPrecisionVersion: MONEY_PRECISION_VERSION,
+            }
             : {}),
           avatarUrl: `https://ui-avatars.com/api/?name=${encodeURIComponent(fullName)}&background=123B66&color=fff`,
           todayStatus: 'Absent',
@@ -433,14 +629,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           updatedAt: nowIso,
         };
 
-        let pendingLimitWarning: {
+        const pendingLimitWarning = await db.runTransaction<{
           warningLevel: string;
           usagePercent: number;
           activeCount: number;
           maxLimit: number;
-        } | null = null;
-
-        await db.runTransaction(async (tx) => {
+        } | null>(async (tx) => {
+          let txLimitWarning: {
+            warningLevel: string;
+            usagePercent: number;
+            activeCount: number;
+            maxLimit: number;
+          } | null = null;
           const [txEmpSnap, txMapSnap] = await Promise.all([tx.get(empRef), tx.get(mapRef)]);
           if (txEmpSnap.exists || txMapSnap.exists) {
             const dupErr: any = new Error(`Employee ID ${empId} already exists in this company.`);
@@ -450,7 +650,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
           if (managerEmployeeId) {
             const txMgrSnap = await tx.get(db.doc(`companies/${caller.companyId}/employees/${managerEmployeeId}`));
-            if (!txMgrSnap.exists || txMgrSnap.data()?.role !== 'manager' || txMgrSnap.data()?.status === 'Inactive') {
+            if (
+              !txMgrSnap.exists ||
+              String(txMgrSnap.data()?.role || '').trim().toLowerCase() !== 'manager' ||
+              txMgrSnap.data()?.status === 'Inactive'
+            ) {
               const mgrErr: any = new Error(`Selected reporting manager (${managerEmployeeId}) is no longer active.`);
               mgrErr.statusCode = 400;
               throw mgrErr;
@@ -468,11 +672,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             }
           }
 
-          // Phase B2: Concurrency-safe employee limit check inside transaction
+          // Phase B2: Concurrency-safe employee limit check inside transaction (projected role/status only)
           if (initialStatus !== 'Inactive' && preCreateMaxLimit !== null) {
             const [compTxSnap, empsTxSnap] = await Promise.all([
               tx.get(db.doc(`companies/${caller.companyId}`)),
-              tx.get(db.collection(`companies/${caller.companyId}/employees`)),
+              tx.get(
+                db
+                  .collection(`companies/${caller.companyId}/employees`)
+                  .where('role', 'in', ['employee', 'manager', 'Employee', 'Manager'])
+                  .select('role', 'status')
+              ),
             ]);
             const txLimit = compTxSnap.data()?.subscription?.maxEmployeeLimit;
             if (typeof txLimit === 'number' && Number.isInteger(txLimit) && txLimit > 0) {
@@ -489,15 +698,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               }
               const nextUsage = computeEmployeeUsage(txActiveCount + 1, txLimit);
               if (nextUsage.warningLevel !== 'none') {
-                pendingLimitWarning = {
+                txLimitWarning = {
                   warningLevel: nextUsage.warningLevel,
                   usagePercent: nextUsage.usagePercent,
                   activeCount: nextUsage.activeCount,
-                  maxLimit: nextUsage.maxLimit,
+                  maxLimit: txLimit,
                 };
               }
             }
           }
+
+          const initialLeaveBal = await buildInitialLeaveBalanceInTx(tx, db, {
+            companyId: caller.companyId,
+            employeeId: empId,
+            targetDate: nowIso.slice(0, 10),
+            nowIso,
+          });
+
+          const createWorkflowSnaps =
+            subSnaps.length > 0
+              ? await readCompanyOpenWorkflowsInTx(tx, db, caller.companyId)
+              : null;
 
           tx.create(mapRef, {
             companyId: caller.companyId,
@@ -512,24 +733,31 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             createdAt: FieldValue.serverTimestamp(),
           });
           tx.create(empRef, employeeDoc);
-          tx.create(db.doc(`companies/${caller.companyId}/leave_balances/${empId}`), {
-            companyId: caller.companyId,
-            employeeId: empId,
-            casualLeave: { available: 12, total: 12, used: 0 },
-            sickLeave: { available: 8, total: 8, used: 0 },
-            earnedLeave: { available: 18, total: 18, used: 0 },
-            permissionsRemaining: 2,
-            permissionsTotal: 2,
-            updatedAt: nowIso,
-          });
+          tx.create(db.doc(`companies/${caller.companyId}/leave_balances/${empId}`), initialLeaveBal);
 
           const selfManagerLabel = `${fullName} (${employeeDoc.designation})`;
+          const createSubTargetMap = new Map<string, { managerEmployeeId: string | null; managerName: string }>();
           for (const subSnap of subSnaps) {
             tx.update(subSnap.ref, {
               managerEmployeeId: empId,
               manager: selfManagerLabel,
               updatedAt: nowIso,
             });
+            createSubTargetMap.set(subSnap.id.toUpperCase(), {
+              managerEmployeeId: empId,
+              managerName: selfManagerLabel,
+            });
+          }
+
+          if (createWorkflowSnaps && createSubTargetMap.size > 0) {
+            syncWorkflowsForEmployeeMapInTx(
+              tx,
+              createWorkflowSnaps,
+              createSubTargetMap,
+              [],
+              [],
+              4 + subSnaps.length
+            );
           }
 
           appendAuditLogInTx(tx, db, {
@@ -548,6 +776,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               subordinatesAssignedCount: uniqueSubIds.length,
             },
           });
+
+          return txLimitWarning;
         });
 
         const admins = await resolveCompanyAdminRecipients(db, caller.companyId);
@@ -640,12 +870,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return sendJson(res, 403, { error: 'Cannot modify Company Admin through employee editor.' });
       }
 
+      const rawPreRole = String(preExisting.role || '').trim().toLowerCase();
+      const rawParamRole = typeof p.role === 'string' ? p.role.trim().toLowerCase() : '';
       const nextRole: 'employee' | 'manager' =
-        p.role === 'manager' || p.isManager
+        rawParamRole === 'manager' || p.isManager === true
           ? 'manager'
-          : p.role === 'employee' || p.isManager === false
-          ? 'employee'
-          : preExisting.role;
+          : rawParamRole === 'employee' || p.isManager === false
+            ? 'employee'
+            : rawPreRole === 'manager'
+              ? 'manager'
+              : 'employee';
       const nextStatus: 'Active' | 'On Probation' | 'Inactive' = p.status || preExisting.status;
       const nextJoiningDate = p.joiningDate !== undefined ? String(p.joiningDate).trim() : String(preExisting.joiningDate || '').trim();
       const istToday = getIstNowParts().dateStr;
@@ -680,7 +914,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             return sendJson(res, 400, { error: 'Employee cannot be assigned as their own manager.' });
           }
           const mgrSnap = await db.doc(`companies/${caller.companyId}/employees/${nextManagerId}`).get();
-          if (!mgrSnap.exists || mgrSnap.data()?.role !== 'manager' || mgrSnap.data()?.status === 'Inactive') {
+          if (
+            !mgrSnap.exists ||
+            String(mgrSnap.data()?.role || '').trim().toLowerCase() !== 'manager' ||
+            mgrSnap.data()?.status === 'Inactive'
+          ) {
             return sendJson(res, 400, { error: `Invalid reporting manager ${nextManagerId}.` });
           }
           nextManagerDisplay = `${mgrSnap.data()?.fullName} (${mgrSnap.data()?.designation || 'Manager'})`;
@@ -696,7 +934,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           return sendJson(res, 400, { error: 'Cannot reassign subordinates to the same employee.' });
         }
         const repMgrSnap = await db.doc(`companies/${caller.companyId}/employees/${reassignManagerId}`).get();
-        if (!repMgrSnap.exists || repMgrSnap.data()?.role !== 'manager' || repMgrSnap.data()?.status === 'Inactive') {
+        if (
+          !repMgrSnap.exists ||
+          String(repMgrSnap.data()?.role || '').trim().toLowerCase() !== 'manager' ||
+          repMgrSnap.data()?.status === 'Inactive'
+        ) {
           return sendJson(res, 400, { error: `Reassignment target (${reassignManagerId}) must be an active Manager.` });
         }
       }
@@ -723,30 +965,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const nowIso = new Date().toISOString();
       return await withEmployeeAuthLock(db, caller.companyId, empId, 'admin_update', async () => {
         const txOutcome = await db.runTransaction(async (tx) => {
-          const [empSnap, mapSnap, allCompanyEmpsSnap, pendingLeavesSnap, pendingRegsSnap, openClaimsSnap, compSnapForUpdate] =
-            await Promise.all([
-              tx.get(empRef),
-              tx.get(mapRef),
-              tx.get(db.collection(`companies/${caller.companyId}/employees`)),
-              tx.get(
-                db
-                  .collection(`companies/${caller.companyId}/leave_requests`)
-                  .where('employeeId', '==', empId)
-                  .where('status', '==', 'Pending')
-              ),
-              tx.get(
-                db
-                  .collection(`companies/${caller.companyId}/regularization_requests`)
-                  .where('employeeId', '==', empId)
-                  .where('status', '==', 'Pending')
-              ),
-              tx.get(
-                db
-                  .collection(`companies/${caller.companyId}/claims`)
-                  .where('employeeId', '==', empId)
-              ),
-              tx.get(db.doc(`companies/${caller.companyId}`)),
-            ]);
+          const [
+            empSnap,
+            mapSnap,
+            allCompanyEmpsSnap,
+            compSnapForUpdate,
+          ] = await Promise.all([
+            tx.get(empRef),
+            tx.get(mapRef),
+            tx.get(
+              db
+                .collection(`companies/${caller.companyId}/employees`)
+                .select('employeeId', 'role', 'status', 'managerEmployeeId', 'manager', 'fullName', 'designation', 'updatedAt')
+            ),
+            tx.get(db.doc(`companies/${caller.companyId}`)),
+          ]);
           if (empSnap.exists) {
             const existingForCap = empSnap.data()!;
             const resolvedNextStatus = p.status !== undefined ? p.status : existingForCap.status;
@@ -779,7 +1012,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           let reassignLabel = 'Executive Management';
           if (reassignManagerId) {
             const repDoc = allCompanyEmpsSnap.docs.find((d) => d.id.toUpperCase() === reassignManagerId)?.data();
-            if (!repDoc || repDoc.role !== 'manager' || repDoc.status === 'Inactive') {
+            if (
+              !repDoc ||
+              String(repDoc.role || '').trim().toLowerCase() !== 'manager' ||
+              repDoc.status === 'Inactive'
+            ) {
               const err: any = new Error(`Reassignment manager (${reassignManagerId}) is invalid or inactive.`);
               err.statusCode = 400;
               throw err;
@@ -837,14 +1074,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               gsCheck.mode === 'clear'
                 ? null
                 : gsCheck.mode === 'set'
-                ? gsCheck.rupees
-                : existing.grossSalary,
+                  ? gsCheck.rupees
+                  : existing.grossSalary,
             grossSalaryPaise:
               gsCheck.mode === 'clear'
                 ? null
                 : gsCheck.mode === 'set'
-                ? gsCheck.paise
-                : existing.grossSalaryPaise,
+                  ? gsCheck.paise
+                  : existing.grossSalaryPaise,
             moneyPrecisionVersion:
               gsCheck.mode === 'set' ? MONEY_PRECISION_VERSION : existing.moneyPrecisionVersion,
           };
@@ -875,18 +1112,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             });
           };
 
-          const pendingRequestRollbacks: Array<{
-            path: string;
-            hasManagerEmployeeId: boolean;
-            managerEmployeeId: any;
-          }> = [];
-          const claimRollbacks: Array<{
-            path: string;
-            hasManagerEmployeeId: boolean;
-            managerEmployeeId: any;
-            hasManagerName: boolean;
-            managerName: any;
-          }> = [];
+          const prevMgrNorm = normalizeOptionalEmployeeId(existing.managerEmployeeId);
+          const directMgrChanged = prevMgrNorm !== nextManagerId;
+          const isManagerDemotedOrDeactivated =
+            String(existing.role || '').trim().toLowerCase() === 'manager' &&
+            (nextRole !== 'manager' || nextStatus === 'Inactive');
+          const isManagerSubordinateEdit =
+            !isManagerDemotedOrDeactivated && nextRole === 'manager' && Array.isArray(p.subordinateIds);
+
+          const existingSubDocs = allCompanyEmpsSnap.docs.filter(
+            (d) => normalizeOptionalEmployeeId(d.data()?.managerEmployeeId) === empId
+          );
+          const needsWorkflowSync =
+            directMgrChanged ||
+            (isManagerDemotedOrDeactivated && existingSubDocs.length > 0) ||
+            (isManagerSubordinateEdit && (existingSubDocs.length > 0 || requestedSubIds.length > 0));
+
+          const updateWorkflowSnaps = needsWorkflowSync
+            ? await readCompanyOpenWorkflowsInTx(tx, db, caller.companyId)
+            : null;
+
+          const pendingRequestRollbacks: PendingRequestRollback[] = [];
+          const claimRollbacks: ClaimRollback[] = [];
 
           tx.update(empRef, updates);
           if ((roleChanged || statusChanged) && mapSnap.exists) {
@@ -894,19 +1141,39 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           }
 
           // Normalize & update direct subordinate reports deterministically (case-insensitive)
-          const existingSubDocs = allCompanyEmpsSnap.docs.filter(
-            (d) => normalizeOptionalEmployeeId(d.data()?.managerEmployeeId) === empId
-          );
+          const workflowTargetMap = new Map<
+            string,
+            { managerEmployeeId: string | null; managerName: string }
+          >();
 
-          if (nextRole === 'manager' && Array.isArray(p.subordinateIds)) {
+          if (isManagerDemotedOrDeactivated) {
+            for (const docSnap of existingSubDocs) {
+              captureSubordinateSnapshot(docSnap);
+              const targetMgr = reassignManagerId || null;
+              tx.update(docSnap.ref, {
+                managerEmployeeId: targetMgr,
+                manager: reassignLabel,
+                updatedAt: nowIso,
+              });
+              workflowTargetMap.set(docSnap.id.toUpperCase(), {
+                managerEmployeeId: targetMgr,
+                managerName: reassignLabel,
+              });
+            }
+          } else if (isManagerSubordinateEdit) {
             const selectedSet = new Set(requestedSubIds);
             for (const docSnap of existingSubDocs) {
               if (!selectedSet.has(docSnap.id.toUpperCase())) {
                 captureSubordinateSnapshot(docSnap);
+                const targetMgr = reassignManagerId || null;
                 tx.update(docSnap.ref, {
-                  managerEmployeeId: reassignManagerId || null,
+                  managerEmployeeId: targetMgr,
                   manager: reassignLabel,
                   updatedAt: nowIso,
+                });
+                workflowTargetMap.set(docSnap.id.toUpperCase(), {
+                  managerEmployeeId: targetMgr,
+                  managerName: reassignLabel,
                 });
               }
             }
@@ -924,56 +1191,29 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 manager: selfLabel,
                 updatedAt: nowIso,
               });
-            }
-          } else if (existing.role === 'manager' && nextRole !== 'manager') {
-            for (const docSnap of existingSubDocs) {
-              captureSubordinateSnapshot(docSnap);
-              tx.update(docSnap.ref, {
-                managerEmployeeId: reassignManagerId || null,
-                manager: reassignLabel,
-                updatedAt: nowIso,
+              workflowTargetMap.set(subDoc.id.toUpperCase(), {
+                managerEmployeeId: empId,
+                managerName: selfLabel,
               });
             }
           }
 
-          // Sync pending workflows if employee's reporting manager changed
-          const prevMgrNorm = normalizeOptionalEmployeeId(existing.managerEmployeeId);
-          if (prevMgrNorm !== nextManagerId) {
-            for (const lr of pendingLeavesSnap.docs) {
-              const d = lr.data();
-              pendingRequestRollbacks.push({
-                path: lr.ref.path,
-                hasManagerEmployeeId: Object.prototype.hasOwnProperty.call(d, 'managerEmployeeId'),
-                managerEmployeeId: d.managerEmployeeId,
-              });
-              tx.update(lr.ref, { managerEmployeeId: nextManagerId });
-            }
-            for (const rr of pendingRegsSnap.docs) {
-              const d = rr.data();
-              pendingRequestRollbacks.push({
-                path: rr.ref.path,
-                hasManagerEmployeeId: Object.prototype.hasOwnProperty.call(d, 'managerEmployeeId'),
-                managerEmployeeId: d.managerEmployeeId,
-              });
-              tx.update(rr.ref, { managerEmployeeId: nextManagerId });
-            }
-            for (const cl of openClaimsSnap.docs) {
-              const d = cl.data();
-              const st = String(d?.status || '');
-              if (st === 'Draft' || st === 'Submitted' || st === 'Returned') {
-                claimRollbacks.push({
-                  path: cl.ref.path,
-                  hasManagerEmployeeId: Object.prototype.hasOwnProperty.call(d, 'managerEmployeeId'),
-                  managerEmployeeId: d.managerEmployeeId,
-                  hasManagerName: Object.prototype.hasOwnProperty.call(d, 'managerName'),
-                  managerName: d.managerName,
-                });
-                tx.update(cl.ref, {
-                  managerEmployeeId: nextManagerId || null,
-                  managerName: nextManagerDisplay,
-                });
-              }
-            }
+          if (directMgrChanged) {
+            workflowTargetMap.set(empId.toUpperCase(), {
+              managerEmployeeId: nextManagerId,
+              managerName: nextManagerDisplay,
+            });
+          }
+
+          if (updateWorkflowSnaps && workflowTargetMap.size > 0) {
+            syncWorkflowsForEmployeeMapInTx(
+              tx,
+              updateWorkflowSnaps,
+              workflowTargetMap,
+              pendingRequestRollbacks,
+              claimRollbacks,
+              3 + subordinateRollbackMap.size
+            );
           }
 
           const beforeSnap = sanitizeEmployeeAuditSnapshot(existing)!;
@@ -1034,10 +1274,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             await auth.revokeRefreshTokens(uid);
           } catch (authErr: any) {
             if (authClaimsUpdated) {
-              await auth.setCustomUserClaims(uid, prevClaims).catch(() => {});
+              await auth.setCustomUserClaims(uid, prevClaims).catch(() => { });
             }
             if (authDisabledUpdated) {
-              await auth.updateUser(uid, { disabled: txOutcome.existing.status === 'Inactive' }).catch(() => {});
+              await auth.updateUser(uid, { disabled: txOutcome.existing.status === 'Inactive' }).catch(() => { });
             }
             await db
               .runTransaction(async (tx) => {
@@ -1147,7 +1387,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           const nextAssigned = nextGeo
             ? prevAssigned && prevAssigned !== 'Exempted / Flexible'
               ? prevAssigned
-              : 'Science & Industrial Resources (Chromepet, Tambaram • 2km)'
+              : 'Office Geofence'
             : 'Exempted / Flexible';
 
           tx.update(empRef, {
@@ -1188,7 +1428,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             tx.get(empRef),
             tx.get(mapRef),
             tx.get(db.doc(`companies/${caller.companyId}`)),
-            tx.get(db.collection(`companies/${caller.companyId}/employees`)),
+            tx.get(
+              db
+                .collection(`companies/${caller.companyId}/employees`)
+                .where('role', 'in', ['employee', 'manager', 'Employee', 'Manager'])
+                .select('role', 'status', 'managerEmployeeId', 'manager', 'updatedAt')
+            ),
           ]);
           if (!snap.exists) {
             const err: any = new Error('Employee not found.');
@@ -1247,10 +1492,73 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             if (p.relieveNotes !== undefined) statusUpdate.relieveNotes = String(p.relieveNotes).slice(0, 500);
           }
 
+          const isManagerDeactivating =
+            String(emp.role || '').trim().toLowerCase() === 'manager' && nextStatus === 'Inactive';
+          const deactivatingSubDocs = isManagerDeactivating
+            ? empsSnapStatus.docs.filter(
+              (d) => normalizeOptionalEmployeeId(d.data()?.managerEmployeeId) === empId
+            )
+            : [];
+          const statusWorkflowSnaps =
+            deactivatingSubDocs.length > 0
+              ? await readCompanyOpenWorkflowsInTx(tx, db, caller.companyId)
+              : null;
+
+          const statusSubordinateRollbacks: Array<{
+            path: string;
+            hasManagerEmployeeId: boolean;
+            managerEmployeeId: any;
+            hasManager: boolean;
+            manager: any;
+            hasUpdatedAt: boolean;
+            updatedAt: any;
+          }> = [];
+          const statusPendingRequestRollbacks: PendingRequestRollback[] = [];
+          const statusClaimRollbacks: ClaimRollback[] = [];
+
           tx.update(empRef, statusUpdate);
           if (mapSnap.exists) {
             tx.update(mapRef, { authVersion: nextVersion });
           }
+
+          if (deactivatingSubDocs.length > 0) {
+            const deactTargetMap = new Map<
+              string,
+              { managerEmployeeId: string | null; managerName: string }
+            >();
+            for (const docSnap of deactivatingSubDocs) {
+              const d = docSnap.data();
+              statusSubordinateRollbacks.push({
+                path: docSnap.ref.path,
+                hasManagerEmployeeId: Object.prototype.hasOwnProperty.call(d, 'managerEmployeeId'),
+                managerEmployeeId: d.managerEmployeeId,
+                hasManager: Object.prototype.hasOwnProperty.call(d, 'manager'),
+                manager: d.manager,
+                hasUpdatedAt: Object.prototype.hasOwnProperty.call(d, 'updatedAt'),
+                updatedAt: d.updatedAt,
+              });
+              tx.update(docSnap.ref, {
+                managerEmployeeId: null,
+                manager: 'Executive Management',
+                updatedAt: nowIso,
+              });
+              deactTargetMap.set(docSnap.id.toUpperCase(), {
+                managerEmployeeId: null,
+                managerName: 'Executive Management',
+              });
+            }
+            if (statusWorkflowSnaps) {
+              syncWorkflowsForEmployeeMapInTx(
+                tx,
+                statusWorkflowSnaps,
+                deactTargetMap,
+                statusPendingRequestRollbacks,
+                statusClaimRollbacks,
+                3 + statusSubordinateRollbacks.length
+              );
+            }
+          }
+
           appendAuditLogInTx(tx, db, {
             companyId: caller.companyId,
             actorEmployeeId: caller.employeeId,
@@ -1272,6 +1580,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             details: {
               nextStatus,
               relievingDate: nextRelievingDate,
+              reassignedSubordinatesCount: deactivatingSubDocs.length,
               ...(p.relieveReason ? { relieveReason: String(p.relieveReason).slice(0, 160) } : {}),
             },
           });
@@ -1283,6 +1592,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             nextRelievingDate,
             prevVersion,
             nextVersion,
+            subordinateRollbacks: statusSubordinateRollbacks,
+            pendingRequestRollbacks: statusPendingRequestRollbacks,
+            claimRollbacks: statusClaimRollbacks,
           };
         });
 
@@ -1309,16 +1621,46 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             await auth.revokeRefreshTokens(uid);
           } catch (authErr: any) {
             if (authClaimsUpdated) {
-              await auth.setCustomUserClaims(uid, prevClaims).catch(() => {});
+              await auth.setCustomUserClaims(uid, prevClaims).catch(() => { });
             }
             if (authDisabledUpdated) {
-              await auth.updateUser(uid, { disabled: statusTx.emp.status === 'Inactive' }).catch(() => {});
+              await auth.updateUser(uid, { disabled: statusTx.emp.status === 'Inactive' }).catch(() => { });
             }
             await db
               .runTransaction(async (tx) => {
+                const [subSnaps, reqSnaps, claimSnaps] = await Promise.all([
+                  Promise.all(statusTx.subordinateRollbacks.map((s) => tx.get(db.doc(s.path)))),
+                  Promise.all(statusTx.pendingRequestRollbacks.map((r) => tx.get(db.doc(r.path)))),
+                  Promise.all(statusTx.claimRollbacks.map((c) => tx.get(db.doc(c.path)))),
+                ]);
+
                 tx.set(empRef, statusTx.emp);
                 if (statusTx.hasMap) {
                   tx.update(mapRef, { authVersion: statusTx.prevVersion });
+                }
+                for (let i = 0; i < statusTx.subordinateRollbacks.length; i++) {
+                  if (!subSnaps[i].exists) continue;
+                  const s = statusTx.subordinateRollbacks[i];
+                  tx.update(db.doc(s.path), {
+                    managerEmployeeId: s.hasManagerEmployeeId ? s.managerEmployeeId : FieldValue.delete(),
+                    manager: s.hasManager ? s.manager : FieldValue.delete(),
+                    updatedAt: s.hasUpdatedAt ? s.updatedAt : FieldValue.delete(),
+                  });
+                }
+                for (let i = 0; i < statusTx.pendingRequestRollbacks.length; i++) {
+                  if (!reqSnaps[i].exists) continue;
+                  const r = statusTx.pendingRequestRollbacks[i];
+                  tx.update(db.doc(r.path), {
+                    managerEmployeeId: r.hasManagerEmployeeId ? r.managerEmployeeId : FieldValue.delete(),
+                  });
+                }
+                for (let i = 0; i < statusTx.claimRollbacks.length; i++) {
+                  if (!claimSnaps[i].exists) continue;
+                  const c = statusTx.claimRollbacks[i];
+                  tx.update(db.doc(c.path), {
+                    managerEmployeeId: c.hasManagerEmployeeId ? c.managerEmployeeId : FieldValue.delete(),
+                    managerName: c.hasManagerName ? c.managerName : FieldValue.delete(),
+                  });
                 }
                 appendAuditLogInTx(tx, db, {
                   companyId: caller.companyId,
@@ -1601,23 +1943,36 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     if (action === 'bulk_import') {
+      const MAX_BULK_IMPORT_ROWS = 50;
       const rows = Array.isArray(batchRows) ? batchRows : [];
       if (rows.length === 0) {
         return sendJson(res, 400, { error: 'No employees provided in bulk import.' });
+      }
+      if (rows.length > MAX_BULK_IMPORT_ROWS) {
+        return sendJson(res, 400, {
+          error: `Bulk import is limited to a maximum of ${MAX_BULK_IMPORT_ROWS} employees per request (received ${rows.length}).`,
+        });
       }
 
       const created: Array<{ employeeId: string; fullName: string; tempPassword: string }> = [];
       const errors: Array<{ employeeId: string; reason: string }> = [];
 
       // Load existing company managers so CSV Manager Name or Employee ID both resolve deterministically
-      const existingMgrSnap = await db
-        .collection(`companies/${caller.companyId}/employees`)
-        .where('role', '==', 'manager')
-        .get();
+      const [existingMgrSnap, preImportCompSnap] = await Promise.all([
+        db
+          .collection(`companies/${caller.companyId}/employees`)
+          .where('role', 'in', ['manager', 'Manager'])
+          .select('employeeId', 'fullName', 'designation', 'status')
+          .get(),
+        db.doc(`companies/${caller.companyId}`).get(),
+      ]);
+      const preImportMaxLimit = preImportCompSnap.data()?.subscription?.maxEmployeeLimit;
+      const hasImportEmployeeCap =
+        typeof preImportMaxLimit === 'number' && Number.isInteger(preImportMaxLimit) && preImportMaxLimit > 0;
       const managerPool: ManagerDirectoryRef[] = existingMgrSnap.docs.map((d) => {
         const data = d.data();
         return {
-          employeeId: String(data.employeeId || d.id),
+          employeeId: normalizeEmployeeId(String(data.employeeId || d.id)),
           fullName: String(data.fullName || ''),
           designation: data.designation ? String(data.designation) : undefined,
           status: data.status ? String(data.status) : 'Active',
@@ -1625,12 +1980,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
 
       const seenBatchIds = new Set<string>();
+      const isRowMgr = (r: EmployeeInputPayload) =>
+        String(r.role || '').trim().toLowerCase() === 'manager' || Boolean(r.isManager);
       const sorted = [...rows].sort((a, b) =>
-        Number(a.role === 'manager' || Boolean(a.isManager)) < Number(b.role === 'manager' || Boolean(b.isManager))
+        Number(isRowMgr(a)) < Number(isRowMgr(b))
           ? 1
-          : Number(a.role === 'manager' || Boolean(a.isManager)) > Number(b.role === 'manager' || Boolean(b.isManager))
-          ? -1
-          : 0
+          : Number(isRowMgr(a)) > Number(isRowMgr(b))
+            ? -1
+            : 0
       );
 
       for (const row of sorted) {
@@ -1665,13 +2022,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           continue;
         }
 
-        const targetRole: 'employee' | 'manager' = row.role === 'manager' || row.isManager ? 'manager' : 'employee';
+        const targetRole: 'employee' | 'manager' = isRowMgr(row) ? 'manager' : 'employee';
         const rawManagerInput =
           row.managerRef !== undefined
             ? row.managerRef
             : row.managerEmployeeId !== undefined && row.managerEmployeeId !== null
-            ? row.managerEmployeeId
-            : row.manager;
+              ? row.managerEmployeeId
+              : row.manager;
 
         const mgrResolution =
           targetRole === 'manager' && !rawManagerInput
@@ -1690,7 +2047,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           continue;
         }
 
-        const managerEmployeeId = mgrResolution.resolvedId;
+        const managerEmployeeId = normalizeOptionalEmployeeId(mgrResolution.resolvedId);
         const managerDisplay = mgrResolution.displayName;
         const designation = (row.designation || (targetRole === 'manager' ? 'Manager' : 'Specialist')).trim();
         const tempPassword =
@@ -1732,19 +2089,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             relievingDate: null,
             managerEmployeeId,
             manager: managerDisplay,
-            shift: (row.shift || 'General Shift (09:00 AM - 05:30 PM)').trim(),
+            shift: (row.shift || 'Assigned Shift').trim(),
             status: 'Active',
             geofenceEnabled: row.geofenceEnabled !== false,
             assignedGeofence:
               row.geofenceEnabled !== false
-                ? row.assignedGeofence || 'Science & Industrial Resources (Chromepet, Tambaram • 2km)'
+                ? row.assignedGeofence || 'Office Geofence'
                 : 'Exempted / Flexible',
             ...(gsCheck.mode === 'set'
               ? {
-                  grossSalary: gsCheck.rupees,
-                  grossSalaryPaise: gsCheck.paise,
-                  moneyPrecisionVersion: MONEY_PRECISION_VERSION,
-                }
+                grossSalary: gsCheck.rupees,
+                grossSalaryPaise: gsCheck.paise,
+                moneyPrecisionVersion: MONEY_PRECISION_VERSION,
+              }
               : {}),
             avatarUrl: `https://ui-avatars.com/api/?name=${encodeURIComponent(fullName)}&background=123B66&color=fff`,
             todayStatus: 'Absent',
@@ -1760,15 +2117,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               tx.get(empRef),
               tx.get(mapRef),
               tx.get(db.doc(`companies/${caller.companyId}`)),
-              tx.get(db.collection(`companies/${caller.companyId}/employees`)),
+              hasImportEmployeeCap
+                ? tx.get(
+                  db
+                    .collection(`companies/${caller.companyId}/employees`)
+                    .where('role', 'in', ['employee', 'manager', 'Employee', 'Manager'])
+                    .select('role', 'status')
+                )
+                : Promise.resolve(null),
             ]);
             if (txEmpSnap.exists || txMapSnap.exists) {
               throw new Error('Duplicate Employee ID already exists.');
             }
             const txLimit = compTxSnap.data()?.subscription?.maxEmployeeLimit;
             if (typeof txLimit === 'number' && Number.isInteger(txLimit) && txLimit > 0) {
+              const countSnap =
+                empsTxSnap ??
+                (await tx.get(
+                  db
+                    .collection(`companies/${caller.companyId}/employees`)
+                    .where('role', 'in', ['employee', 'manager', 'Employee', 'Manager'])
+                    .select('role', 'status')
+                ));
               let txActiveCount = 0;
-              for (const d of empsTxSnap.docs) {
+              for (const d of countSnap.docs) {
                 if (isCountedSubscriptionEmployee(d.data())) txActiveCount += 1;
               }
               if (txActiveCount + 1 > txLimit) {
@@ -1779,6 +2151,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 throw limitErr;
               }
             }
+
+            const initialLeaveBal = await buildInitialLeaveBalanceInTx(tx, db, {
+              companyId: caller.companyId,
+              employeeId: empId,
+              targetDate: nowIso.slice(0, 10),
+              nowIso,
+            });
 
             tx.create(mapRef, {
               companyId: caller.companyId,
@@ -1793,16 +2172,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               createdAt: FieldValue.serverTimestamp(),
             });
             tx.create(empRef, empRecord);
-            tx.create(db.doc(`companies/${caller.companyId}/leave_balances/${empId}`), {
-              companyId: caller.companyId,
-              employeeId: empId,
-              casualLeave: { available: 12, total: 12, used: 0 },
-              sickLeave: { available: 8, total: 8, used: 0 },
-              earnedLeave: { available: 18, total: 18, used: 0 },
-              permissionsRemaining: 2,
-              permissionsTotal: 2,
-              updatedAt: nowIso,
-            });
+            tx.create(db.doc(`companies/${caller.companyId}/leave_balances/${empId}`), initialLeaveBal);
           });
 
           if (targetRole === 'manager') {
@@ -1811,7 +2181,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           created.push({ employeeId: empId, fullName, tempPassword });
         } catch (rowErr: any) {
           if (createdUid) {
-            await auth.deleteUser(createdUid).catch(() => {});
+            await auth.deleteUser(createdUid).catch(() => { });
           }
           errors.push({ employeeId: empId, reason: rowErr?.message || 'Failed to provision row cleanly.' });
         }
@@ -1836,9 +2206,226 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return sendJson(res, 200, { created, errors });
     }
 
+    if (action === 'normalize_manager_ids') {
+      const result = await runManagerIdNormalizationMigration({
+        db,
+        companyId: caller.companyId,
+        actor: { employeeId: caller.employeeId, role: caller.role, ipAddress: clientIp },
+        batchSize: payload?.batchSize,
+        dryRun: payload?.dryRun !== false,
+      });
+      return sendJson(res, 200, result);
+    }
+
     return sendJson(res, 400, { error: 'Unsupported action.' });
   } catch (err: any) {
     console.error('Admin employees API error:', err);
     return sendJson(res, err?.statusCode || 500, { error: err?.message || 'Employee administration request failed.' });
+  }
+}
+
+export async function runManagerIdNormalizationMigration(params: {
+  db: FirebaseFirestore.Firestore;
+  companyId: string;
+  actor: { employeeId: string; role: string; ipAddress?: string };
+  batchSize?: number;
+  dryRun?: boolean;
+}) {
+  const { db, companyId, actor } = params;
+  const dryRun = params.dryRun !== false;
+  const rawBatch = params.batchSize ?? 50;
+  if (!Number.isInteger(rawBatch) || rawBatch < 1 || rawBatch > 50) {
+    const err: any = new Error('batchSize must be an integer between 1 and 50.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const batchSize = rawBatch;
+  const migrationRef = db.doc(`companies/${companyId}/settings/manager_id_migration`);
+  const lockOwner = `${actor.employeeId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const lockTtlMs = 60_000;
+
+  const prevState = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(migrationRef);
+    const existing = snap.exists ? (snap.data() as Record<string, any>) : null;
+    if (!dryRun && existing?.completed === true) {
+      return existing;
+    }
+    const nowMs = Date.now();
+    if (existing?.lockOwner && typeof existing.lockExpiresAtMs === 'number' && existing.lockExpiresAtMs > nowMs) {
+      const err: any = new Error('Manager ID normalization migration is already running for this company.');
+      err.statusCode = 409;
+      throw err;
+    }
+    tx.set(
+      migrationRef,
+      {
+        companyId,
+        lockOwner,
+        lockExpiresAtMs: nowMs + lockTtlMs,
+      },
+      { merge: true }
+    );
+    return existing;
+  });
+
+  if (!dryRun && prevState?.completed === true) {
+    return {
+      companyId,
+      status: 'Completed',
+      dryRun: false,
+      completed: true,
+      hasMore: false,
+      employeesScanned: Number(prevState.employeesScanned || 0),
+      employeesNeedingUpdate: 0,
+      employeesUpdated: Number(prevState.employeesUpdated || 0),
+    };
+  }
+
+  try {
+    const cursorKey = dryRun ? 'dryRunCursorId' : 'lastEmployeeCursorId';
+    const currentCursor = prevState?.[cursorKey] ? String(prevState[cursorKey]) : null;
+
+    let empQuery = db
+      .collection(`companies/${companyId}/employees`)
+      .orderBy(FieldPath.documentId())
+      .select('employeeId', 'managerEmployeeId')
+      .limit(batchSize + 1);
+    if (currentCursor) {
+      empQuery = empQuery.startAfter(currentCursor);
+    }
+    const empSnap = await empQuery.get();
+    const hasMoreEmployees = empSnap.docs.length > batchSize;
+    const pageDocs = hasMoreEmployees ? empSnap.docs.slice(0, batchSize) : empSnap.docs;
+
+    let scannedDelta = 0;
+    let needingUpdateDelta = 0;
+    let updatedDelta = 0;
+    let nextCursor = currentCursor;
+    const nowIso = new Date().toISOString();
+
+    for (const empDoc of pageDocs) {
+      scannedDelta += 1;
+      nextCursor = empDoc.id;
+      const d = empDoc.data() || {};
+      if (typeof d.managerEmployeeId !== 'string') continue;
+      const rawMgr = d.managerEmployeeId;
+      const normalizedMgr = normalizeOptionalEmployeeId(rawMgr);
+      const needsUpdate = rawMgr !== normalizedMgr;
+      if (!needsUpdate) continue;
+
+      needingUpdateDelta += 1;
+      if (!dryRun) {
+        const updatedInTx = await db.runTransaction(async (tx) => {
+          const freshSnap = await tx.get(empDoc.ref);
+          if (!freshSnap.exists) return false;
+          const freshRaw = freshSnap.data()?.managerEmployeeId;
+          if (typeof freshRaw !== 'string') return false;
+          const freshNorm = normalizeOptionalEmployeeId(freshRaw);
+          if (freshRaw === freshNorm) return false;
+
+          tx.update(empDoc.ref, {
+            managerEmployeeId: freshNorm,
+            updatedAt: nowIso,
+          });
+          appendAuditLogInTx(tx, db, {
+            companyId,
+            actorEmployeeId: actor.employeeId,
+            actorRole: actor.role,
+            action: 'MANAGER_ID_NORMALIZED',
+            targetType: 'employee',
+            targetId: empDoc.id,
+            ipAddress: actor.ipAddress || 'system',
+            before: { previousManagerEmployeeId: freshRaw },
+            after: { managerEmployeeId: freshNorm },
+          });
+          return true;
+        });
+        if (updatedInTx) updatedDelta += 1;
+      }
+    }
+
+    let completed = false;
+    let nextVerifyCursorId: string | null = prevState?.verifyCursorId ? String(prevState.verifyCursorId) : null;
+    if (!dryRun && !hasMoreEmployees) {
+      let verifyQ = db
+        .collection(`companies/${companyId}/employees`)
+        .orderBy(FieldPath.documentId())
+        .select('managerEmployeeId')
+        .limit(batchSize + 1);
+      if (nextVerifyCursorId) {
+        verifyQ = verifyQ.startAfter(nextVerifyCursorId);
+      }
+      const verifySnap = await verifyQ.get();
+      const hasMoreVerify = verifySnap.docs.length > batchSize;
+      const verifyDocs = hasMoreVerify ? verifySnap.docs.slice(0, batchSize) : verifySnap.docs;
+
+      let unnormalizedFound = false;
+      let lastVerifyId = nextVerifyCursorId;
+      for (const vDoc of verifyDocs) {
+        const raw = vDoc.data()?.managerEmployeeId;
+        if (typeof raw === 'string' && raw !== normalizeOptionalEmployeeId(raw)) {
+          unnormalizedFound = true;
+          break;
+        }
+        lastVerifyId = vDoc.id;
+      }
+
+      if (unnormalizedFound) {
+        nextCursor = null;
+        nextVerifyCursorId = null;
+        completed = false;
+      } else if (hasMoreVerify) {
+        nextVerifyCursorId = lastVerifyId;
+        completed = false;
+      } else {
+        nextVerifyCursorId = null;
+        completed = true;
+      }
+    }
+
+    const statePatch: Record<string, any> = dryRun
+      ? {
+        companyId,
+        dryRunCursorId: hasMoreEmployees ? nextCursor : null,
+        lastDryRunAt: nowIso,
+        lastDryRunNeedingUpdate: needingUpdateDelta,
+        lockOwner: null,
+        lockExpiresAtMs: 0,
+      }
+      : {
+        companyId,
+        status: completed ? 'Completed' : 'InProgress',
+        completed,
+        lastEmployeeCursorId: nextCursor,
+        verifyCursorId: nextVerifyCursorId,
+        employeesScanned: Number(prevState?.employeesScanned || 0) + scannedDelta,
+        employeesUpdated: Number(prevState?.employeesUpdated || 0) + updatedDelta,
+        updatedAt: nowIso,
+        updatedBy: actor.employeeId,
+        lockOwner: null,
+        lockExpiresAtMs: 0,
+      };
+
+    await migrationRef.set(statePatch, { merge: true });
+
+    return {
+      companyId,
+      status: dryRun ? 'DryRun' : completed ? 'Completed' : 'InProgress',
+      dryRun,
+      completed,
+      hasMore: dryRun ? hasMoreEmployees : !completed,
+      employeesScanned: dryRun ? scannedDelta : statePatch.employeesScanned,
+      employeesNeedingUpdate: needingUpdateDelta,
+      employeesUpdated: dryRun ? 0 : statePatch.employeesUpdated,
+    };
+  } finally {
+    await db
+      .runTransaction(async (tx) => {
+        const snap = await tx.get(migrationRef);
+        if (snap.exists && snap.data()?.lockOwner === lockOwner) {
+          tx.set(migrationRef, { lockOwner: null, lockExpiresAtMs: 0 }, { merge: true });
+        }
+      })
+      .catch(() => { });
   }
 }

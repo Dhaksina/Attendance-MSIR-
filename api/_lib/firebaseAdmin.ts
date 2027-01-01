@@ -577,14 +577,20 @@ export function isValidIanaTimeZone(tz: string | undefined | null): boolean {
   }
 }
 
-export function getCompanyNowParts(timeZone: string = 'Asia/Kolkata'): {
+export function getCompanyNowParts(
+  timeZone: string = 'Asia/Kolkata',
+  referenceNowMs?: number
+): {
   dateStr: string;
   dayName: string;
   timeFormatted: string;
   minutesSinceMidnight: number;
   nowMs: number;
 } {
-  const nowMs = Date.now();
+  const nowMs =
+    typeof referenceNowMs === 'number' && Number.isFinite(referenceNowMs)
+      ? referenceNowMs
+      : Date.now();
   const safeTz = isValidIanaTimeZone(timeZone) ? timeZone.trim() : 'Asia/Kolkata';
   if (safeTz === 'Asia/Kolkata') {
     const istDate = new Date(nowMs + 330 * 60 * 1000);

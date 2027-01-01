@@ -78,7 +78,9 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onNavigate }
 
   const handleSelectNotification = (notif: PersistentNotification) => {
     if (!notif.read) {
-      void markAsRead(notif.id).catch(() => {});
+      void markAsRead(notif.id).catch((err: any) => {
+        console.warn('Notification markAsRead failed:', err?.code || 'unknown');
+      });
     }
     const target = parseNotificationActionUrl(notif.actionUrl, role);
     setIsOpen(false);

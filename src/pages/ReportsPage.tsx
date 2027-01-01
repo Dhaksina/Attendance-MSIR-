@@ -43,6 +43,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
     attendanceHistory: operationalAttendance,
     compOffCredits,
     attendanceCalendarPolicy,
+    effectiveLeavePolicy,
     addNotification,
   } = useAttendance();
 
@@ -116,6 +117,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
       systemDate: getCompanyNow(attendanceCalendarPolicy?.timezone),
       calendarPolicy: attendanceCalendarPolicy,
       compOffCredits,
+      leavePolicy: effectiveLeavePolicy,
     });
   }, [
     scopedEmployees,
@@ -128,6 +130,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
     selectedEmployee,
     attendanceCalendarPolicy,
     compOffCredits,
+    effectiveLeavePolicy,
   ]);
 
   const filteredSummaries = useMemo(() => {
@@ -136,7 +139,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
         if (reportType === 'Late Arrivals' && s.lateArrivals + s.halfDays === 0) return false;
         if (
           reportType === 'Leave Summary' &&
-          s.approvedPaidLeaveDays + s.approvedUnpaidLeaveDays + s.pendingLeaveDays === 0
+          s.approvedPaidLeaveDays + s.approvedUnpaidLeaveDays + s.pendingLeaveDays + s.halfDays === 0
         ) {
           return false;
         }
@@ -293,7 +296,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
             <td>${escapeXml(s.department)}</td>
             <td class="c">${s.daysPresent} / ${s.totalWorkingDays}${s.workedOffDays > 0 ? ` (+${s.workedOffDays} Off/Hol)` : ''}</td>
             <td class="c">${s.halfDays}</td>
-            <td class="c">${s.daysAbsent}</td>
+            <td class="c">${s.lossOfPayDays}</td>
             <td class="c">${s.approvedPaidLeaveDays}</td>
             <td class="c">${escapeXml(s.totalWorkingHours)}</td>
             <td class="c">${s.attendancePercentage}%</td>
@@ -647,7 +650,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ onNavigate }) => {
                       {s.halfDays}
                     </td>
                     <td className="py-3.5 px-6 text-center font-mono text-xs text-rose-600 font-bold">
-                      {s.daysAbsent}
+                      {s.lossOfPayDays}
                     </td>
                     <td className="py-3.5 px-6 text-center font-mono text-xs text-[#123B66] font-bold">
                       {s.approvedPaidLeaveDays}

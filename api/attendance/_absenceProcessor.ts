@@ -10,10 +10,29 @@ import {
 } from '../_lib/firebaseAdmin.js';
 import { verifyCronAuthorization } from '../_lib/cronAuth.js';
 import {
+  dispatchNotificationSafely,
+  resolveCompanyAdminRecipients,
+  resolveSuperAdminRecipients,
+  retryFailedNotifications,
+} from '../_lib/notificationService.js';
+import { runCronLeaveCredits } from '../admin/_leaveCreditEngine.js';
+import {
+  loadEffectiveAttendancePolicyVersion,
+  resolveTenantAuthoritativeTimezone,
+  validateEffectivePolicyTimezone,
+} from '../admin/_attendanceFoundation.js';
+import {
   AttendancePolicyVersion,
+  addCalendarDaysIso,
   getAbsenceCutoffMinutes,
+  isLeaveActiveOnDate,
+  isUnpaidLeaveRecord,
+  parseHhMmToMinutes,
   resolvePolicyForDate,
 } from '../../src/utils/attendanceStatusEngine.js';
+import { loadEmployeeShiftsForDateInTx } from '../admin/_shiftAssignments.js';
+import { loadEffectiveLeavePolicyInTx } from '../admin/_leaveFoundation.js';
+import { syncMultiShiftCanonicalRollupInTx } from './_breakAndShiftEngine.js';
 
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -132,6 +151,7 @@ export interface AbsenceProcessingRunResult {
   lastCursorId: string | null;
   resumedFromCursorId: string | null;
   hasMore: boolean;
+  hasDeferredExclusions?: boolean;
   continuationStatus: 'complete' | 'has_more' | 'locked' | 'skipped' | 'partial_failure';
   retryCount: number;
   durationMs: number;
@@ -217,9 +237,10 @@ async function loadCompanyPolicyWithArchives(
   };
 }
 
-async function fetchAllApprovedLeavesForDate(
+async function fetchAllLeavesByStatusForDate(
   db: FirebaseFirestore.Firestore,
   companyId: string,
+  status: 'Approved' | 'Pending',
   targetDate: string,
   pageSize: number = ABSENCE_PROCESSOR_CONFIG.EXCLUSION_QUERY_PAGE_SIZE
 ): Promise<FirebaseFirestore.QueryDocumentSnapshot[]> {
@@ -228,14 +249,14 @@ async function fetchAllApprovedLeavesForDate(
   let cursor: FirebaseFirestore.QueryDocumentSnapshot | null = null;
   while (true) {
     let q = col
-      .where('status', '==', 'Approved')
+      .where('status', '==', status)
       .where('toDate', '>=', targetDate)
       .orderBy('toDate', 'asc')
       .orderBy(FieldPath.documentId(), 'asc')
       .limit(pageSize);
     if (cursor) {
       q = col
-        .where('status', '==', 'Approved')
+        .where('status', '==', status)
         .where('toDate', '>=', targetDate)
         .orderBy('toDate', 'asc')
         .orderBy(FieldPath.documentId(), 'asc')
@@ -251,9 +272,10 @@ async function fetchAllApprovedLeavesForDate(
   return docs;
 }
 
-async function fetchAllApprovedRegularizationsForDate(
+async function fetchAllRegularizationsByStatusForDate(
   db: FirebaseFirestore.Firestore,
   companyId: string,
+  status: 'Approved' | 'Pending',
   targetDate: string,
   pageSize: number = ABSENCE_PROCESSOR_CONFIG.EXCLUSION_QUERY_PAGE_SIZE
 ): Promise<FirebaseFirestore.QueryDocumentSnapshot[]> {
@@ -262,13 +284,13 @@ async function fetchAllApprovedRegularizationsForDate(
   let cursor: FirebaseFirestore.QueryDocumentSnapshot | null = null;
   while (true) {
     let q = col
-      .where('status', '==', 'Approved')
+      .where('status', '==', status)
       .where('date', '==', targetDate)
       .orderBy(FieldPath.documentId(), 'asc')
       .limit(pageSize);
     if (cursor) {
       q = col
-        .where('status', '==', 'Approved')
+        .where('status', '==', status)
         .where('date', '==', targetDate)
         .orderBy(FieldPath.documentId(), 'asc')
         .startAfter(cursor)
@@ -281,6 +303,39 @@ async function fetchAllApprovedRegularizationsForDate(
     cursor = snap.docs[snap.docs.length - 1];
   }
   return docs;
+}
+
+function isHalfDayLeaveDoc(leave: Record<string, any>): boolean {
+  const ltLower = String(leave?.leaveType || '').toLowerCase();
+  return Number(leave?.days) === 0.5 || Boolean(leave?.isHalfDay) || ltLower.includes('half day');
+}
+
+function getEarliestShiftCutoffMinutes(
+  effectivePolicyVersion: Record<string, any> | null | undefined,
+  effectivePolicy: ReturnType<typeof resolvePolicyForDate>,
+  fallbackCutoffMinutes: number
+): number {
+  const shifts = Array.isArray((effectivePolicyVersion as any)?.shifts)
+    ? ((effectivePolicyVersion as any).shifts as Array<Record<string, any>>)
+    : [];
+  if (shifts.length === 0) return fallbackCutoffMinutes;
+  let earliest = 24 * 60;
+  for (const s of shifts) {
+    const startMins = parseHhMmToMinutes(s.startTime);
+    const endMins = parseHhMmToMinutes(s.endTime);
+    const isOvernightShift = Boolean(s.isOvernight) || (startMins !== null && endMins !== null && endMins <= startMins);
+    if (isOvernightShift) {
+      // Overnight shifts end on targetDate + 1, so they cannot elapse on targetDate itself
+      continue;
+    }
+    const c = getAbsenceCutoffMinutes({
+      shiftStart: s.startTime,
+      shiftEnd: s.endTime,
+      absenceProcessingDelayMinutes: effectivePolicy.absenceProcessingDelayMinutes,
+    });
+    if (c < earliest) earliest = c;
+  }
+  return earliest;
 }
 
 export async function renewCompanyLock(
@@ -414,10 +469,7 @@ export async function processCompanyAbsences(
       : ABSENCE_PROCESSOR_CONFIG.RETRY_BASE_DELAY_MS;
 
   const rawSettings = await loadCompanyPolicyWithArchives(db, companyId);
-  const baseTimezone =
-    typeof rawSettings.timezone === 'string' && rawSettings.timezone.trim()
-      ? rawSettings.timezone.trim()
-      : 'Asia/Kolkata';
+  const baseTimezone = await resolveTenantAuthoritativeTimezone(db, companyId);
 
   const companyNow = getCompanyNowParts(baseTimezone);
   const targetDate = options.targetDate ? normalizeIsoDate(options.targetDate) : companyNow.dateStr;
@@ -434,22 +486,43 @@ export async function processCompanyAbsences(
     throw err;
   }
 
+  const effectivePolicyVersion = await loadEffectiveAttendancePolicyVersion(db, companyId, targetDate);
+  const effectiveTz = validateEffectivePolicyTimezone(effectivePolicyVersion, rawSettings);
   const effectivePolicy = resolvePolicyForDate(
-    {
-      ...rawSettings,
-      weeklyOffDays: Array.isArray(rawSettings.weeklyOffDays) ? rawSettings.weeklyOffDays : [0, 6],
-      holidays: Array.isArray(rawSettings.holidays) ? rawSettings.holidays : [],
-    },
+    effectivePolicyVersion
+      ? ({
+          ...effectivePolicyVersion,
+          attendanceGoLiveDate: rawSettings.attendanceGoLiveDate,
+        } as any)
+      : {
+          ...rawSettings,
+          weeklyOffDays: Array.isArray(rawSettings.weeklyOffDays) ? rawSettings.weeklyOffDays : [],
+          holidays: Array.isArray(rawSettings.holidays) ? rawSettings.holidays : [],
+        },
     targetDate
   );
 
-  const effectiveTz = effectivePolicy.timezone || baseTimezone;
   const effectiveNow = getCompanyNowParts(effectiveTz);
+  if (targetDate > effectiveNow.dateStr) {
+    const err: any = new Error(
+      `Cannot process absences for future date ${targetDate} (company today is ${effectiveNow.dateStr} in ${effectiveTz}).`
+    );
+    err.statusCode = 400;
+    throw err;
+  }
   const cutoffMinutes = getAbsenceCutoffMinutes(effectivePolicy);
   const runId = `ABS_RUN_${targetDate}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const nowIso = new Date().toISOString();
 
-  if (targetDate === effectiveNow.dateStr && effectiveNow.minutesSinceMidnight < cutoffMinutes) {
+  const earliestCutoffMinutes = getEarliestShiftCutoffMinutes(
+    effectivePolicyVersion,
+    effectivePolicy,
+    cutoffMinutes
+  );
+  if (
+    targetDate === effectiveNow.dateStr &&
+    effectiveNow.minutesSinceMidnight < earliestCutoffMinutes
+  ) {
     const skippedResult: AbsenceProcessingRunResult = {
       runId,
       companyId,
@@ -534,6 +607,7 @@ export async function processCompanyAbsences(
 
   let markedAbsentCount = 0;
   let excludedCount = 0;
+  let excludedPendingOrCutoffCount = 0;
   let alreadyRecordedCount = 0;
   const markedEmployeeIds: string[] = [];
   const failures: Array<{ employeeId: string; error: string }> = [];
@@ -586,32 +660,45 @@ export async function processCompanyAbsences(
       lockRef
     );
 
-    // Bounded, paginated exclusion queries (no unbounded get()!)
-    const [approvedLeavesDocs, approvedRegsDocs] = await Promise.all([
-      fetchAllApprovedLeavesForDate(db, companyId, targetDate),
-      fetchAllApprovedRegularizationsForDate(db, companyId, targetDate),
-    ]);
+    // Bounded, paginated exclusion queries + authoritative leavePolicy resolution
+    const [approvedLeavesDocs, pendingLeavesDocs, approvedRegsDocs, pendingRegsDocs, effectiveLeavePolicy] =
+      await Promise.all([
+        fetchAllLeavesByStatusForDate(db, companyId, 'Approved', targetDate),
+        fetchAllLeavesByStatusForDate(db, companyId, 'Pending', targetDate),
+        fetchAllRegularizationsByStatusForDate(db, companyId, 'Approved', targetDate),
+        fetchAllRegularizationsByStatusForDate(db, companyId, 'Pending', targetDate),
+        db.runTransaction((tx) => loadEffectiveLeavePolicyInTx(tx, db, companyId, targetDate)),
+      ]);
 
-    const approvedLeavesByEmp = new Map<string, Array<Record<string, any>>>();
-    for (const d of approvedLeavesDocs) {
-      const l = d.data();
-      if (l.category === 'Permission') continue;
-      const empIdKey = String(l.employeeId || '').trim().toLowerCase();
-      if (!empIdKey) continue;
-      const fromIso = normalizeIsoDate(l.fromDate);
-      const toIso = normalizeIsoDate(l.toDate) || fromIso;
-      if (!fromIso || targetDate < fromIso || targetDate > toIso) continue;
-      const arr = approvedLeavesByEmp.get(empIdKey) || [];
-      arr.push(l);
-      approvedLeavesByEmp.set(empIdKey, arr);
-    }
+    const groupLeavesByEmp = (docs: FirebaseFirestore.QueryDocumentSnapshot[]) => {
+      const map = new Map<string, Array<Record<string, any>>>();
+      for (const d of docs) {
+        const l = d.data();
+        if (l.category === 'Permission') continue;
+        const empIdKey = String(l.employeeId || '').trim().toLowerCase();
+        if (!empIdKey) continue;
+        if (!isLeaveActiveOnDate(l, targetDate)) continue;
+        const arr = map.get(empIdKey) || [];
+        arr.push(l);
+        map.set(empIdKey, arr);
+      }
+      return map;
+    };
 
-    const approvedRegsByEmp = new Set<string>();
-    for (const d of approvedRegsDocs) {
-      const r = d.data();
-      const empIdKey = String(r.employeeId || '').trim().toLowerCase();
-      if (empIdKey) approvedRegsByEmp.add(empIdKey);
-    }
+    const groupRegsByEmp = (docs: FirebaseFirestore.QueryDocumentSnapshot[]) => {
+      const set = new Set<string>();
+      for (const d of docs) {
+        const r = d.data();
+        const empIdKey = String(r.employeeId || '').trim().toLowerCase();
+        if (empIdKey) set.add(empIdKey);
+      }
+      return set;
+    };
+
+    const approvedLeavesByEmp = groupLeavesByEmp(approvedLeavesDocs);
+    const pendingLeavesByEmp = groupLeavesByEmp(pendingLeavesDocs);
+    const approvedRegsByEmp = groupRegsByEmp(approvedRegsDocs);
+    const pendingRegsByEmp = groupRegsByEmp(pendingRegsDocs);
 
     const goLiveIso = normalizeIsoDate(effectivePolicy.attendanceGoLiveDate);
     const weekday = getWeekdayFromIsoDate(targetDate);
@@ -633,11 +720,18 @@ export async function processCompanyAbsences(
               throw tErr;
             }
 
+            let hasDeferredMultiShiftCutoff = false;
             const outcome = await db.runTransaction(async (tx) => {
               const attId = `${employeeId}_${targetDate}`;
               const attRef = db.doc(`companies/${companyId}/attendance/${attId}`);
               const empRef = db.doc(`companies/${companyId}/employees/${employeeId}`);
-              const [attSnap, freshEmpSnap] = await Promise.all([tx.get(attRef), tx.get(empRef)]);
+              const yesterdayDate = addCalendarDaysIso(targetDate, -1);
+              const prevAttRef = db.doc(`companies/${companyId}/attendance/${employeeId}_${yesterdayDate}`);
+              const [attSnap, prevAttSnap, freshEmpSnap] = await Promise.all([
+                tx.get(attRef),
+                tx.get(prevAttRef),
+                tx.get(empRef),
+              ]);
 
               if (!freshEmpSnap.exists) return 'excluded_missing';
               const freshEmp = freshEmpSnap.data() || {};
@@ -660,44 +754,270 @@ export async function processCompanyAbsences(
 
               const empKey = employeeId.toLowerCase();
               const empLeaves = approvedLeavesByEmp.get(empKey) || [];
-              if (empLeaves.length > 0) {
+              const hasFullDayApprovedLeave = empLeaves.some((l) => !isHalfDayLeaveDoc(l));
+              const approvedHalfLeaves = empLeaves.filter((l) => isHalfDayLeaveDoc(l));
+              const approvedHalfDayCount = approvedHalfLeaves.length;
+              if (hasFullDayApprovedLeave || approvedHalfDayCount >= 2) {
                 return 'excluded_approved_leave';
               }
+              const approvedHalfLeaveDoc = approvedHalfDayCount === 1 ? approvedHalfLeaves[0] : null;
+              const hasApprovedHalfDayLeave = Boolean(approvedHalfLeaveDoc);
+              const isUnpaidHalfLeave = approvedHalfLeaveDoc
+                ? isUnpaidLeaveRecord(approvedHalfLeaveDoc as any, effectiveLeavePolicy as any)
+                : false;
               if (approvedRegsByEmp.has(empKey)) {
                 return 'excluded_approved_regularization';
               }
-
-              if (attSnap.exists) {
-                return 'already_recorded';
+              if (pendingLeavesByEmp.has(empKey)) {
+                return 'excluded_pending_leave';
+              }
+              if (pendingRegsByEmp.has(empKey)) {
+                return 'excluded_pending_regularization';
               }
 
-              const markedAtIso = new Date().toISOString();
-              tx.create(attRef, {
-                id: attId,
+              const assignedShifts = await loadEmployeeShiftsForDateInTx(
+                tx,
+                db,
                 companyId,
                 employeeId,
-                employeeName: freshEmp.fullName || employeeId,
-                date: targetDate,
-                dayName,
-                checkIn: null,
-                checkOut: null,
-                workingMinutes: 0,
-                workingHours: '-',
-                breakDuration: '-',
-                status: 'Absent',
-                markedBySystem: true,
-                absenceRunId: runId,
-                notes: `Auto-marked Absent after shift cutoff (${effectiveTz})`,
-                createdAt: markedAtIso,
-                updatedAt: markedAtIso,
-              });
+                targetDate,
+                effectivePolicyVersion,
+                rawSettings,
+                effectiveTz
+              );
+              const isMultiShift =
+                Boolean(effectivePolicyVersion?.allowMultipleShiftsPerDay) || assignedShifts.length > 1;
+              const delayMs =
+                Math.max(0, Number(effectivePolicy.absenceProcessingDelayMinutes ?? 30)) * 60_000;
 
-              if (targetDate === effectiveNow.dateStr && !freshEmp.todayCheckIn) {
+              const prevOpenPunch =
+                prevAttSnap.exists &&
+                prevAttSnap.data()?.checkIn &&
+                !prevAttSnap.data()?.checkOut &&
+                prevAttSnap.data()?.checkInTimestampMs
+                  ? prevAttSnap.data()!
+                  : null;
+
+              if (!isMultiShift) {
+                const singleShift = assignedShifts[0];
+                if (singleShift && effectiveNow.nowMs < singleShift.endUtcMs + delayMs) {
+                  return 'excluded_before_cutoff';
+                }
+                if (
+                  prevOpenPunch &&
+                  singleShift &&
+                  effectiveNow.nowMs - Number(prevOpenPunch.checkInTimestampMs) <=
+                    Math.min(960, Number(singleShift.shift.maxShiftDurationMinutes || 960)) * 60_000
+                ) {
+                  return 'already_recorded';
+                }
+                if (attSnap.exists) {
+                  return 'already_recorded';
+                }
+
+                const markedAtIso = new Date().toISOString();
+                const absenceStatus = hasApprovedHalfDayLeave ? 'Half Day' : 'Absent';
+                const payableDays = hasApprovedHalfDayLeave ? (isUnpaidHalfLeave ? 0 : 0.5) : 0;
+                const lossOfPayDays = hasApprovedHalfDayLeave ? 0.5 : 1;
+                tx.create(attRef, {
+                  id: attId,
+                  companyId,
+                  employeeId,
+                  employeeName: freshEmp.fullName || employeeId,
+                  date: targetDate,
+                  dayName,
+                  ...(singleShift ? { shiftId: singleShift.shift.shiftId } : {}),
+                  recordKind: 'single_shift',
+                  checkIn: null,
+                  checkOut: null,
+                  workingMinutes: 0,
+                  workingHours: '-',
+                  breakDuration: '-',
+                  status: absenceStatus,
+                  payableDays,
+                  lossOfPayDays,
+                  ...(hasApprovedHalfDayLeave ? { halfDayLeaveCovered: true } : {}),
+                  markedBySystem: true,
+                  absenceRunId: runId,
+                  notes: hasApprovedHalfDayLeave
+                    ? `Auto-marked Half Day (0.5 LOP) after shift cutoff — Approved 0.5-day leave with no punch (${effectiveTz})`
+                    : `Auto-marked Absent after shift cutoff (${effectiveTz})`,
+                  createdAt: markedAtIso,
+                  updatedAt: markedAtIso,
+                });
+
+                if (
+                  targetDate === effectiveNow.dateStr &&
+                  (freshEmp.todayDate !== targetDate || !freshEmp.todayCheckIn)
+                ) {
+                  tx.set(
+                    empRef,
+                    {
+                      todayDate: targetDate,
+                      todayStatus: absenceStatus,
+                      ...(freshEmp.todayDate !== targetDate ? { todayCheckIn: null, todayCheckOut: null } : {}),
+                      updatedAt: markedAtIso,
+                    },
+                    { merge: true }
+                  );
+                }
+
+                appendAuditLogInTx(tx, db, {
+                  companyId,
+                  actorEmployeeId: executedBy,
+                  actorRole,
+                  action: 'AUTO_ABSENCE_MARKED',
+                  targetType: 'attendance',
+                  targetId: attId,
+                  ipAddress,
+                  after: {
+                    processingDate: targetDate,
+                    companyId,
+                    employeeId,
+                    result: 'marked_absent',
+                    runId,
+                  },
+                });
+
+                return 'marked_absent';
+              }
+
+              // Multi-shift independent per-shift absence evaluation
+              const shiftDocRefs = assignedShifts.map((s) =>
+                db.doc(`companies/${companyId}/attendance/${employeeId}_${targetDate}__${s.shift.shiftId}`)
+              );
+              const shiftSnaps = await Promise.all(shiftDocRefs.map((ref) => tx.get(ref)));
+              let markedAny = false;
+              let alreadyRecordedCount = 0;
+              const existingLopSum = shiftSnaps.reduce(
+                (sum, s) => sum + (s.exists ? Number(s.data()?.lossOfPayDays || 0) : 0),
+                0
+              );
+              const existingHasPunch = shiftSnaps.some((s) => s.exists && Boolean(s.data()?.checkIn));
+              let halfDayLopApplied = existingLopSum > 0;
+              let halfDayPayableApplied = false;
+              let hasShiftBeforeCutoff = false;
+              const markedAtIso = new Date().toISOString();
+              const updatedShiftDocs: Array<Record<string, any>> = [];
+
+              for (let idx = 0; idx < assignedShifts.length; idx += 1) {
+                const s = assignedShifts[idx];
+                const sSnap = shiftSnaps[idx];
+                if (sSnap.exists) {
+                  alreadyRecordedCount += 1;
+                  updatedShiftDocs.push(sSnap.data()!);
+                  continue;
+                }
+                if (effectiveNow.nowMs < s.endUtcMs + delayMs) {
+                  hasShiftBeforeCutoff = true;
+                  continue;
+                }
+                if (
+                  prevOpenPunch &&
+                  Number(prevOpenPunch.checkInTimestampMs) +
+                    Math.min(960, Number(s.shift.maxShiftDurationMinutes || 960)) * 60_000 >
+                    s.startUtcMs
+                ) {
+                  alreadyRecordedCount += 1;
+                  continue;
+                }
+                const sDocId = `${employeeId}_${targetDate}__${s.shift.shiftId}`;
+                let shiftStatus: string = 'Absent';
+                let shiftPayableDays = 0;
+                let shiftLopDays = 1;
+                if (hasApprovedHalfDayLeave) {
+                  shiftStatus = 'Half Day';
+                  if (existingHasPunch) {
+                    // Employee worked their other half-shift; at most one unpunched shift receives the 0.5-day leave credit
+                    if (!halfDayPayableApplied) {
+                      shiftPayableDays = isUnpaidHalfLeave ? 0 : 0.5;
+                      halfDayPayableApplied = true;
+                    } else {
+                      shiftPayableDays = 0;
+                    }
+                    shiftLopDays = 0;
+                  } else if (!halfDayLopApplied) {
+                    shiftPayableDays = isUnpaidHalfLeave ? 0 : 0.5;
+                    shiftLopDays = 0.5;
+                    halfDayLopApplied = true;
+                  } else {
+                    shiftPayableDays = 0;
+                    shiftLopDays = 0;
+                  }
+                }
+                const absentDoc = {
+                  id: sDocId,
+                  companyId,
+                  employeeId,
+                  employeeName: freshEmp.fullName || employeeId,
+                  date: targetDate,
+                  dayName,
+                  shiftId: s.shift.shiftId,
+                  recordKind: 'shift',
+                  checkIn: null,
+                  checkOut: null,
+                  workingMinutes: 0,
+                  workingHours: '-',
+                  breakDuration: '-',
+                  status: shiftStatus,
+                  payableDays: shiftPayableDays,
+                  lossOfPayDays: shiftLopDays,
+                  ...(hasApprovedHalfDayLeave ? { halfDayLeaveCovered: true } : {}),
+                  markedBySystem: true,
+                  absenceRunId: runId,
+                  notes: hasApprovedHalfDayLeave
+                    ? `Auto-marked ${shiftStatus} (${shiftLopDays} LOP) after shift "${s.shift.shiftId}" cutoff — Approved 0.5-day leave (${effectiveTz})`
+                    : `Auto-marked Absent after shift "${s.shift.shiftId}" cutoff (${effectiveTz})`,
+                  createdAt: markedAtIso,
+                  updatedAt: markedAtIso,
+                };
+                tx.create(shiftDocRefs[idx], absentDoc);
+                updatedShiftDocs.push(absentDoc);
+                markedAny = true;
+              }
+
+              if (hasShiftBeforeCutoff) {
+                hasDeferredMultiShiftCutoff = true;
+              }
+              if (!markedAny) {
+                return alreadyRecordedCount > 0
+                  ? 'already_recorded'
+                  : 'excluded_before_cutoff';
+              }
+
+              if (assignedShifts.length > 1 && updatedShiftDocs.length > 0) {
+                await syncMultiShiftCanonicalRollupInTx({
+                  tx,
+                  db,
+                  companyId,
+                  employeeId,
+                  employeeName: freshEmp.fullName || employeeId,
+                  managerEmployeeId: freshEmp.managerEmployeeId || null,
+                  joiningDate: freshEmp.joiningDate,
+                  relievingDate: freshEmp.relievingDate,
+                  shiftDate: targetDate,
+                  dayName,
+                  policyVersion: effectivePolicyVersion,
+                  settings: rawSettings,
+                  shiftDocs: updatedShiftDocs,
+                  expectedShiftCount: assignedShifts.length,
+                  nowIst: { dateStr: effectiveNow.dateStr, minutesSinceMidnight: effectiveNow.minutesSinceMidnight },
+                  approvedHalfLeave: approvedHalfLeaveDoc,
+                  leavePolicy: effectiveLeavePolicy,
+                });
+              }
+
+              if (
+                targetDate === effectiveNow.dateStr &&
+                alreadyRecordedCount === 0 &&
+                (freshEmp.todayDate !== targetDate || !freshEmp.todayCheckIn)
+              ) {
                 tx.set(
                   empRef,
                   {
                     todayDate: targetDate,
-                    todayStatus: 'Absent',
+                    todayStatus: hasApprovedHalfDayLeave ? 'Half Day' : 'Absent',
+                    ...(freshEmp.todayDate !== targetDate ? { todayCheckIn: null, todayCheckOut: null } : {}),
                     updatedAt: markedAtIso,
                   },
                   { merge: true }
@@ -710,7 +1030,7 @@ export async function processCompanyAbsences(
                 actorRole,
                 action: 'AUTO_ABSENCE_MARKED',
                 targetType: 'attendance',
-                targetId: attId,
+                targetId: `${employeeId}_${targetDate}`,
                 ipAddress,
                 after: {
                   processingDate: targetDate,
@@ -718,19 +1038,36 @@ export async function processCompanyAbsences(
                   employeeId,
                   result: 'marked_absent',
                   runId,
+                  multiShift: true,
                 },
               });
 
+              if (hasShiftBeforeCutoff) {
+                hasDeferredMultiShiftCutoff = true;
+              }
               return 'marked_absent';
             });
 
             if (outcome === 'marked_absent') {
               markedAbsentCount += 1;
               markedEmployeeIds.push(employeeId);
+              if (hasDeferredMultiShiftCutoff) {
+                excludedPendingOrCutoffCount += 1;
+              }
             } else if (outcome === 'already_recorded') {
               alreadyRecordedCount += 1;
+              if (hasDeferredMultiShiftCutoff) {
+                excludedPendingOrCutoffCount += 1;
+              }
             } else {
               excludedCount += 1;
+              if (
+                outcome === 'excluded_pending_leave' ||
+                outcome === 'excluded_pending_regularization' ||
+                outcome === 'excluded_before_cutoff'
+              ) {
+                excludedPendingOrCutoffCount += 1;
+              }
             }
             // Remove employee from failed set only after successful processing
             persistedFailedIds.delete(employeeId);
@@ -810,6 +1147,7 @@ export async function processCompanyAbsences(
             lastCommittedCursorId: batchLastDocId,
             batchesProcessed,
             failedEmployeeIds: Array.from(persistedFailedIds),
+            hasDeferredExclusions: Boolean(((canResume || options.retryFailedOnly) && existingCp.hasDeferredExclusions) || excludedPendingOrCutoffCount > 0),
           },
           lockRef
         );
@@ -824,6 +1162,11 @@ export async function processCompanyAbsences(
           break;
         }
       }
+    }
+
+    if (options.retryFailedOnly && canResume) {
+      // Preserve resumable continuation state when retrying failed IDs before pagination completes
+      hasMore = true;
     }
 
     const failureMap = new Map<string, string>();
@@ -851,6 +1194,9 @@ export async function processCompanyAbsences(
         ? 'partial_failure'
         : 'complete';
 
+    const hasDeferredExclusions = Boolean(
+      ((canResume || options.retryFailedOnly) && existingCp.hasDeferredExclusions) || excludedPendingOrCutoffCount > 0
+    );
     const finishedIso = new Date().toISOString();
     const durationMs = Date.now() - startMs;
     const runResult: AbsenceProcessingRunResult = {
@@ -871,6 +1217,7 @@ export async function processCompanyAbsences(
       lastCursorId,
       resumedFromCursorId,
       hasMore,
+      hasDeferredExclusions,
       continuationStatus,
       retryCount,
       durationMs,
@@ -889,6 +1236,7 @@ export async function processCompanyAbsences(
         lastCommittedCursorId: lastCursorId,
         batchesProcessed,
         failedEmployeeIds: Array.from(persistedFailedIds),
+        hasDeferredExclusions,
         ...(finalStatus === 'completed' ? { completedAt: finishedIso } : {}),
       },
       lockRef
@@ -923,6 +1271,39 @@ export async function processCompanyAbsences(
       });
     });
 
+    if (finalStatus === 'partial_failure' || finalStatus === 'paused_for_continuation') {
+      try {
+        const adminRecipients = await resolveCompanyAdminRecipients(db, companyId);
+        if (adminRecipients.length > 0) {
+          const isPartial = finalStatus === 'partial_failure';
+          await dispatchNotificationSafely(
+            {
+              eventType: isPartial ? 'ABSENCE_PROCESSING_PARTIAL_FAILURE' : 'ABSENCE_PROCESSING_PAUSED',
+              companyId,
+              category: 'attendance',
+              priority: 'important',
+              title: isPartial
+                ? 'Absence Processing Partial Failure'
+                : 'Absence Processing Paused for Continuation',
+              message: isPartial
+                ? `Absence processing for ${targetDate} (${effectiveTz}) completed with ${mergedFailures.length} failed evaluation(s). Use Retry Failed in Organization Settings -> Attendance to recover.`
+                : `Absence processing for ${targetDate} (${effectiveTz}) paused for continuation (${batchesProcessed} batch(es), ${markedAbsentCount} marked absent). Use Resume Run in Organization Settings -> Attendance to continue.`,
+              entityType: 'absence_processing_checkpoint',
+              entityId: `${companyId}_${targetDate}`,
+              actionUrl: '/settings?tab=attendance',
+              idempotencyKey: `absence_run:${companyId}:${targetDate}:${finalStatus}`,
+            },
+            adminRecipients,
+            { db }
+          );
+        }
+      } catch (notifErr: any) {
+        console.warn(
+          `[absence-processor] admin notification skipped: ${String(notifErr?.message || 'unknown').slice(0, 120)}`
+        );
+      }
+    }
+
     return runResult;
   } finally {
     if (!simulatedCrash) {
@@ -950,6 +1331,7 @@ export interface CronAbsenceProcessingOptions {
   /** Optional per-company overrides (used by tests for multi-batch / failure / crash simulation) */
   companyBatchSize?: number;
   companyMaxBatchesPerExecution?: number;
+  companyMaxExecutionMs?: number;
   simulateCrashAfterCompanyId?: string;
   simulateFailureForCompanyId?: string;
 }
@@ -966,6 +1348,7 @@ export interface CronAbsenceProcessingResult {
   companiesPageDone: boolean;
   pausedCompanyIds: string[];
   failedCompanyIds: string[];
+  deferredCompanyIds?: string[];
   alreadyCompleted?: boolean;
   results: AbsenceProcessingRunResult[];
 }
@@ -1017,37 +1400,81 @@ export async function runCronAbsenceProcessing(
 
   // Single-company targeted cron invocation (bypasses global company pagination)
   if (requestedCompanyId) {
-    const singleResult = await processCompanyAbsences({
-      companyId: requestedCompanyId,
-      targetDate,
-      executedBy: 'system-cron',
-      actorRole: 'system',
-      ipAddress: options.ipAddress,
-      batchSize: options.companyBatchSize,
-      maxBatchesPerExecution: options.companyMaxBatchesPerExecution,
-      retryFailedOnly: options.retryFailedOnly,
-    });
+    const configuredSingleWindowMs = Math.max(
+      3000,
+      Number(process.env.VERCEL_FUNCTION_MAX_DURATION_MS || 9000) || 9000
+    );
+    const singleBudgetMs =
+      typeof options.maxExecutionMs === 'number' && options.maxExecutionMs > 0
+        ? Math.floor(options.maxExecutionMs)
+        : Math.min(
+            ABSENCE_PROCESSOR_CONFIG.CRON_MAX_EXECUTION_MS,
+            Math.max(3000, configuredSingleWindowMs - 2500)
+          );
+    let datesToRun: string[];
+    let companyYesterday: string | null = null;
+    if (targetDate) {
+      datesToRun = [targetDate];
+    } else {
+      const companyTz = await resolveTenantAuthoritativeTimezone(db, requestedCompanyId);
+      const companyNow = getCompanyNowParts(companyTz);
+      companyYesterday = addCalendarDaysIso(companyNow.dateStr, -1);
+      datesToRun = [companyYesterday, companyNow.dateStr];
+    }
+
+    const singleResults: AbsenceProcessingRunResult[] = [];
+    for (const d of datesToRun) {
+      if (!targetDate && d === companyYesterday && !options.retryFailedOnly) {
+        const yCpSnap = await db.doc(`companies/${requestedCompanyId}/absence_processing_checkpoints/${d}`).get();
+        if (yCpSnap.exists && yCpSnap.data()?.status === 'completed' && !yCpSnap.data()?.hasDeferredExclusions) {
+          continue;
+        }
+      }
+      const remainingSingleMs = Math.max(350, singleBudgetMs - (Date.now() - startMs));
+      const r = await processCompanyAbsences({
+        companyId: requestedCompanyId,
+        targetDate: d,
+        executedBy: 'system-cron',
+        actorRole: 'system',
+        ipAddress: options.ipAddress,
+        batchSize: options.companyBatchSize,
+        maxBatchesPerExecution: options.companyMaxBatchesPerExecution,
+        maxExecutionMs:
+          typeof options.companyMaxExecutionMs === 'number' && options.companyMaxExecutionMs > 0
+            ? Math.min(options.companyMaxExecutionMs, remainingSingleMs)
+            : remainingSingleMs,
+        retryFailedOnly: options.retryFailedOnly,
+      });
+      singleResults.push(r);
+      if (r.status === 'paused_for_continuation' || r.status === 'locked') {
+        break;
+      }
+    }
+    const singleResult = singleResults[singleResults.length - 1];
+    const hasLocked = singleResults.some((r) => r.status === 'locked');
+    const hasPaused = singleResults.some((r) => r.status === 'paused_for_continuation');
+    const hasPartial = singleResults.some((r) => r.status === 'partial_failure');
     const status: CronAbsenceProcessingResult['status'] =
-      singleResult.status === 'locked'
+      hasLocked
         ? 'locked'
-        : singleResult.status === 'paused_for_continuation'
+        : hasPaused
           ? 'paused_for_continuation'
-          : singleResult.status === 'partial_failure'
+          : hasPartial
             ? 'partial_failure'
             : 'completed';
     return {
       success: status !== 'locked',
-      cronRunId: singleResult.runId,
+      cronRunId: singleResult?.runId || `CRON_${requestedCompanyId}_${Date.now()}`,
       periodKey,
       status,
-      processedCompanies: singleResult.status === 'locked' ? 0 : 1,
-      processedCompaniesTotal: singleResult.status === 'locked' ? 0 : 1,
-      hasMoreCompanies: singleResult.hasMore,
+      processedCompanies: hasLocked && singleResults.length === 1 ? 0 : 1,
+      processedCompaniesTotal: hasLocked && singleResults.length === 1 ? 0 : 1,
+      hasMoreCompanies: singleResults.some((r) => r.hasMore),
       nextCompanyCursor: null,
-      companiesPageDone: !singleResult.hasMore,
-      pausedCompanyIds: singleResult.status === 'paused_for_continuation' ? [requestedCompanyId] : [],
-      failedCompanyIds: singleResult.status === 'partial_failure' ? [requestedCompanyId] : [],
-      results: [singleResult],
+      companiesPageDone: !singleResults.some((r) => r.hasMore),
+      pausedCompanyIds: hasPaused ? [requestedCompanyId] : [],
+      failedCompanyIds: hasPartial ? [requestedCompanyId] : [],
+      results: singleResults,
     };
   }
 
@@ -1059,10 +1486,19 @@ export async function runCronAbsenceProcessing(
     typeof options.maxCompaniesPerExecution === 'number' && options.maxCompaniesPerExecution > 0
       ? Math.floor(options.maxCompaniesPerExecution)
       : companyPageSize;
+  // Vercel Hobby default wall time is 10,000 ms (no maxDuration in vercel.json); reserve 2,500 ms for state/lock/piggyback
+  const configuredWindowMs = Math.max(
+    3000,
+    Number(process.env.VERCEL_FUNCTION_MAX_DURATION_MS || 9000) || 9000
+  );
+  const safeDefaultCronBudgetMs = Math.min(
+    ABSENCE_PROCESSOR_CONFIG.CRON_MAX_EXECUTION_MS,
+    Math.max(3000, configuredWindowMs - 2500)
+  );
   const maxExecutionMs =
     typeof options.maxExecutionMs === 'number' && options.maxExecutionMs > 0
       ? Math.floor(options.maxExecutionMs)
-      : ABSENCE_PROCESSOR_CONFIG.CRON_MAX_EXECUTION_MS;
+      : safeDefaultCronBudgetMs;
 
   const cronRunId = `CRON_ABS_${periodKey}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const nowIso = new Date().toISOString();
@@ -1118,7 +1554,15 @@ export async function runCronAbsenceProcessing(
     const existing = stateSnap.exists ? stateSnap.data() || {} : {};
     const isFreshStart = options.forceRestart === true || !stateSnap.exists;
 
-    if (!isFreshStart && existing.status === 'completed' && !options.retryFailedOnly) {
+    const existingDeferred =
+      !isFreshStart && Array.isArray(existing.deferredCompanyIds) ? existing.deferredCompanyIds : [];
+
+    if (
+      !isFreshStart &&
+      existing.status === 'completed' &&
+      existingDeferred.length === 0 &&
+      !options.retryFailedOnly
+    ) {
       finalStatus = 'completed';
       return {
         success: true,
@@ -1132,6 +1576,7 @@ export async function runCronAbsenceProcessing(
         companiesPageDone: true,
         pausedCompanyIds: [],
         failedCompanyIds: [],
+        deferredCompanyIds: [],
         alreadyCompleted: true,
         results: [],
       };
@@ -1147,6 +1592,7 @@ export async function runCronAbsenceProcessing(
     const failedSet = new Set<string>(
       isFreshStart || !Array.isArray(existing.failedCompanyIds) ? [] : existing.failedCompanyIds
     );
+    const deferredSet = new Set<string>(existingDeferred);
     let processedCompaniesTotal = isFreshStart ? 0 : Number(existing.processedCompaniesTotal || 0);
 
     await saveCronStateTx(db, cronStateRef, cronLockRef, cronRunId, {
@@ -1158,6 +1604,7 @@ export async function runCronAbsenceProcessing(
       companiesPageDone,
       pausedCompanyIds: Array.from(pausedSet),
       failedCompanyIds: Array.from(failedSet),
+      deferredCompanyIds: Array.from(deferredSet),
       processedCompaniesTotal,
       hasMoreCompanies: true,
     });
@@ -1170,26 +1617,88 @@ export async function runCronAbsenceProcessing(
         if (options.simulateFailureForCompanyId && cid === options.simulateFailureForCompanyId) {
           throw new Error(`Simulated failure for company ${cid}`);
         }
-        const r = await processCompanyAbsences({
-          companyId: cid,
-          targetDate,
-          executedBy: 'system-cron',
-          actorRole: 'system',
-          ipAddress: options.ipAddress,
-          batchSize: options.companyBatchSize,
-          maxBatchesPerExecution: options.companyMaxBatchesPerExecution,
-          retryFailedOnly: useRetryFailedOnly,
-        });
-        results.push(r);
-        if (r.status === 'paused_for_continuation') {
+
+        let datesToRun: string[];
+        let companyYesterday: string | null = null;
+        if (targetDate) {
+          datesToRun = [targetDate];
+        } else {
+          const companyTz = await resolveTenantAuthoritativeTimezone(db, cid);
+          const companyNow = getCompanyNowParts(companyTz);
+          const companyToday = companyNow.dateStr;
+          companyYesterday = addCalendarDaysIso(companyToday, -1);
+          datesToRun = [companyYesterday, companyToday];
+        }
+
+        let anyPaused = false;
+        let anyPartialFailure = false;
+        let anyDeferredBeforeCutoff = false;
+        let anyCompleted = false;
+
+        for (const d of datesToRun) {
+          if (!targetDate && d === companyYesterday && !useRetryFailedOnly) {
+            const yCpSnap = await db.doc(`companies/${cid}/absence_processing_checkpoints/${d}`).get();
+            if (
+              yCpSnap.exists &&
+              yCpSnap.data()?.status === 'completed' &&
+              !yCpSnap.data()?.hasDeferredExclusions
+            ) {
+              anyCompleted = true;
+              continue;
+            }
+          }
+
+          const remainingCronMs = maxExecutionMs - (Date.now() - startMs);
+          if (remainingCronMs < 350) {
+            anyPaused = true;
+            break;
+          }
+
+          const companyBudgetMs =
+            typeof options.companyMaxExecutionMs === 'number' && options.companyMaxExecutionMs > 0
+              ? Math.min(options.companyMaxExecutionMs, remainingCronMs)
+              : remainingCronMs;
+
+          const r = await processCompanyAbsences({
+            companyId: cid,
+            targetDate: d,
+            executedBy: 'system-cron',
+            actorRole: 'system',
+            ipAddress: options.ipAddress,
+            batchSize: options.companyBatchSize,
+            maxBatchesPerExecution: options.companyMaxBatchesPerExecution,
+            maxExecutionMs: companyBudgetMs,
+            retryFailedOnly: useRetryFailedOnly,
+          });
+          results.push(r);
+
+          if (r.status === 'paused_for_continuation' || r.status === 'locked') {
+            anyPaused = true;
+            break;
+          }
+          if (r.status === 'partial_failure') {
+            anyPartialFailure = true;
+          } else if (r.status === 'skipped_before_cutoff' || r.hasDeferredExclusions) {
+            anyDeferredBeforeCutoff = true;
+          } else if (r.status === 'completed') {
+            anyCompleted = true;
+          }
+        }
+
+        if (anyPaused) {
           pausedSet.add(cid);
         } else {
           pausedSet.delete(cid);
         }
-        if (r.status === 'partial_failure') {
+        if (anyPartialFailure) {
           failedSet.add(cid);
-        } else if (r.status === 'completed' || r.status === 'skipped_before_cutoff') {
+        } else if (anyCompleted || anyDeferredBeforeCutoff) {
           failedSet.delete(cid);
+        }
+        if (anyDeferredBeforeCutoff && !anyPaused) {
+          deferredSet.add(cid);
+        } else if (!anyPaused) {
+          deferredSet.delete(cid);
         }
       } catch (err: any) {
         failedSet.add(cid);
@@ -1234,6 +1743,7 @@ export async function runCronAbsenceProcessing(
         companiesPageDone,
         pausedCompanyIds: Array.from(pausedSet),
         failedCompanyIds: Array.from(failedSet),
+        deferredCompanyIds: Array.from(deferredSet),
         processedCompaniesTotal,
       });
     }
@@ -1252,9 +1762,31 @@ export async function runCronAbsenceProcessing(
           companiesPageDone,
           pausedCompanyIds: Array.from(pausedSet),
           failedCompanyIds: Array.from(failedSet),
+          deferredCompanyIds: Array.from(deferredSet),
           processedCompaniesTotal,
         });
       }
+    }
+
+    // 2b. Re-evaluate companies previously skipped_before_cutoff on this UTC periodKey
+    for (const deferredCid of Array.from(deferredSet)) {
+      if (pausedSet.has(deferredCid) || failedSet.has(deferredCid)) {
+        continue;
+      }
+      if (executedThisInvocation >= maxCompaniesPerExecution || Date.now() - startMs >= maxExecutionMs) {
+        break;
+      }
+      await runSingleCompany(deferredCid, false);
+      await saveCronStateTx(db, cronStateRef, cronLockRef, cronRunId, {
+        periodKey,
+        status: 'running',
+        companyCursor,
+        companiesPageDone,
+        pausedCompanyIds: Array.from(pausedSet),
+        failedCompanyIds: Array.from(failedSet),
+        deferredCompanyIds: Array.from(deferredSet),
+        processedCompaniesTotal,
+      });
     }
 
     // 3. Continue paginating remaining companies from persisted companyCursor
@@ -1298,6 +1830,7 @@ export async function runCronAbsenceProcessing(
           companiesPageDone: false,
           pausedCompanyIds: Array.from(pausedSet),
           failedCompanyIds: Array.from(failedSet),
+          deferredCompanyIds: Array.from(deferredSet),
           processedCompaniesTotal,
         });
 
@@ -1315,7 +1848,8 @@ export async function runCronAbsenceProcessing(
 
     const pausedCompanyIds = Array.from(pausedSet);
     const failedCompanyIds = Array.from(failedSet);
-    const hasMoreCompanies = !companiesPageDone || pausedCompanyIds.length > 0;
+    const deferredCompanyIds = Array.from(deferredSet);
+    const hasMoreCompanies = !companiesPageDone || pausedCompanyIds.length > 0 || deferredCompanyIds.length > 0;
     finalStatus = hasMoreCompanies
       ? 'paused_for_continuation'
       : failedCompanyIds.length > 0
@@ -1330,6 +1864,7 @@ export async function runCronAbsenceProcessing(
       companiesPageDone,
       pausedCompanyIds,
       failedCompanyIds,
+      deferredCompanyIds,
       processedCompaniesTotal,
       hasMoreCompanies,
       ...(finalStatus === 'completed' ? { completedAt: finishedIso } : {}),
@@ -1347,6 +1882,7 @@ export async function runCronAbsenceProcessing(
       companiesPageDone,
       pausedCompanyIds,
       failedCompanyIds,
+      deferredCompanyIds,
       results,
     };
   } finally {
@@ -1377,6 +1913,7 @@ export async function handleAbsenceProcessing(
     const forceRestart = q.forceRestart === 'true' || b.forceRestart === true;
 
     try {
+      const cronStartedAt = Date.now();
       const cronResult = await runCronAbsenceProcessing({
         requestedCompanyId,
         targetDate,
@@ -1389,6 +1926,126 @@ export async function handleAbsenceProcessing(
         forceRestart,
         ipAddress: getClientIp(req),
       });
+      // vercel.json defines no maxDuration override (Vercel Hobby default wall = 10,000 ms; reserve 1,000 ms margin).
+      const configuredWindowMs = Math.max(
+        3000,
+        Number(process.env.VERCEL_FUNCTION_MAX_DURATION_MS || 9000) || 9000
+      );
+      const remainingBudgetMs = configuredWindowMs - (Date.now() - cronStartedAt);
+      const sweepKey =
+        normalizeIsoDate(targetDate || '') || new Date().toISOString().slice(0, 10);
+      const persistLeaveDeferral = async (payload: {
+        status: 'deferred' | 'partial_failure';
+        reason: string;
+        lastError?: string;
+      }) => {
+        try {
+          const db = getAdminDb();
+          const nowIso = new Date().toISOString();
+          await db.doc(`system_jobs/leave_credit_cron/runs/${sweepKey}`).set(
+            {
+              sweepKey,
+              targetDate: targetDate || null,
+              status: payload.status,
+              deferredReason: payload.reason,
+              ...(payload.lastError ? { lastError: payload.lastError } : {}),
+              updatedAt: nowIso,
+              deferredAt: nowIso,
+            },
+            { merge: true }
+          );
+          const saRecipients = await resolveSuperAdminRecipients(db);
+          if (saRecipients.length > 0) {
+            await dispatchNotificationSafely(
+              {
+                eventType:
+                  payload.status === 'partial_failure'
+                    ? 'LEAVE_CREDIT_CRON_FAILED'
+                    : 'LEAVE_CREDIT_CRON_DEFERRED',
+                companyId: 'PLATFORM',
+                scope: 'platform',
+                category: 'leave',
+                priority: 'important',
+                title:
+                  payload.status === 'partial_failure'
+                    ? 'Leave Credit Scheduler Failed'
+                    : 'Leave Credit Scheduler Deferred',
+                message: `Leave credit sweep ${sweepKey} was ${payload.status} (${payload.reason}).`,
+                entityType: 'leave_credit_cron',
+                entityId: sweepKey,
+                actionUrl: '/super-admin-dashboard?tab=leave-governance',
+                idempotencyKey: `leave_credit_cron_${payload.status}:${sweepKey}:${payload.reason}`,
+              },
+              saRecipients,
+              { db }
+            );
+          }
+        } catch (persistErr: any) {
+          console.warn(
+            `[leave-scheduler] unable to persist deferral state: ${String(persistErr?.message || 'unknown').slice(0, 120)}`
+          );
+        }
+      };
+
+      if (cronResult.status === 'completed' || cronResult.status === 'paused_for_continuation') {
+        if (remainingBudgetMs >= 2500) {
+          try {
+            const leaveResult = await runCronLeaveCredits({
+              requestedCompanyId,
+              targetDate,
+              maxExecutionMs: Math.min(6000, remainingBudgetMs - 1000),
+              ipAddress: getClientIp(req),
+            });
+            (cronResult as any).leaveScheduler = leaveResult;
+          } catch (leaveErr: any) {
+            const errMsg = String(leaveErr?.message || 'unknown').slice(0, 200);
+            console.warn(`[leave-scheduler] piggyback skipped: ${errMsg}`);
+            await persistLeaveDeferral({
+              status: 'partial_failure',
+              reason: 'piggyback_exception',
+              lastError: errMsg,
+            });
+            (cronResult as any).leaveScheduler = {
+              deferred: true,
+              reason: 'piggyback_exception',
+              error: errMsg,
+            };
+          }
+        } else {
+          await persistLeaveDeferral({
+            status: 'deferred',
+            reason: 'insufficient_execution_budget',
+          });
+          (cronResult as any).leaveScheduler = {
+            deferred: true,
+            reason: 'insufficient_execution_budget',
+            remainingBudgetMs,
+          };
+        }
+      } else {
+        await persistLeaveDeferral({
+          status: 'deferred',
+          reason: `absence_status_${cronResult.status}`,
+        });
+        (cronResult as any).leaveScheduler = {
+          deferred: true,
+          reason: `absence_status_${cronResult.status}`,
+        };
+      }
+
+      const remainingAfterLeaveMs = configuredWindowMs - (Date.now() - cronStartedAt);
+      if (remainingAfterLeaveMs >= 1200) {
+        try {
+          await retryFailedNotifications(getAdminDb(), 'PLATFORM', 5, {
+            maxExecutionMs: Math.min(1000, remainingAfterLeaveMs - 200),
+          });
+        } catch (dlqErr: any) {
+          console.warn(
+            `[absence-cron] PLATFORM DLQ retry skipped: ${String(dlqErr?.message || 'unknown').slice(0, 120)}`
+          );
+        }
+      }
+
       return sendJson(res, cronResult.status === 'locked' ? 409 : 200, cronResult);
     } catch (err: any) {
       return sendJson(res, err?.statusCode || 500, {
@@ -1434,12 +2091,17 @@ export async function handleAbsenceProcessing(
 
   try {
     const targetDate = body.targetDate ? String(body.targetDate).trim() : undefined;
+    const configuredWindowMs = Math.max(
+      3000,
+      Number(process.env.VERCEL_FUNCTION_MAX_DURATION_MS || 9000) || 9000
+    );
     const result = await processCompanyAbsences({
       companyId: caller.companyId,
       targetDate,
       executedBy: caller.employeeId,
       actorRole: caller.role,
       ipAddress: getClientIp(req),
+      maxExecutionMs: Math.max(3000, configuredWindowMs - 2000),
       retryFailedOnly: action === 'retry_failed' || body.retryFailedOnly === true,
     });
     return sendJson(res, result.status === 'locked' ? 409 : 200, {

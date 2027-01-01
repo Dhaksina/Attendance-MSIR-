@@ -22,6 +22,12 @@ import {
   readOptionalMoneyPaise,
 } from '../../src/utils/moneyEngine.js';
 import {
+  loadEffectiveAttendancePolicyVersionInTx,
+} from '../admin/_attendanceFoundation.js';
+import {
+  resolvePolicyForDate,
+} from '../../src/utils/attendanceStatusEngine.js';
+import {
   parseIsoDateParts,
   parseMonthKey,
   stripUndefinedDeep,
@@ -37,14 +43,6 @@ export type CompOffAction =
 
 const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const DEFAULT_WEEKLY_OFFS = [0, 6];
-const DEFAULT_HOLIDAYS_SET = new Set([
-  '2026-01-01', '2026-01-15', '2026-01-26', '2026-03-04', '2026-04-03',
-  '2026-04-14', '2026-05-01', '2026-08-15', '2026-09-17', '2026-10-02',
-  '2026-10-20', '2026-11-08', '2026-12-25',
-  '2027-01-01', '2027-01-15', '2027-01-26', '2027-03-22', '2027-03-26',
-  '2027-04-14', '2027-05-01', '2027-08-15', '2027-10-02', '2027-10-10',
-  '2027-10-29', '2027-12-25',
-]);
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') {
@@ -119,28 +117,46 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     try {
       const outcome = await db.runTransaction(async (tx) => {
-        const [empSnap, attSnap, creditSnap, attSettingsSnap] = await Promise.all([
+        const [empSnap, attSnap, creditSnap, attSettingsSnap, effectivePolicyVersion] = await Promise.all([
           tx.get(empRef),
           tx.get(attRef),
           tx.get(creditRef),
           tx.get(attSettingsRef),
+          loadEffectiveAttendancePolicyVersionInTx(tx, db, caller.companyId, date),
         ]);
 
         const attSettings = attSettingsSnap.exists ? attSettingsSnap.data() : null;
-        const weeklyOffSet = Array.isArray(attSettings?.weeklyOffDays)
-          ? new Set<number>(
-              attSettings!.weeklyOffDays
+        const resolvedPolicy = resolvePolicyForDate(
+          effectivePolicyVersion
+            ? (effectivePolicyVersion as any)
+            : {
+                weeklyOffDays: Array.isArray(attSettings?.weeklyOffDays)
+                  ? attSettings!.weeklyOffDays
+                  : DEFAULT_WEEKLY_OFFS,
+                holidays: Array.isArray(attSettings?.holidays)
+                  ? attSettings!.holidays.map((h: any) =>
+                      typeof h === 'string'
+                        ? { date: h.trim(), name: 'Holiday' }
+                        : { date: String(h?.date || '').trim(), name: String(h?.name || 'Holiday') }
+                    )
+                  : [],
+              },
+          date
+        );
+        const weeklyOffSet = new Set<number>(
+          Array.isArray(resolvedPolicy.weeklyOffDays)
+            ? resolvedPolicy.weeklyOffDays
                 .map((n: any) => Number(n))
                 .filter((n: number) => Number.isInteger(n) && n >= 0 && n <= 6)
-            )
-          : new Set<number>(DEFAULT_WEEKLY_OFFS);
-        const holidaySet = Array.isArray(attSettings?.holidays)
-          ? new Set<string>(
-              attSettings!.holidays
+            : DEFAULT_WEEKLY_OFFS
+        );
+        const holidaySet = new Set<string>(
+          Array.isArray(resolvedPolicy.holidays)
+            ? resolvedPolicy.holidays
                 .map((h: any) => (typeof h === 'string' ? h.trim() : String(h?.date || '').trim()))
                 .filter(Boolean)
-            )
-          : DEFAULT_HOLIDAYS_SET;
+            : []
+        );
 
         if (holidaySet.has(date)) {
           const err: any = new Error(
@@ -325,6 +341,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           err.statusCode = 409;
           throw err;
         }
+        if (payoutData.payrollExportBatchId) {
+          const err: any = new Error(
+            `Comp Off payout ${payoutId} has already been included in payroll export batch ${payoutData.payrollExportBatchId} and cannot be reversed.`
+          );
+          err.statusCode = 409;
+          throw err;
+        }
 
         const creditIds = Array.isArray(payoutData.creditIds) ? (payoutData.creditIds as string[]) : [];
         const creditRefs = creditIds.map((cid) => db.doc(`companies/${caller.companyId}/comp_off_ledger/${cid}`));
@@ -394,6 +417,31 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         return { payout: reversedPayout, restoredCreditIds };
       });
+
+      const revEmpId = String((reversalOutcome.payout as any)?.employeeId || '');
+      const revRecipient = revEmpId
+        ? await resolveEmployeeRecipient(db, caller.companyId, revEmpId)
+        : null;
+      if (revRecipient) {
+        const revMonth = String((reversalOutcome.payout as any)?.monthKey || 'the selected period');
+        const revAt = String((reversalOutcome.payout as any)?.reversedAt || '');
+        await dispatchNotificationSafely(
+          {
+            eventType: 'COMP_OFF_PAYOUT_REVERSED',
+            companyId: caller.companyId,
+            category: 'leave',
+            priority: 'important',
+            title: 'Comp-Off Payout Reversed',
+            message: `Your Comp-Off payout for ${revMonth} was reversed and ${reversalOutcome.restoredCreditIds.length} credit(s) were restored.`,
+            entityType: 'comp_off_payout',
+            entityId: payoutId,
+            actionUrl: '/leave',
+            idempotencyKey: `compoff_payout_rev:${caller.companyId}:${payoutId}:${revAt}`,
+          },
+          [revRecipient],
+          { db, excludeUid: caller.uid }
+        );
+      }
 
       return sendJson(res, 200, {
         success: true,
@@ -614,7 +662,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           entityType: 'comp_off_payout',
           entityId: String((outcome.payout as any)?.id || ''),
           actionUrl: '/leave',
-          idempotencyKey: `compoff_payout:${caller.companyId}:${String((outcome.payout as any)?.id || '')}`,
+          idempotencyKey: `compoff_payout:${caller.companyId}:${String((outcome.payout as any)?.id || '')}:${String((outcome.payout as any)?.generatedAt || '')}`,
         },
         [payoutRecipient],
         { db, excludeUid: caller.uid }

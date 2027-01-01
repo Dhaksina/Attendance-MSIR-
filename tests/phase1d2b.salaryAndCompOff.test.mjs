@@ -75,17 +75,18 @@ function getCurrentIstDateParts() {
   };
 }
 
-function getPastThreeSundaysIst() {
+function getCompletedMonthSundaysIst() {
   const ist = new Date(Date.now() + 330 * 60 * 1000);
-  let cursor = new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate() - 1));
-  const res = [];
-  while (res.length < 3) {
-    if (cursor.getUTCDay() === 0) {
-      res.push(cursor.toISOString().slice(0, 10));
-    }
-    cursor = new Date(cursor.getTime() - 24 * 60 * 60 * 1000);
+  const prevMonthFirst = new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth() - 1, 1));
+  const y = prevMonthFirst.getUTCFullYear();
+  const m0 = prevMonthFirst.getUTCMonth();
+  const completedMonthKey = `${y}-${String(m0 + 1).padStart(2, '0')}`;
+  const sundays = [];
+  for (let d = 1; d <= 28; d++) {
+    const dt = new Date(Date.UTC(y, m0, d));
+    if (dt.getUTCDay() === 0) sundays.push(dt.toISOString().slice(0, 10));
   }
-  return res.reverse();
+  return { completedMonthKey, sundays };
 }
 
 test('Phase 1D.2b Unit: Shared Employee Salary & Comp Off Dual-Read Helpers', () => {
@@ -468,7 +469,8 @@ test('Phase 1D.2b Emulator Regression: Employee Salary & Comp Off Integer-Paise 
   });
 
   await t.test('Comp Off Payout generation & ledger dual-write across legacy-only, paise-only, matching dual, mismatch & corrupt salary docs', async () => {
-    const [sun1, sun2] = getPastThreeSundaysIst();
+    const { completedMonthKey, sundays } = getCompletedMonthSundaysIst();
+    const [sun1, sun2] = sundays;
 
     async function seedAndEarnSundays(employeeId, dates) {
       for (const d of dates) {
@@ -502,7 +504,7 @@ test('Phase 1D.2b Emulator Regression: Employee Salary & Comp Off Integer-Paise 
 
     const payLegacy = await callApi(compOffHandler, {
       token: adminToken,
-      body: { action: 'generate_payout', employeeId: 'EMP704', monthKey: ist.monthKey },
+      body: { action: 'generate_payout', employeeId: 'EMP704', monthKey: completedMonthKey },
     });
     assert.equal(payLegacy.statusCode, 200);
     assert.equal(payLegacy.body.payout.grossSalary, 25000);
@@ -535,7 +537,7 @@ test('Phase 1D.2b Emulator Regression: Employee Salary & Comp Off Integer-Paise 
 
     const payPaiseOnly = await callApi(compOffHandler, {
       token: adminToken,
-      body: { action: 'generate_payout', employeeId: 'EMP705', monthKey: ist.monthKey },
+      body: { action: 'generate_payout', employeeId: 'EMP705', monthKey: completedMonthKey },
     });
     assert.equal(payPaiseOnly.statusCode, 200);
     assert.equal(payPaiseOnly.body.payout.grossSalary, 30000);
@@ -557,7 +559,7 @@ test('Phase 1D.2b Emulator Regression: Employee Salary & Comp Off Integer-Paise 
 
     const payMismatch = await callApi(compOffHandler, {
       token: adminToken,
-      body: { action: 'generate_payout', employeeId: 'EMP706', monthKey: ist.monthKey },
+      body: { action: 'generate_payout', employeeId: 'EMP706', monthKey: completedMonthKey },
     });
     assert.equal(payMismatch.statusCode, 200);
     assert.equal(payMismatch.body.payout.grossSalaryPaise, 3000000);
@@ -570,7 +572,7 @@ test('Phase 1D.2b Emulator Regression: Employee Salary & Comp Off Integer-Paise 
 
     const auditSnap = await db
       .collection(`companies/${companyId}/audit_logs`)
-      .where('targetId', '==', `COMP_PAY_${ist.monthKey}_EMP706`)
+      .where('targetId', '==', `COMP_PAY_${completedMonthKey}_EMP706`)
       .get();
     assert.equal(auditSnap.size, 1);
     const auditDetails = auditSnap.docs[0].data().details;
@@ -592,7 +594,7 @@ test('Phase 1D.2b Emulator Regression: Employee Salary & Comp Off Integer-Paise 
 
     const payCorrupt = await callApi(compOffHandler, {
       token: adminToken,
-      body: { action: 'generate_payout', employeeId: 'EMP707', monthKey: ist.monthKey },
+      body: { action: 'generate_payout', employeeId: 'EMP707', monthKey: completedMonthKey },
     });
     assert.equal(payCorrupt.statusCode, 400);
     assert.match(payCorrupt.body.error, /invalid monthly grossSalary/i);

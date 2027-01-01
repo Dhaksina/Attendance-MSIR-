@@ -21,7 +21,7 @@ import { getFirestoreDb, isFirebaseConfigured } from '../lib/firebase';
 import { updateAttendanceSettingsApi } from './authApi';
 import { DEFAULT_WEEKLY_OFF_DAYS } from '../utils/dateUtils';
 import { mergeQueryBucketsById } from '../utils/queryHelpers';
-import { AttendanceCalendarPolicyConfig, DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
+import { AttendanceCalendarPolicyConfig } from '../utils/monthlyAttendanceReport';
 import {
   CompanyHolidayConfig,
   CompOffCredit,
@@ -218,11 +218,14 @@ const sanitizeForFirestore = <T extends Record<string, any>>(obj: T): Record<str
   return clean;
 };
 
-const mergeById = <T extends { id: string }>(lists: T[][]): T[] => {
+const mergeById = <T extends { id?: string; employeeId?: string }>(lists: T[][]): T[] => {
   const map = new Map<string, T>();
   for (const list of lists) {
     for (const item of list) {
-      map.set(item.id, item);
+      const key = item.id || item.employeeId;
+      if (key) {
+        map.set(key, item);
+      }
     }
   }
   return Array.from(map.values());
@@ -281,7 +284,7 @@ export const dbService = {
       const colRef = collection(db, 'companies', scope.companyId, 'employees');
       if (scope.role === 'admin') {
         const snap = await getDocs(colRef);
-        return snap.docs.map((d) => d.data() as EmployeeDirectoryItem);
+        return snap.docs.map((d) => ({ ...d.data(), id: d.id } as EmployeeDirectoryItem));
       }
 
       if (scope.role === 'manager') {
@@ -289,15 +292,15 @@ export const dbService = {
           getDocs(query(colRef, where('managerEmployeeId', '==', scope.employeeId))),
           getDoc(doc(colRef, scope.employeeId)),
         ]);
-        const list = teamSnap.docs.map((d) => d.data() as EmployeeDirectoryItem);
+        const list = teamSnap.docs.map((d) => ({ ...d.data(), id: d.id } as EmployeeDirectoryItem));
         if (selfSnap.exists()) {
-          list.unshift(selfSnap.data() as EmployeeDirectoryItem);
+          list.unshift({ ...selfSnap.data(), id: selfSnap.id } as EmployeeDirectoryItem);
         }
         return mergeById([list]);
       }
 
       const selfSnap = await getDoc(doc(colRef, scope.employeeId));
-      return selfSnap.exists() ? [selfSnap.data() as EmployeeDirectoryItem] : [];
+      return selfSnap.exists() ? [{ ...selfSnap.data(), id: selfSnap.id } as EmployeeDirectoryItem] : [];
     } catch (err) {
       console.warn('Scoped getEmployees notice:', err);
       return [];
@@ -320,7 +323,7 @@ export const dbService = {
     if (scope.role === 'admin') {
       return onSnapshot(
         colRef,
-        (snap) => callback(snap.docs.map((d) => d.data() as EmployeeDirectoryItem)),
+        (snap) => callback(snap.docs.map((d) => ({ ...d.data(), id: d.id } as EmployeeDirectoryItem))),
         handleErr('Employees listener error')
       );
     }
@@ -335,7 +338,7 @@ export const dbService = {
       const unsubTeam = onSnapshot(
         query(colRef, where('managerEmployeeId', '==', scope.employeeId)),
         (snap) => {
-          teamList = snap.docs.map((d) => d.data() as EmployeeDirectoryItem);
+          teamList = snap.docs.map((d) => ({ ...d.data(), id: d.id } as EmployeeDirectoryItem));
           emit();
         },
         handleErr('Manager team listener error')
@@ -343,7 +346,7 @@ export const dbService = {
       const unsubSelf = onSnapshot(
         doc(colRef, scope.employeeId),
         (snap) => {
-          selfItem = snap.exists() ? (snap.data() as EmployeeDirectoryItem) : null;
+          selfItem = snap.exists() ? ({ ...snap.data(), id: snap.id } as EmployeeDirectoryItem) : null;
           emit();
         },
         handleErr('Manager self listener error')
@@ -532,6 +535,76 @@ export const dbService = {
     }
   },
 
+  async getEffectiveLeavePolicy(
+    companyId: string,
+    dateStr: string,
+    dbOverride?: Firestore
+  ): Promise<import('../types').LeavePolicyConfig | null> {
+    const db = dbOverride || getFirestoreDb();
+    if (!db || !companyId) return null;
+    try {
+      const [policySnap, versionsSnap] = await Promise.all([
+        getDoc(doc(db, 'companies', companyId, 'settings', 'leave_policy')),
+        getDocs(
+          query(
+            collection(db, 'companies', companyId, 'settings', 'leave_policy', 'versions'),
+            orderBy('createdAt', 'desc'),
+            limit(50)
+          )
+        ),
+      ]);
+      const versions = versionsSnap.docs.map(
+        (d) => d.data() as import('../types').LeavePolicyVersionSnapshot
+      );
+      const matching = versions
+        .filter((v) => v?.policy && String(v.effectiveFrom || '') <= dateStr)
+        .sort(
+          (a, b) =>
+            String(b.effectiveFrom || '').localeCompare(String(a.effectiveFrom || '')) ||
+            String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+        );
+      if (matching.length > 0) return matching[0].policy;
+      if (policySnap.exists()) {
+        const active = policySnap.data() as import('../types').LeavePolicyConfig;
+        if (active?.effectiveFrom && active.effectiveFrom <= dateStr) {
+          return active;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  },
+
+  async getLeaveLedger(
+    companyId: string,
+    scope: ScopedQueryScope,
+    maxEntries = 100,
+    dbOverride?: Firestore
+  ): Promise<import('../types').LeaveLedgerEntry[]> {
+    const db = dbOverride || getFirestoreDb();
+    if (!db || !companyId || !scope.employeeId) return [];
+    try {
+      const colRef = collection(db, 'companies', companyId, 'leave_ledger');
+      if (scope.role === 'admin') {
+        const snap = await getDocs(query(colRef, orderBy('createdAt', 'desc'), limit(maxEntries)));
+        return snap.docs.map((d) => d.data() as import('../types').LeaveLedgerEntry);
+      }
+      const snap = await getDocs(
+        query(
+          colRef,
+          where('employeeId', '==', scope.employeeId),
+          orderBy('createdAt', 'desc'),
+          limit(maxEntries)
+        )
+      );
+      return snap.docs.map((d) => d.data() as import('../types').LeaveLedgerEntry);
+    } catch (err) {
+      console.warn('Scoped getLeaveLedger notice:', err);
+      return [];
+    }
+  },
+
   async getRegularizationRequests(
     scope: ScopedQueryScope,
     options?: HistoricalRangeOptions
@@ -599,6 +672,45 @@ export const dbService = {
       (a, b) =>
         String(b.appliedDate || b.date || '').localeCompare(String(a.appliedDate || a.date || '')) ||
         String(a.id || '').localeCompare(String(b.id || ''))
+    );
+  },
+
+  subscribeOvertimeRequests(
+    scope: ScopedQueryScope & { teamEmployeeIds?: string[] },
+    callback: (requests: any[]) => void,
+    options?: OperationalSubscriptionOptions
+  ): () => void {
+    const db = options?.dbOverride || getFirestoreDb();
+    if (!db || !scope.companyId || !scope.employeeId) return () => {};
+    const colRef = collection(db, 'companies', scope.companyId, 'overtime_requests');
+
+    const queries: Array<{ key: string; q: Query }> = [];
+    if (scope.role === 'admin') {
+      queries.push({ key: 'ot_admin', q: query(colRef, limit(250)) });
+    } else if (scope.role === 'manager') {
+      const teamIds = Array.from(new Set([...(scope.teamEmployeeIds || []), scope.employeeId].filter(Boolean)));
+      for (let i = 0; i < teamIds.length; i += 10) {
+        const chunk = teamIds.slice(i, i + 10);
+        queries.push({
+          key: `ot_mgr_${i}`,
+          q: query(colRef, where('employeeId', 'in', chunk), limit(150)),
+        });
+      }
+    } else {
+      queries.push({
+        key: 'ot_emp',
+        q: query(colRef, where('employeeId', '==', scope.employeeId), limit(100)),
+      });
+    }
+
+    return subscribeMultiQuery<any>(
+      queries,
+      scope.companyId,
+      callback,
+      options?.onError,
+      (a: any, b: any) =>
+        String(b.date || '').localeCompare(String(a.date || '')) ||
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
     );
   },
 
@@ -712,11 +824,98 @@ export const dbService = {
     };
   },
 
+  async listAttendancePolicyVersionsV21(
+    companyId: string,
+    dbOverride?: Firestore
+  ): Promise<Array<Record<string, any>>> {
+    const db = dbOverride || getFirestoreDb();
+    if (!db || !companyId) return [];
+    try {
+      const q = query(
+        collection(db, 'companies', companyId, 'settings', 'attendance_policy', 'versions'),
+        orderBy('effectiveFrom', 'asc'),
+        limit(50)
+      );
+      const snap = await getDocs(q);
+      if (snap.empty) return [];
+      return snap.docs
+        .map((d) => d.data())
+        .sort(
+          (a, b) =>
+            String(a.effectiveFrom || '').localeCompare(String(b.effectiveFrom || '')) ||
+            Number(a.sequenceNumber || 0) - Number(b.sequenceNumber || 0) ||
+            String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+        );
+    } catch {
+      return [];
+    }
+  },
+
   async loadMergedAttendancePolicy(
     companyId: string,
     dbOverride?: Firestore
   ): Promise<AttendanceCalendarPolicyConfig> {
-    const loaded = await dbService.getAttendanceSettings(companyId, dbOverride);
+    const [loaded, v21Versions] = await Promise.all([
+      dbService.getAttendanceSettings(companyId, dbOverride),
+      dbService.listAttendancePolicyVersionsV21(companyId, dbOverride),
+    ]);
+
+    if (v21Versions.length > 0) {
+      const mapV21ToCalendarVersion = (v: Record<string, any>) => {
+        const shifts = Array.isArray(v.shifts) ? v.shifts : [];
+        const defShift =
+          shifts.find((s: any) => s && s.shiftId === v.defaultShiftId) || shifts[0] || null;
+        return {
+          versionId: String(v.versionId || ''),
+          effectiveFrom: String(v.effectiveFrom || '2026-01-01'),
+          shiftStart: typeof defShift?.startTime === 'string' ? defShift.startTime : '09:00',
+          shiftEnd: typeof defShift?.endTime === 'string' ? defShift.endTime : '17:30',
+          gracePeriodMinutes:
+            typeof defShift?.gracePeriodMinutes === 'number' ? defShift.gracePeriodMinutes : 10,
+          absenceProcessingDelayMinutes:
+            typeof v.absenceProcessingDelayMinutes === 'number' ? v.absenceProcessingDelayMinutes : 30,
+          attendanceCycleStartDay:
+            typeof v.attendanceCycleStartDay === 'number' ? v.attendanceCycleStartDay : 1,
+          timezone: typeof v.timezone === 'string' && v.timezone.trim() ? v.timezone.trim() : 'UTC',
+          weeklyOffDays: Array.isArray(v.weeklyOffDays) ? v.weeklyOffDays : [0],
+          holidays: Array.isArray(v.holidays) ? v.holidays : [],
+          isRetroactive: Boolean(v.isRetroactive),
+          createdAt: String(v.createdAt || ''),
+          createdBy: String(v.createdBy || ''),
+          changeReason: typeof v.changeReason === 'string' ? v.changeReason : undefined,
+        };
+      };
+
+      const mappedVersions = v21Versions.map(mapV21ToCalendarVersion);
+      // Select the latest version effective on or before today in that version's timezone
+      const effectiveCandidates = mappedVersions.filter((mv) => {
+        const todayInVerTz = new Intl.DateTimeFormat('en-CA', {
+          timeZone: mv.timezone || 'UTC',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).format(new Date());
+        return mv.effectiveFrom <= todayInVerTz;
+      });
+      const activeEffective =
+        effectiveCandidates.length > 0
+          ? effectiveCandidates[effectiveCandidates.length - 1]
+          : mappedVersions[0];
+
+      return {
+        holidays: activeEffective.holidays ?? [],
+        weeklyOffDays: activeEffective.weeklyOffDays ?? [0],
+        shiftStart: activeEffective.shiftStart,
+        shiftEnd: activeEffective.shiftEnd,
+        gracePeriodMinutes: activeEffective.gracePeriodMinutes,
+        absenceProcessingDelayMinutes: activeEffective.absenceProcessingDelayMinutes ?? 30,
+        attendanceGoLiveDate: loaded?.attendanceGoLiveDate ?? null,
+        attendanceCycleStartDay: activeEffective.attendanceCycleStartDay ?? 1,
+        timezone: activeEffective.timezone,
+        policyVersions: mappedVersions,
+      };
+    }
+
     let mergedVersions = loaded?.policyVersions ?? [];
     if (loaded?.hasArchivedPolicyVersions) {
       const archived = await dbService.getArchivedAttendancePolicyVersions(companyId, dbOverride);
@@ -733,7 +932,7 @@ export const dbService = {
       }
     }
     return {
-      holidays: loaded?.holidays ?? DEFAULT_COMPANY_HOLIDAYS,
+      holidays: loaded?.holidays ?? [],
       weeklyOffDays: loaded?.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS,
       shiftStart: loaded?.shiftStart ?? '09:00',
       shiftEnd: loaded?.shiftEnd ?? '17:30',
@@ -746,13 +945,49 @@ export const dbService = {
     };
   },
 
+  async getEffectiveAttendancePolicyV21(
+    companyId: string,
+    dateStr: string,
+    dbOverride?: Firestore
+  ): Promise<Record<string, any> | null> {
+    const db = dbOverride || getFirestoreDb();
+    if (!db || !companyId) return null;
+    try {
+      const q = query(
+        collection(db, 'companies', companyId, 'settings', 'attendance_policy', 'versions'),
+        where('effectiveFrom', '<=', dateStr),
+        orderBy('effectiveFrom', 'desc'),
+        limit(5)
+      );
+      const snap = await getDocs(q);
+      if (snap.empty) return null;
+      const sorted = snap.docs
+        .map((d) => d.data())
+        .sort(
+          (a, b) =>
+            String(b.effectiveFrom || '').localeCompare(String(a.effectiveFrom || '')) ||
+            Number(b.sequenceNumber || 0) - Number(a.sequenceNumber || 0) ||
+            String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+        );
+      return sorted[0] || null;
+    } catch {
+      return null;
+    }
+  },
+
   async getArchivedAttendancePolicyVersions(
     companyId: string,
     dbOverride?: Firestore
   ): Promise<Array<any>> {
     const db = dbOverride || getFirestoreDb();
     if (!db || !companyId) return [];
-    const snap = await getDocs(collection(db, 'companies', companyId, 'settings'));
+    const snap = await getDocs(
+      query(
+        collection(db, 'companies', companyId, 'settings'),
+        where('archiveYear', '>=', ''),
+        where('archiveYear', '<=', '\uf8ff')
+      )
+    );
     const archived: Array<any> = [];
     for (const d of snap.docs) {
       if (!d.id.startsWith('attendance_policy_archive_')) continue;

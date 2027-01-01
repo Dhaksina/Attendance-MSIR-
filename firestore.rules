@@ -166,9 +166,35 @@ service cloud.firestore {
         && request.resource.data.diff(resource.data).affectedKeys()
              .hasOnly(['companyName', 'updatedAt']);
 
-      // Attendance / Holiday / Shift Settings (Validated & audited strictly via /api/admin/settings)
+      // Attendance / Holiday / Shift / Leave Policy Settings (Validated & audited strictly via Backend API)
+      // Internal migration state (/settings/attendance_migration) is strictly Company Admin read-only.
+      match /settings/attendance_migration {
+        allow read: if isCompanyAdmin(companyId);
+        allow write: if false;
+      }
+
       match /settings/{settingId} {
-        allow read: if isActiveMember(companyId);
+        allow get: if isActiveMember(companyId) && settingId != 'attendance_migration';
+        allow list: if isCompanyAdmin(companyId)
+          || (isActiveMember(companyId)
+              && resource.data.archiveYear >= ''
+              && resource.data.archiveYear <= '\uf8ff');
+        allow write: if false;
+
+        match /versions/{versionId} {
+          allow read: if isActiveMember(companyId);
+          allow write: if false;
+        }
+
+        match /counters/{dateKey} {
+          allow read: if isCompanyAdmin(companyId);
+          allow write: if false;
+        }
+      }
+
+      // Attendance Migration & Backfill State (Admin read-only; Backend SDK writes)
+      match /attendance_migrations/{migrationId} {
+        allow read: if isCompanyAdmin(companyId);
         allow write: if false;
       }
 
@@ -180,6 +206,13 @@ service cloud.firestore {
           || (isCompanyManager(companyId) && resource.data.managerEmployeeId == myEmpId());
 
         allow create, update, delete: if false;
+
+        match /shift_assignments/{assignId} {
+          allow read: if isCompanyAdmin(companyId)
+            || (isActiveMember(companyId) && isSelf(empId))
+            || isAssignedManager(companyId, empId);
+          allow write: if false;
+        }
       }
 
       // Daily Attendance Records (Tamper-proof: written exclusively by verified Backend Admin SDK)
@@ -189,6 +222,20 @@ service cloud.firestore {
           || (isCompanyManager(companyId) && resource.data.managerEmployeeId == myEmpId())
           || isAssignedManager(companyId, resource.data.employeeId);
         allow write: if false;
+
+        match /break_requests/{idempotencyKey} {
+          allow read: if isCompanyAdmin(companyId)
+            || (isActiveMember(companyId) && isSelf(resource.data.employeeId));
+          allow write: if false;
+        }
+      }
+
+      // Overtime Requests (Server-validated; read-scoped to Admin, Self, or Assigned Manager)
+      match /overtime_requests/{reqId} {
+        allow read: if isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(resource.data.employeeId))
+          || isAssignedManager(companyId, resource.data.employeeId);
+        allow write: if false;
       }
 
       // Leave Balances (Mutated transactionally by Backend SDK only)
@@ -196,6 +243,33 @@ service cloud.firestore {
         allow read: if isCompanyAdmin(companyId)
           || (isActiveMember(companyId) && isSelf(empId))
           || isAssignedManager(companyId, empId);
+        allow write: if false;
+      }
+
+      // Append-Only Leave Ledger (Mutated strictly by Backend Admin SDK)
+      match /leave_ledger/{txId} {
+        allow read: if isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(resource.data.employeeId))
+          || isAssignedManager(companyId, resource.data.employeeId);
+        allow write: if false;
+      }
+
+      // Leave Credit Scheduler Runs & Migration Manifests (Admin read-only; Backend SDK writes)
+      match /leave_credit_runs/{runId} {
+        allow read: if isCompanyAdmin(companyId);
+        allow write: if false;
+      }
+
+      match /leave_migration_runs/{batchId} {
+        allow read: if isCompanyAdmin(companyId);
+        allow write: if false;
+      }
+
+      // Leave Settlement Proposals (Admin / Self / Assigned Manager read; Backend SDK writes)
+      match /leave_settlement_proposals/{proposalId} {
+        allow read: if isCompanyAdmin(companyId)
+          || (isActiveMember(companyId) && isSelf(resource.data.employeeId))
+          || isAssignedManager(companyId, resource.data.employeeId);
         allow write: if false;
       }
 

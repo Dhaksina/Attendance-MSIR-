@@ -82,7 +82,7 @@ test('Phase E1: Shared Attendance Status Engine & Dashboard/Calendar/Report Cons
     assert.equal(onTime.status, 'Present');
     assert.equal(onTime.isHalfDay, false);
 
-    const lateHalfDay = resolveDailyAttendanceStatus({
+    const lateCheckIn = resolveDailyAttendanceStatus({
       employee: baseEmp,
       dateStr: '2026-12-15',
       nowIst: { dateStr: '2026-12-15', minutesSinceMidnight: 10 * 60 },
@@ -94,16 +94,18 @@ test('Phase E1: Shared Attendance Status Engine & Dashboard/Calendar/Report Cons
         dayName: 'Tuesday',
         checkIn: '08:20 AM',
         checkOut: null,
-        status: 'Half Day Leave',
+        status: 'Present',
         workingMinutes: 0,
         workingHours: 'In Progress',
         breakDuration: '-',
       },
     });
-    assert.equal(lateHalfDay.status, 'Half Day');
-    assert.equal(lateHalfDay.isHalfDay, true);
-    assert.ok(lateHalfDay.notes.includes('08:15 AM'), `Expected 08:15 AM in "${lateHalfDay.notes}"`);
-    assert.equal(lateHalfDay.notes.includes('09:10 AM'), false);
+    // Phase C: Late arrival is a reporting flag, not an automatic Half Day
+    assert.equal(lateCheckIn.status, 'Present');
+    assert.equal(lateCheckIn.isLate, true);
+    assert.equal(lateCheckIn.isHalfDay, false);
+    assert.ok(lateCheckIn.notes.includes('08:15 AM'), `Expected 08:15 AM in "${lateCheckIn.notes}"`);
+    assert.equal(lateCheckIn.notes.includes('09:10 AM'), false);
   });
 
   await t.test('3. Approved leave, Pending leave, Weekly Offs & Holidays', () => {

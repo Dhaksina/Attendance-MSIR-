@@ -205,6 +205,13 @@ test(
     const companyEmpty = `S21_EMPTY_${suffix}`;
 
     try {
+      // Seed parent company docs required by current isActiveMember/companyNotSuspended rules
+      await Promise.all([
+        adminDb.doc(`companies/${companyA}`).set({ companyId: companyA, status: 'Active' }),
+        adminDb.doc(`companies/${companyB}`).set({ companyId: companyB, status: 'Active' }),
+        adminDb.doc(`companies/${companyEmpty}`).set({ companyId: companyEmpty, status: 'Active' }),
+      ]);
+
       // Seed active member records so firestore.rules allows company-scoped reads
       await adminDb.doc(`companies/${companyA}/employees/EMP_A1`).set({
         companyId: companyA,

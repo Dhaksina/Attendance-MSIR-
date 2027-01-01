@@ -6,6 +6,8 @@ import {
   Calendar,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Clock,
   MapPin,
   FileSpreadsheet,
@@ -17,17 +19,23 @@ import {
 } from 'lucide-react';
 import { useAttendance } from '../context/AttendanceContext';
 import { useAuth } from '../context/AuthContext';
-import { AttendanceStatus } from '../types';
+import { AttendanceStatus, DailyAttendanceRecord } from '../types';
 import { RegularizationModal } from '../components/attendance/RegularizationModal';
-import { getIstDateString, normalizeToIsoDateString } from '../utils/dateUtils';
-import { MONTH_NAMES, downloadFileBlob } from '../utils/monthlyAttendanceReport';
+import { getCompanyDateString, getIstDateString, normalizeToIsoDateString } from '../utils/dateUtils';
+import { MONTH_NAMES, downloadFileBlob, formatMinutesToHoursText } from '../utils/monthlyAttendanceReport';
+import { groupAttendanceHistoryForDisplay } from '../utils/employeeCalendarData';
+import { resolveOvertimeControlState, selectLatestOvertimeRequestMap } from '../utils/attendanceShiftHelpers';
 import { sanitizeCsvCell } from '../utils/xlsxBuilder';
-import { PageHeader } from '../components/ui';
+import { ModalPortal, PageHeader } from '../components/ui';
 
 export const AttendanceHistoryPage: React.FC = () => {
   const { user } = useAuth();
-  const { attendanceHistory, addNotification } = useAttendance();
+  const { attendanceHistory, overtimeRequests, submitOvertime, addNotification, attendanceCalendarPolicy } = useAttendance();
   const [isRegModalOpen, setIsRegModalOpen] = useState(false);
+  const [otTargetRow, setOtTargetRow] = useState<{ date: string; shiftId?: string; minutes: number } | null>(null);
+  const [otReason, setOtReason] = useState('');
+  const [otSubmitting, setOtSubmitting] = useState(false);
+  const [otError, setOtError] = useState<string | null>(null);
 
   // Filter states
   const [searchTerm, setSearchTerm] = useState('');
@@ -36,7 +44,12 @@ export const AttendanceHistoryPage: React.FC = () => {
 
   // Pagination states
   const [currentPage, setCurrentPage] = useState(1);
+  const [expandedShiftRows, setExpandedShiftRows] = useState<Record<string, boolean>>({});
   const itemsPerPage = 8;
+
+  const toggleShiftDetails = (rowId: string) => {
+    setExpandedShiftRows((prev) => ({ ...prev, [rowId]: !prev[rowId] }));
+  };
 
   const empIdLower = (user?.employeeId || '').trim().toLowerCase();
   const myHistory = useMemo(
@@ -45,6 +58,11 @@ export const AttendanceHistoryPage: React.FC = () => {
         (item) => !empIdLower || (item.employeeId && item.employeeId.trim().toLowerCase() === empIdLower)
       ),
     [attendanceHistory, empIdLower]
+  );
+
+  const groupedHistory = useMemo(
+    () => groupAttendanceHistoryForDisplay(myHistory),
+    [myHistory]
   );
 
   const monthOptions = useMemo(() => {
@@ -64,9 +82,92 @@ export const AttendanceHistoryPage: React.FC = () => {
       });
   }, [myHistory]);
 
+  const myOtByDateShift = useMemo(
+    () => selectLatestOvertimeRequestMap(overtimeRequests, empIdLower),
+    [overtimeRequests, empIdLower]
+  );
+
+  const handleOvertimeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!otTargetRow || otSubmitting) return;
+    if (otReason.trim().length < 3) {
+      setOtError('Please provide a reason (at least 3 characters).');
+      return;
+    }
+    setOtSubmitting(true);
+    setOtError(null);
+    try {
+      await submitOvertime({
+        date: otTargetRow.date,
+        shiftId: otTargetRow.shiftId,
+        reason: otReason.trim(),
+      });
+      addNotification('Overtime Requested', `Submitted overtime request for ${otTargetRow.date}.`, 'system');
+      setOtTargetRow(null);
+      setOtReason('');
+    } catch (err: any) {
+      setOtError(err?.message || 'Unable to submit overtime request.');
+    } finally {
+      setOtSubmitting(false);
+    }
+  };
+
+  const renderOvertimeControl = (row: DailyAttendanceRecord) => {
+    const otReq = row.shiftId
+      ? myOtByDateShift.get(`${row.date}__${row.shiftId}`)
+      : myOtByDateShift.get(`${row.date}__`) || myOtByDateShift.get(row.date);
+    const state = resolveOvertimeControlState(row, otReq);
+    if (state.kind === 'none') return <span className="text-[#94A3B8]">—</span>;
+    if (state.kind === 'rollup_deferred') {
+      return <span className="text-[11px] font-medium text-[#64748B]">Per-shift below</span>;
+    }
+    if (state.kind === 'approved') {
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+          Approved ({state.minutes}m)
+        </span>
+      );
+    }
+    if (state.kind === 'pending') {
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+          Pending ({state.minutes}m)
+        </span>
+      );
+    }
+    if (state.kind === 'rejected') {
+      return (
+        <div className="space-y-0.5">
+          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-50 text-red-700 border border-red-200">
+            Rejected ({state.minutes}m)
+          </span>
+          {state.remarks && (
+            <div className="text-[10px] text-red-700 max-w-[180px] truncate" title={state.remarks}>
+              {state.remarks}
+            </div>
+          )}
+        </div>
+      );
+    }
+    return (
+      <button
+        type="button"
+        disabled={otSubmitting}
+        onClick={() => {
+          setOtError(null);
+          setOtReason('');
+          setOtTargetRow({ date: row.date, shiftId: row.shiftId, minutes: state.minutes });
+        }}
+        className="px-2.5 py-1 rounded-lg bg-[#EFF6FF] text-[#1D4ED8] hover:bg-[#DBEAFE] text-[11px] font-semibold disabled:opacity-60"
+      >
+        Request OT ({state.minutes}m)
+      </button>
+    );
+  };
+
   // Filtered dataset (search + status + selected month)
   const filteredData = useMemo(() => {
-    return myHistory.filter((item) => {
+    return groupedHistory.filter((item) => {
       const normDate = normalizeToIsoDateString(item.date);
       const q = searchTerm.toLowerCase().trim();
       const matchSearch =
@@ -80,7 +181,7 @@ export const AttendanceHistoryPage: React.FC = () => {
 
       return matchSearch && matchStatus && matchDate;
     });
-  }, [myHistory, searchTerm, statusFilter, dateFilter]);
+  }, [groupedHistory, searchTerm, statusFilter, dateFilter]);
 
   // Paginated dataset
   const totalPages = Math.ceil(filteredData.length / itemsPerPage) || 1;
@@ -310,62 +411,127 @@ export const AttendanceHistoryPage: React.FC = () => {
                 <th className="py-4 px-6">Check Out</th>
                 <th className="py-4 px-6">Working Hours</th>
                 <th className="py-4 px-6">Status</th>
+                <th className="py-4 px-6">Overtime</th>
                 <th className="py-4 px-6">Notes / Location</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E4EAF1]/70">
               {paginatedData.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-12 text-center text-sm text-[#667085]">
+                  <td colSpan={8} className="py-12 text-center text-sm text-[#667085]">
                     No attendance records match the selected search criteria.
                   </td>
                 </tr>
               ) : (
-                paginatedData.map((row) => (
-                  <tr key={row.id} className="hover:bg-[#F8FAFC] transition-colors group">
-                    <td className="py-4 px-6 font-bold text-[#172033] whitespace-nowrap">
-                      {row.date}
-                    </td>
-                    <td className="py-4 px-6 text-[#667085] whitespace-nowrap">
-                      {row.dayName}
-                    </td>
-                    <td className="py-4 px-6 font-mono text-xs font-semibold text-[#172033] whitespace-nowrap">
-                      {row.checkIn || '--:--'}
-                    </td>
-                    <td className="py-4 px-6 font-mono text-xs font-semibold text-[#172033] whitespace-nowrap">
-                      {row.checkOut || '--:--'}
-                    </td>
-                    <td className="py-4 px-6 font-mono text-xs font-bold text-[#3D78C5] whitespace-nowrap">
-                      {row.workingHours}
-                    </td>
-                    <td className="py-4 px-6 whitespace-nowrap">
-                      {getStatusBadge(row.status)}
-                    </td>
-                    <td className="py-4 px-6 text-xs text-[#667085] max-w-xs">
-                      {row.location ? (
-                        <div className="flex items-center gap-1.5">
-                          <MapPin className="w-3.5 h-3.5 text-[#3D78C5] flex-shrink-0" />
-                          <span className="truncate max-w-[180px]" title={row.location}>
-                            {row.location}
-                          </span>
-                          {row.mapsUrl && (
-                            <a
-                              href={row.mapsUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-[#3D78C5] hover:text-[#123B66] p-0.5 rounded hover:bg-[#EAF2FB] transition-colors flex-shrink-0"
-                              title="View punch location on Google Maps"
-                            >
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
+                paginatedData.map((row) => {
+                  const isExpanded = Boolean(expandedShiftRows[row.id]);
+                  const hasShifts = row.shiftDetails && row.shiftDetails.length > 0;
+                  return (
+                    <React.Fragment key={row.id}>
+                      <tr className="hover:bg-[#F8FAFC] transition-colors group">
+                        <td className="py-4 px-6 font-bold text-[#172033] whitespace-nowrap">
+                          <div className="flex items-center gap-2">
+                            <span>{row.date}</span>
+                            {hasShifts && (
+                              <button
+                                type="button"
+                                onClick={() => toggleShiftDetails(row.id)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#EFF6FF] text-[#1D4ED8] hover:bg-[#DBEAFE] border border-[#BFDBFE]"
+                                aria-expanded={isExpanded}
+                              >
+                                <span>{row.shiftDetails.length} shifts</span>
+                                {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-4 px-6 text-[#667085] whitespace-nowrap">
+                          {row.dayName}
+                        </td>
+                        <td className="py-4 px-6 font-mono text-xs font-semibold text-[#172033] whitespace-nowrap">
+                          {row.checkIn || '--:--'}
+                        </td>
+                        <td className="py-4 px-6 font-mono text-xs font-semibold text-[#172033] whitespace-nowrap">
+                          {row.checkOut || '--:--'}
+                        </td>
+                        <td className="py-4 px-6 font-mono text-xs font-bold text-[#3D78C5] whitespace-nowrap">
+                          {row.workingHours}
+                        </td>
+                        <td className="py-4 px-6 whitespace-nowrap">
+                          {getStatusBadge(row.status)}
+                        </td>
+                        <td className="py-4 px-6 whitespace-nowrap text-xs">
+                          {renderOvertimeControl(row)}
+                        </td>
+                        <td className="py-4 px-6 text-xs text-[#667085] max-w-xs">
+                          {row.location ? (
+                            <div className="flex items-center gap-1.5">
+                              <MapPin className="w-3.5 h-3.5 text-[#3D78C5] flex-shrink-0" />
+                              <span className="truncate max-w-[180px]" title={row.location}>
+                                {row.location}
+                              </span>
+                              {row.mapsUrl && (
+                                <a
+                                  href={row.mapsUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="text-[#3D78C5] hover:text-[#123B66] p-0.5 rounded hover:bg-[#EAF2FB] transition-colors flex-shrink-0"
+                                  title="View punch location on Google Maps"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                            </div>
+                          ) : (
+                            <span>{row.note || 'Office HQ'}</span>
                           )}
-                        </div>
-                      ) : (
-                        <span>{row.note || 'Office HQ'}</span>
+                        </td>
+                      </tr>
+                      {hasShifts && isExpanded && (
+                        <tr className="bg-[#F8FAFC]">
+                          <td colSpan={8} className="px-6 py-3">
+                            <div className="rounded-xl border border-[#E2E8F0] bg-white p-3 space-y-2">
+                              <div className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
+                                Individual Shift Breakdown ({row.date})
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                                {row.shiftDetails.map((s, idx) => {
+                                  const sHours =
+                                    s.workingHours && s.workingHours !== '-'
+                                      ? s.workingHours
+                                      : Number(s.netWorkedMinutes ?? s.workingMinutes ?? 0) > 0
+                                        ? formatMinutesToHoursText(Number(s.netWorkedMinutes ?? s.workingMinutes ?? 0))
+                                        : '-';
+                                  const sBreak = Number(s.deductedBreakMinutes ?? 0);
+                                  return (
+                                    <div
+                                      key={s.id || `${row.id}_shift_${idx}`}
+                                      className="rounded-lg border border-[#E4EAF1] bg-[#F8FAFC] px-3 py-2 text-xs space-y-1"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="font-bold text-[#172033]">
+                                          {s.shiftId || `Shift ${idx + 1}`}
+                                        </span>
+                                        <span className="text-[11px] font-semibold text-[#3D78C5] font-mono">
+                                          {sHours}
+                                        </span>
+                                      </div>
+                                      <div className="text-[11px] text-[#64748B] font-mono">
+                                        {s.checkIn || '--:--'} – {s.checkOut || '--:--'}
+                                        {sBreak > 0 ? ` · Break: ${sBreak}m` : ''}
+                                      </div>
+                                      <div className="pt-1">{renderOvertimeControl(s)}</div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
                       )}
-                    </td>
-                  </tr>
-                ))
+                    </React.Fragment>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -382,7 +548,21 @@ export const AttendanceHistoryPage: React.FC = () => {
             <div className="flex items-center justify-between">
               <div>
                 <span className="text-sm font-extrabold text-[#172033]">{row.date}</span>
-                <span className="text-xs text-[#667085] ml-2">({row.dayName})</span>
+                {(() => {
+                  const dayLabel =
+                    row.dayName?.trim() ||
+                    (() => {
+                      const iso = normalizeToIsoDateString(row.date);
+                      if (!iso) return '';
+                      const d = new Date(`${iso}T00:00:00Z`);
+                      return Number.isNaN(d.getTime())
+                        ? ''
+                        : ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getUTCDay()];
+                    })();
+                  return dayLabel ? (
+                    <span className="text-xs text-[#667085] ml-2">({dayLabel})</span>
+                  ) : null;
+                })()}
               </div>
               {getStatusBadge(row.status)}
             </div>
@@ -408,6 +588,11 @@ export const AttendanceHistoryPage: React.FC = () => {
               </div>
             </div>
 
+            <div className="flex items-center justify-between gap-2 rounded-xl bg-[#F8FAFC] px-3 py-2 border border-[#E4EAF1]/70 text-xs">
+              <span className="font-semibold text-[#667085]">Overtime</span>
+              <div>{renderOvertimeControl(row)}</div>
+            </div>
+
             {(row.note || row.location) && (
               <div className="text-xs text-[#667085] flex items-center justify-between gap-1.5 pt-1">
                 <span className="flex items-center gap-1.5 truncate">
@@ -424,6 +609,61 @@ export const AttendanceHistoryPage: React.FC = () => {
                     <span>Map</span>
                     <ExternalLink className="w-2.5 h-2.5" />
                   </a>
+                )}
+              </div>
+            )}
+
+            {row.shiftDetails && row.shiftDetails.length > 0 && (
+              <div className="pt-1 border-t border-[#E4EAF1]">
+                <button
+                  type="button"
+                  onClick={() => toggleShiftDetails(row.id)}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4ED8] hover:underline"
+                  aria-expanded={Boolean(expandedShiftRows[row.id])}
+                >
+                  <span>
+                    {expandedShiftRows[row.id]
+                      ? `Hide ${row.shiftDetails.length} shift details`
+                      : `View ${row.shiftDetails.length} shift details`}
+                  </span>
+                  {expandedShiftRows[row.id] ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                {expandedShiftRows[row.id] && (
+                  <div className="mt-2 space-y-1.5">
+                    {row.shiftDetails.map((s, idx) => {
+                      const sHours =
+                        s.workingHours && s.workingHours !== '-'
+                          ? s.workingHours
+                          : Number(s.netWorkedMinutes ?? s.workingMinutes ?? 0) > 0
+                            ? formatMinutesToHoursText(Number(s.netWorkedMinutes ?? s.workingMinutes ?? 0))
+                            : '-';
+                      const sBreak = Number(s.deductedBreakMinutes ?? 0);
+                      return (
+                        <div
+                          key={s.id || `${row.id}_mshift_${idx}`}
+                          className="rounded-lg bg-[#F8FAFC] border border-[#E4EAF1] px-3 py-2 text-xs space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div>
+                              <div className="font-bold text-[#172033]">
+                                {s.shiftId || `Shift ${idx + 1}`}
+                              </div>
+                              <div className="text-[11px] font-mono text-[#64748B]">
+                                {s.checkIn || '--:--'} – {s.checkOut || '--:--'}
+                                {sBreak > 0 ? ` · Break: ${sBreak}m` : ''}
+                              </div>
+                            </div>
+                            <span className="font-mono font-bold text-[#3D78C5]">{sHours}</span>
+                          </div>
+                          <div>{renderOvertimeControl(s)}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
             )}
@@ -474,8 +714,62 @@ export const AttendanceHistoryPage: React.FC = () => {
       <RegularizationModal
         isOpen={isRegModalOpen}
         onClose={() => setIsRegModalOpen(false)}
-        defaultDate="2026-09-18"
+        defaultDate={getCompanyDateString(attendanceCalendarPolicy?.timezone)}
       />
+
+      {otTargetRow && (
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/45 p-4">
+          <form
+            onSubmit={handleOvertimeSubmit}
+            className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl border border-slate-200 space-y-4"
+          >
+            <div>
+              <h3 className="text-base font-bold text-slate-900">Request Overtime Approval</h3>
+              <p className="text-xs text-slate-600 mt-1">
+                Date: <span className="font-semibold">{otTargetRow.date}</span> · Eligible Overtime:{' '}
+                <span className="font-semibold">{otTargetRow.minutes} minutes</span>
+              </p>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Reason <span className="text-red-600">*</span>
+              </label>
+              <textarea
+                rows={3}
+                value={otReason}
+                onChange={(e) => setOtReason(e.target.value)}
+                placeholder="Describe the work performed during overtime..."
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-[#123B66] focus:outline-none"
+                required
+              />
+            </div>
+            {otError && (
+              <p className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {otError}
+              </p>
+            )}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={otSubmitting}
+                onClick={() => setOtTargetRow(null)}
+                className="px-4 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={otSubmitting}
+                className="px-4 py-2 rounded-lg bg-[#0F2D52] text-white text-xs font-semibold hover:bg-[#163F73] disabled:opacity-60"
+              >
+                {otSubmitting ? 'Submitting...' : 'Submit Overtime'}
+              </button>
+            </div>
+          </form>
+        </div>
+        </ModalPortal>
+      )}
     </div>
   );
 };

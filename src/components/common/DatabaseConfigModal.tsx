@@ -1,5 +1,6 @@
 import React from 'react';
 import { Lock, X } from 'lucide-react';
+import { ModalPortal } from '../ui';
 
 interface DatabaseConfigModalProps {
   isOpen: boolean;
@@ -15,7 +16,8 @@ export const DatabaseConfigModal: React.FC<DatabaseConfigModalProps> = ({ isOpen
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+    <ModalPortal>
+    <div className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="bg-white rounded-3xl p-6 max-w-md w-full border border-[#E4EAF1] shadow-soft-2xl space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -39,5 +41,6 @@ export const DatabaseConfigModal: React.FC<DatabaseConfigModalProps> = ({ isOpen
         </div>
       </div>
     </div>
+    </ModalPortal>
   );
 };

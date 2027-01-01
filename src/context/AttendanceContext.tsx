@@ -1,9 +1,15 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
+  createPunchAttemptCoordinator,
+  type PunchAttemptCoordinator,
+} from '../utils/punchReliability';
+import {
   DailyAttendanceRecord,
   AttendanceStatus,
   WorkingTimelineItem,
   LeaveBalance,
+  LeaveLedgerEntry,
+  LeavePolicyConfig,
   LeaveRequest,
   TaskItem,
   NotificationItem,
@@ -13,27 +19,35 @@ import {
   EmployeeLeaveBalanceBreakdown,
   CompOffCredit,
   CompOffPayout,
+  OvertimeRequestDoc,
+  AttendanceBreakEvent,
+  AttendancePolicyVersionConfig,
+  AttendanceShiftDefinition,
+  EmployeeShiftAssignmentDoc,
 } from '../types';
 import {
   initialLeaveBalances,
   initialTasks,
-  initialNotifications,
 } from '../data/mockData';
-import { verifyGeofence } from '../utils/geofence';
+import { isValidGpsCoordinates, previewTenantGeofence } from '../utils/geofence';
 import { useAuth } from './AuthContext';
 import { dbService } from '../services/dbService';
 import {
   adminEmployeesApi,
   approvalActionApi,
   cancelLeaveRequestApi,
+  requestLeaveCancellationApi,
+  reviewLeaveCancellationApi,
   compOffActionApi,
+  listShiftAssignmentsApi,
   punchAttendanceApi,
+  reviewOvertimeApi,
   submitLeaveRequestApi,
+  submitOvertimeApi,
   submitRegularizationApi,
 } from '../services/authApi';
 import {
   AttendanceCalendarPolicyConfig,
-  DEFAULT_COMPANY_HOLIDAYS,
 } from '../utils/monthlyAttendanceReport';
 import {
   DEFAULT_WEEKLY_OFF_DAYS,
@@ -50,6 +64,10 @@ import {
   resolveDailyAttendanceStatus,
   ResolvedDailyStatusResult,
 } from '../utils/attendanceStatusEngine';
+import {
+  resolveEmployeeApplicableShifts,
+  resolveShiftSelectionRequirement,
+} from '../utils/attendanceShiftHelpers';
 
 export const getIstDateString = (d: Date = new Date()): string => {
   return new Intl.DateTimeFormat('en-CA', {
@@ -73,9 +91,9 @@ interface AttendanceContextType {
   workingDurationSeconds: number;
   todayStatus: 'Not Checked In' | 'Present' | 'Day Completed';
 
-  checkIn: (manualLocation?: Partial<CheckInLocation>) => Promise<CheckInLocation>;
+  checkIn: (manualLocation?: Partial<CheckInLocation>, shiftIdOverride?: string) => Promise<CheckInLocation>;
   refreshLocation: () => Promise<CheckInLocation>;
-  checkOut: (manualLocation?: Partial<CheckInLocation>) => Promise<CheckInLocation>;
+  checkOut: (manualLocation?: Partial<CheckInLocation>, shiftIdOverride?: string) => Promise<CheckInLocation>;
   resetDay: () => void;
 
   timelineItems: WorkingTimelineItem[];
@@ -84,10 +102,24 @@ interface AttendanceContextType {
   attendanceHistory: DailyAttendanceRecord[];
 
   leaveBalances: LeaveBalance[];
+  leaveLedger: LeaveLedgerEntry[];
+  effectiveLeavePolicy: LeavePolicyConfig | null;
   leaveRequests: LeaveRequest[];
   getEmployeeLeaveBalances: (employeeId?: string) => EmployeeLeaveBalanceBreakdown;
   applyLeave: (request: Omit<LeaveRequest, 'id' | 'status' | 'appliedDate'>) => Promise<void>;
   cancelLeaveRequest: (id: string) => Promise<void>;
+  requestLeaveCancellation: (payload: {
+    requestId: string;
+    mode?: 'full' | 'half_day' | 'partial';
+    selectedDates?: string[];
+    cancelDays?: number;
+    reason: string;
+  }) => Promise<void>;
+  reviewLeaveCancellation: (
+    requestId: string,
+    decision: 'Approved' | 'Rejected',
+    remarks?: string
+  ) => Promise<void>;
   approveLeave: (id: string, adminRemarks?: string, reviewerName?: string) => Promise<void>;
   rejectLeave: (id: string, adminRemarks?: string, reviewerName?: string) => Promise<void>;
 
@@ -101,6 +133,26 @@ interface AttendanceContextType {
 
   compOffCredits: CompOffCredit[];
   compOffPayouts: CompOffPayout[];
+  overtimeRequests: OvertimeRequestDoc[];
+  activeV21Policy: AttendancePolicyVersionConfig | null;
+  activeV21Shifts: AttendanceShiftDefinition[];
+  assignedShifts: EmployeeShiftAssignmentDoc[];
+  applicableShifts: AttendanceShiftDefinition[];
+  hasNoValidShiftAssignment: boolean;
+  requiresExplicitShiftSelection: boolean;
+  selectedShiftId: string | null;
+  setSelectedShiftId: (shiftId: string | null) => void;
+  todayShiftRecords: DailyAttendanceRecord[];
+  selectedShiftRecord: DailyAttendanceRecord | null;
+  shiftAssignmentsError: string | null;
+  activeBreakId: string | null;
+  todayBreaks: AttendanceBreakEvent[];
+  totalBreakMinutes: number;
+  isBreakLoading: boolean;
+  startBreak: (options?: { shiftId?: string; location?: CheckInLocation | null }) => Promise<void>;
+  endBreak: (options?: { shiftId?: string; location?: CheckInLocation | null }) => Promise<void>;
+  submitOvertime: (payload: { date: string; shiftId?: string; reason: string }) => Promise<OvertimeRequestDoc>;
+  reviewOvertime: (requestId: string, decision: 'Approved' | 'Rejected', remarks?: string) => Promise<void>;
   isLoadingCompOffHistory: boolean;
   compOffHistoryError: string | null;
   hasLoadedFullCompOffHistory: boolean;
@@ -148,7 +200,15 @@ interface AttendanceContextType {
 
 const AttendanceContext = createContext<AttendanceContextType | undefined>(undefined);
 
-const DEFAULT_BALANCES: EmployeeLeaveBalanceBreakdown = {
+const ZERO_BALANCES: EmployeeLeaveBalanceBreakdown = {
+  casualLeave: { available: 0, total: 0, used: 0 },
+  sickLeave: { available: 0, total: 0, used: 0 },
+  earnedLeave: { available: 0, total: 0, used: 0 },
+  permissionsRemaining: 2,
+  permissionsTotal: 2,
+};
+
+const LEGACY_DEFAULT_BALANCES: EmployeeLeaveBalanceBreakdown = {
   casualLeave: { available: 12, total: 12, used: 0 },
   sickLeave: { available: 8, total: 8, used: 0 },
   earnedLeave: { available: 18, total: 18, used: 0 },
@@ -176,12 +236,26 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const [employeeBalancesMap, setEmployeeBalancesMap] = useState<
     Record<string, EmployeeLeaveBalanceBreakdown>
   >({});
+  const [effectiveLeavePolicy, setEffectiveLeavePolicy] = useState<LeavePolicyConfig | null>(null);
+  const [leaveLedger, setLeaveLedger] = useState<LeaveLedgerEntry[]>([]);
   const [regularizationRequests, setRegularizationRequests] = useState<RegularizationRequest[]>([]);
+  const [overtimeRequests, setOvertimeRequests] = useState<OvertimeRequestDoc[]>([]);
+  const [activeV21Policy, setActiveV21Policy] = useState<AttendancePolicyVersionConfig | null>(null);
+  const [activeV21Shifts, setActiveV21Shifts] = useState<AttendanceShiftDefinition[]>([]);
+  const [assignedShifts, setAssignedShifts] = useState<EmployeeShiftAssignmentDoc[]>([]);
+  const [selectedShiftId, setSelectedShiftId] = useState<string | null>(null);
+  useEffect(() => {
+    setLocationError(null);
+  }, [selectedShiftId]);
+  const [shiftAssignmentsLoaded, setShiftAssignmentsLoaded] = useState(false);
+  const [shiftAssignmentsError, setShiftAssignmentsError] = useState<string | null>(null);
+  const [isBreakLoading, setIsBreakLoading] = useState(false);
+  const breakActionInFlightRef = useRef(false);
   const [compOffCredits, setCompOffCredits] = useState<CompOffCredit[]>([]);
   const [compOffPayouts, setCompOffPayouts] = useState<CompOffPayout[]>([]);
   const [attendanceCalendarPolicy, setAttendanceCalendarPolicy] =
     useState<AttendanceCalendarPolicyConfig>({
-      holidays: DEFAULT_COMPANY_HOLIDAYS,
+      holidays: [],
       weeklyOffDays: DEFAULT_WEEKLY_OFF_DAYS,
       shiftStart: '09:00',
       shiftEnd: '17:30',
@@ -193,7 +267,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       policyVersions: [],
     });
   const [tasks, setTasks] = useState<TaskItem[]>(initialTasks);
-  const [notifications, setNotifications] = useState<NotificationItem[]>(initialNotifications);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [employees, setEmployees] = useState<EmployeeDirectoryItem[]>([]);
   const [isPolicyReady, setIsPolicyReady] = useState(false);
   const [policyLoadError, setPolicyLoadError] = useState<string | null>(null);
@@ -204,6 +278,10 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const policyLoadSeqRef = useRef(0);
   const compOffSeqRef = useRef(0);
   const compOffHistoryAbortRef = useRef<AbortController | null>(null);
+  const punchCoordinatorRef = useRef<PunchAttemptCoordinator | null>(null);
+  if (!punchCoordinatorRef.current) {
+    punchCoordinatorRef.current = createPunchAttemptCoordinator();
+  }
 
   const addNotification = useCallback(
     (title: string, message: string, type: NotificationItem['type'] = 'system') => {
@@ -226,8 +304,16 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     setPolicyLoadError(null);
     try {
       const mergedPolicy = await dbService.loadMergedAttendancePolicy(companyId);
+      const companyToday = getCompanyDateString(mergedPolicy?.timezone);
+      const [v21Policy, leavePolicy] = await Promise.all([
+        dbService.getEffectiveAttendancePolicyV21(companyId, companyToday),
+        dbService.getEffectiveLeavePolicy(companyId, companyToday),
+      ]);
       if (seq === policyLoadSeqRef.current) {
         setAttendanceCalendarPolicy(mergedPolicy);
+        setActiveV21Policy((v21Policy as AttendancePolicyVersionConfig | null) || null);
+        setActiveV21Shifts(Array.isArray(v21Policy?.shifts) ? v21Policy!.shifts : []);
+        setEffectiveLeavePolicy(leavePolicy);
         setIsPolicyReady(true);
         setPolicyLoadError(null);
       }
@@ -254,13 +340,13 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       try {
         const [credits, payouts] = hasLoadedFullCompOffHistoryRef.current
           ? await Promise.all([
-              dbService.getCompOffLedgerHistory(scope, { throwOnError: true, signal }),
-              dbService.getCompOffPayoutsHistory(scope, { throwOnError: true, signal }),
-            ])
+            dbService.getCompOffLedgerHistory(scope, { throwOnError: true, signal }),
+            dbService.getCompOffPayoutsHistory(scope, { throwOnError: true, signal }),
+          ])
           : await Promise.all([
-              dbService.getCompOffLedger(scope, { rollingStartDate, signal }),
-              dbService.getCompOffPayouts(scope, { pageSize: 100, signal }),
-            ]);
+            dbService.getCompOffLedger(scope, { rollingStartDate, signal }),
+            dbService.getCompOffPayouts(scope, { pageSize: 100, signal }),
+          ]);
         if (!signal?.aborted && seq === compOffSeqRef.current) {
           setCompOffCredits(credits);
           setCompOffPayouts(payouts);
@@ -321,7 +407,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       setCompOffCredits([]);
       setCompOffPayouts([]);
       setAttendanceCalendarPolicy({
-        holidays: DEFAULT_COMPANY_HOLIDAYS,
+        holidays: [],
         weeklyOffDays: DEFAULT_WEEKLY_OFF_DAYS,
         shiftStart: '09:00',
         shiftEnd: '17:30',
@@ -333,6 +419,12 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         policyVersions: [],
       });
       setEmployeeBalancesMap({});
+      setEffectiveLeavePolicy(null);
+      setActiveV21Policy(null);
+      setActiveV21Shifts([]);
+      setAssignedShifts([]);
+      setSelectedShiftId(null);
+      setLeaveLedger([]);
       setIsCheckedIn(false);
       setIsCheckedOut(false);
       setCheckInTime(null);
@@ -353,8 +445,16 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       setPolicyLoadError(null);
       try {
         const mergedPolicy = await dbService.loadMergedAttendancePolicy(companyId);
+        const companyToday = getCompanyDateString(mergedPolicy?.timezone);
+        const [v21Policy, leavePolicy] = await Promise.all([
+          dbService.getEffectiveAttendancePolicyV21(companyId, companyToday),
+          dbService.getEffectiveLeavePolicy(companyId, companyToday),
+        ]);
         if (!cancelled && seq === policyLoadSeqRef.current) {
           setAttendanceCalendarPolicy(mergedPolicy);
+          setActiveV21Policy((v21Policy as AttendancePolicyVersionConfig | null) || null);
+          setActiveV21Shifts(Array.isArray(v21Policy?.shifts) ? v21Policy!.shifts : []);
+          setEffectiveLeavePolicy(leavePolicy);
           setIsPolicyReady(true);
           setPolicyLoadError(null);
         }
@@ -363,7 +463,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           setIsPolicyReady(false);
           setPolicyLoadError(
             policyErr?.message ||
-              'Unable to load company attendance policy. Please retry before marking or reviewing attendance.'
+            'Unable to load company attendance policy. Please retry before marking or reviewing attendance.'
           );
         }
       }
@@ -442,17 +542,181 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     };
   }, [isAuthenticated, companyId, role, user?.employeeId, isPolicyReady, attendanceCalendarPolicy.timezone, refreshCompOffData]);
 
+  const todayCompanyDate = getCompanyDateString(attendanceCalendarPolicy?.timezone);
+
+  // Load current user's shift assignments when authenticated as employee or manager
+  useEffect(() => {
+    if (!isAuthenticated || !companyId || !user?.employeeId || (role !== 'employee' && role !== 'manager')) {
+      setAssignedShifts([]);
+      setShiftAssignmentsError(null);
+      setShiftAssignmentsLoaded(true);
+      return;
+    }
+    let cancelled = false;
+    setShiftAssignmentsLoaded(false);
+    listShiftAssignmentsApi(user.employeeId)
+      .then((res) => {
+        if (!cancelled) {
+          setAssignedShifts(Array.isArray(res?.assignments) ? res.assignments : []);
+          setShiftAssignmentsError(null);
+        }
+      })
+      .catch((err: any) => {
+        if (!cancelled) {
+          setAssignedShifts([]);
+          setShiftAssignmentsError(err?.message || 'Unable to load shift assignments.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setShiftAssignmentsLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, companyId, role, user?.employeeId]);
+
+  const {
+    shifts: applicableShifts,
+    hasNoValidAssignment: hasNoValidShiftAssignment,
+  } = useMemo(
+    () =>
+      resolveEmployeeApplicableShifts({
+        assignments: assignedShifts,
+        policyShifts: activeV21Shifts,
+        defaultShiftId: activeV21Policy?.defaultShiftId,
+        allowMultipleShiftsPerDay: activeV21Policy?.allowMultipleShiftsPerDay,
+        todayIso: todayCompanyDate,
+      }),
+    [
+      assignedShifts,
+      activeV21Shifts,
+      activeV21Policy?.defaultShiftId,
+      activeV21Policy?.allowMultipleShiftsPerDay,
+      todayCompanyDate,
+    ]
+  );
+
+  const {
+    autoSelectedShiftId,
+    requiresExplicitSelection: requiresExplicitShiftSelection,
+  } = useMemo(() => resolveShiftSelectionRequirement(applicableShifts), [applicableShifts]);
+
+  useEffect(() => {
+    if (!shiftAssignmentsLoaded && (role === 'employee' || role === 'manager')) return;
+    if (applicableShifts.length === 1) {
+      setSelectedShiftId(autoSelectedShiftId);
+    } else if (applicableShifts.length > 1) {
+      setSelectedShiftId((prev) =>
+        prev && applicableShifts.some((s) => s.shiftId === prev) ? prev : null
+      );
+    } else {
+      setSelectedShiftId(null);
+    }
+  }, [shiftAssignmentsLoaded, role, applicableShifts, autoSelectedShiftId]);
+
+  const todayShiftRecords = useMemo(() => {
+    if (!user?.employeeId) return [];
+    const empLow = user.employeeId.toLowerCase();
+    return attendanceHistory.filter(
+      (r) =>
+        r.date === todayCompanyDate &&
+        r.employeeId?.toLowerCase() === empLow &&
+        r.recordKind !== 'multi_shift_rollup'
+    );
+  }, [attendanceHistory, user?.employeeId, todayCompanyDate]);
+
+  const todayAttendanceDoc = useMemo(() => {
+    if (!user?.employeeId) return null;
+    const empLow = user.employeeId.toLowerCase();
+    if (applicableShifts.length > 1) {
+      if (!selectedShiftId) return null;
+      return (
+        todayShiftRecords.find((r) => r.shiftId === selectedShiftId) ||
+        attendanceHistory.find(
+          (r) =>
+            r.employeeId?.toLowerCase() === empLow &&
+            r.shiftId === selectedShiftId &&
+            r.checkIn &&
+            !r.checkOut
+        ) ||
+        null
+      );
+    }
+    return (
+      attendanceHistory.find(
+        (r) =>
+          r.employeeId?.toLowerCase() === empLow &&
+          r.checkIn &&
+          !r.checkOut &&
+          r.recordKind !== 'multi_shift_rollup'
+      ) ||
+      todayShiftRecords[0] ||
+      attendanceHistory.find(
+        (r) =>
+          r.date === todayCompanyDate &&
+          r.employeeId?.toLowerCase() === empLow &&
+          r.recordKind !== 'multi_shift_rollup'
+      ) ||
+      null
+    );
+  }, [attendanceHistory, todayShiftRecords, user?.employeeId, todayCompanyDate, applicableShifts.length, selectedShiftId]);
+
+  const activeBreakId = todayAttendanceDoc?.activeBreakId ?? null;
+  const todayBreaks = useMemo(
+    () => (Array.isArray(todayAttendanceDoc?.breaks) ? todayAttendanceDoc!.breaks : []),
+    [todayAttendanceDoc]
+  );
+  const totalBreakMinutes = Number(todayAttendanceDoc?.totalBreakMinutes ?? 0);
+
+  const submitOvertime = useCallback(
+    async (payload: { date: string; shiftId?: string; reason: string }): Promise<OvertimeRequestDoc> => {
+      const res = await submitOvertimeApi(payload);
+      return res.request;
+    },
+    []
+  );
+
+  const reviewOvertime = useCallback(
+    async (requestId: string, decision: 'Approved' | 'Rejected', remarks?: string): Promise<void> => {
+      await reviewOvertimeApi({ requestId, decision, remarks });
+    },
+    []
+  );
+
   const managerTeamIdsSignature = useMemo(
     () =>
       role === 'manager'
         ? employees
-            .map((e) => e.employeeId)
-            .filter(Boolean)
-            .sort()
-            .join(',')
+          .map((e) => e.employeeId)
+          .filter(Boolean)
+          .sort()
+          .join(',')
         : '',
     [role, employees]
   );
+
+  // Dedicated overtime subscription keyed on managerTeamIdsSignature so team OT requests always hydrate
+  useEffect(() => {
+    if (!isAuthenticated || !companyId || !user?.employeeId || !isPolicyReady) return;
+    if (role === 'manager' && !managerTeamIdsSignature) return;
+    let cancelled = false;
+    const teamIds = role === 'manager' ? managerTeamIdsSignature.split(',').filter(Boolean) : undefined;
+    const unsubOt = dbService.subscribeOvertimeRequests(
+      { companyId, role, employeeId: user.employeeId, teamEmployeeIds: teamIds },
+      (reqs) => {
+        if (!cancelled) setOvertimeRequests(reqs);
+      },
+      {
+        onError: (err) => {
+          console.warn('Overtime listener error:', err);
+        },
+      }
+    );
+    return () => {
+      cancelled = true;
+      unsubOt();
+    };
+  }, [isAuthenticated, companyId, role, user?.employeeId, isPolicyReady, managerTeamIdsSignature]);
 
   // Hydrate non-realtime leave_balances once role scope (and manager's team IDs) are available
   useEffect(() => {
@@ -464,10 +728,15 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }
     let cancelled = false;
     const teamIds = role === 'manager' ? managerTeamIdsSignature.split(',').filter(Boolean) : [];
-    void dbService
-      .getLeaveBalances(companyId, role, user.employeeId, teamIds)
-      .then((balances) => {
-        if (!cancelled) setEmployeeBalancesMap(balances);
+    void Promise.all([
+      dbService.getLeaveBalances(companyId, role, user.employeeId, teamIds),
+      dbService.getLeaveLedger(companyId, { companyId, role, employeeId: user.employeeId }),
+    ])
+      .then(([balances, ledger]) => {
+        if (!cancelled) {
+          setEmployeeBalancesMap(balances);
+          setLeaveLedger(ledger);
+        }
       })
       .catch((err) => console.warn('Leave balances sync warning:', err));
 
@@ -476,15 +745,10 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     };
   }, [isAuthenticated, companyId, role, user?.employeeId, managerTeamIdsSignature]);
 
-  // Synchronize today's punch UI strictly from server-verified company-timezone today record
+  // Synchronize today's punch UI strictly from server-verified company-timezone today record (scoped to selectedShiftId when multi-shift)
   useEffect(() => {
     if (!user?.employeeId || !isPolicyReady) return;
-    const todayCompanyDate = getCompanyDateString(attendanceCalendarPolicy?.timezone);
-    const todayRecord = attendanceHistory.find(
-      (r) =>
-        r.date === todayCompanyDate &&
-        r.employeeId?.toLowerCase() === user.employeeId.toLowerCase()
-    );
+    const todayRecord = todayAttendanceDoc;
 
     if (todayRecord && todayRecord.checkIn) {
       setIsCheckedIn(true);
@@ -564,7 +828,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         },
       ]);
     }
-  }, [attendanceHistory, user?.employeeId, attendanceCalendarPolicy, isPolicyReady]);
+  }, [todayAttendanceDoc, user?.employeeId, attendanceCalendarPolicy, isPolicyReady]);
 
   // Live ticker while checked in
   useEffect(() => {
@@ -587,8 +851,8 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const todayStatus: 'Not Checked In' | 'Present' | 'Day Completed' = !isCheckedIn
     ? 'Not Checked In'
     : !isCheckedOut
-    ? 'Present'
-    : 'Day Completed';
+      ? 'Present'
+      : 'Day Completed';
 
   // Real browser geolocation WITHOUT silent office fallback on error
   const acquireLocation = (manualLocation?: Partial<CheckInLocation>): Promise<CheckInLocation> => {
@@ -597,11 +861,13 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         manualLocation &&
         typeof manualLocation.latitude === 'number' &&
         typeof manualLocation.longitude === 'number' &&
-        Number.isFinite(manualLocation.latitude) &&
-        Number.isFinite(manualLocation.longitude) &&
-        !(manualLocation.latitude === 0 && manualLocation.longitude === 0)
+        isValidGpsCoordinates(manualLocation.latitude, manualLocation.longitude)
       ) {
-        const geo = verifyGeofence(manualLocation.latitude, manualLocation.longitude);
+        const geo = previewTenantGeofence({
+          lat: manualLocation.latitude,
+          lng: manualLocation.longitude,
+          geofencePolicy: activeV21Policy?.geofencePolicy || null,
+        });
         if (!geo.isValid) {
           const msg = 'Valid live GPS coordinates are required.';
           setLocationError(msg);
@@ -613,7 +879,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           longitude: manualLocation.longitude,
           accuracy: manualLocation.accuracy || 15,
           address: manualLocation.address || 'Live GPS Location',
-          city: manualLocation.city || 'Chennai',
+          ...(manualLocation.city ? { city: manualLocation.city } : {}),
           locationType: manualLocation.locationType || 'Office',
           siteName: manualLocation.siteName,
           notes: manualLocation.notes,
@@ -624,7 +890,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }),
           mapsUrl: `https://www.google.com/maps?q=${manualLocation.latitude},${manualLocation.longitude}`,
           isWithinGeofence: geo.isWithin,
-          geofenceDistance: geo.distance,
+          ...(geo.distance !== null ? { geofenceDistance: geo.distance } : {}),
           permittedRadius: geo.permittedRadius,
         });
         return;
@@ -641,7 +907,11 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         (position) => {
           const lat = position.coords.latitude;
           const lng = position.coords.longitude;
-          const geo = verifyGeofence(lat, lng);
+          const geo = previewTenantGeofence({
+            lat,
+            lng,
+            geofencePolicy: activeV21Policy?.geofencePolicy || null,
+          });
           resolve({
             latitude: lat,
             longitude: lng,
@@ -653,7 +923,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }),
             mapsUrl: `https://www.google.com/maps?q=${lat},${lng}`,
             isWithinGeofence: user?.geofenceEnabled === false ? true : geo.isWithin,
-            geofenceDistance: geo.distance,
+            ...(geo.distance !== null ? { geofenceDistance: geo.distance } : {}),
             permittedRadius: geo.permittedRadius,
           });
         },
@@ -670,16 +940,119 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     });
   };
 
-  const checkIn = async (manualLocation?: Partial<CheckInLocation>): Promise<CheckInLocation> => {
+  const resolveBreakLocationPayload = useCallback(
+    async (
+      explicitLoc?: CheckInLocation | null,
+      targetShiftId?: string
+    ): Promise<CheckInLocation | null> => {
+      if (explicitLoc) return explicitLoc;
+      const shiftId = targetShiftId || todayAttendanceDoc?.shiftId;
+      let shiftsPool = activeV21Shifts;
+      if (shiftsPool.length === 0 && companyId) {
+        const v21 = await dbService.getEffectiveAttendancePolicyV21(companyId, todayCompanyDate);
+        if (Array.isArray(v21?.shifts)) {
+          shiftsPool = v21.shifts;
+          setActiveV21Shifts(v21.shifts);
+        }
+      }
+      const matchedShift =
+        (shiftId ? shiftsPool.find((s) => s.shiftId === shiftId) : shiftsPool[0]) || shiftsPool[0];
+      const requireLoc =
+        Boolean(matchedShift?.breakPolicy?.requireLocationOnBreak) &&
+        user?.geofenceEnabled !== false;
+      if (!requireLoc) {
+        return null;
+      }
+      setIsTrackingLocation(true);
+      try {
+        return await acquireLocation();
+      } finally {
+        setIsTrackingLocation(false);
+      }
+    },
+    [activeV21Shifts, companyId, todayCompanyDate, todayAttendanceDoc?.shiftId, user?.geofenceEnabled]
+  );
+
+  const startBreak = useCallback(
+    async (options?: { shiftId?: string; location?: CheckInLocation | null }) => {
+      if (breakActionInFlightRef.current) return;
+      const targetShiftId = options?.shiftId ?? selectedShiftId ?? todayAttendanceDoc?.shiftId;
+      if (applicableShifts.length > 1 && !targetShiftId) {
+        throw new Error('Multiple shifts apply today. Please select a shift before starting a break.');
+      }
+      breakActionInFlightRef.current = true;
+      setIsBreakLoading(true);
+      try {
+        const resolvedLoc = await resolveBreakLocationPayload(options?.location, targetShiftId);
+        const idempotencyKey = `brk_in_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        await punchAttendanceApi({
+          action: 'break_start',
+          idempotencyKey,
+          ...(targetShiftId ? { shiftId: targetShiftId } : {}),
+          location: resolvedLoc,
+        });
+      } finally {
+        breakActionInFlightRef.current = false;
+        setIsBreakLoading(false);
+      }
+    },
+    [selectedShiftId, todayAttendanceDoc?.shiftId, applicableShifts.length, resolveBreakLocationPayload]
+  );
+
+  const endBreak = useCallback(
+    async (options?: { shiftId?: string; location?: CheckInLocation | null }) => {
+      if (breakActionInFlightRef.current) return;
+      const targetShiftId = options?.shiftId ?? selectedShiftId ?? todayAttendanceDoc?.shiftId;
+      if (applicableShifts.length > 1 && !targetShiftId) {
+        throw new Error('Multiple shifts apply today. Please select a shift before ending a break.');
+      }
+      breakActionInFlightRef.current = true;
+      setIsBreakLoading(true);
+      try {
+        const resolvedLoc = await resolveBreakLocationPayload(options?.location, targetShiftId);
+        const idempotencyKey = `brk_out_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        await punchAttendanceApi({
+          action: 'break_end',
+          idempotencyKey,
+          ...(targetShiftId ? { shiftId: targetShiftId } : {}),
+          location: resolvedLoc,
+        });
+      } finally {
+        breakActionInFlightRef.current = false;
+        setIsBreakLoading(false);
+      }
+    },
+    [selectedShiftId, todayAttendanceDoc?.shiftId, applicableShifts.length, resolveBreakLocationPayload]
+  );
+
+  const checkIn = async (
+    manualLocation?: Partial<CheckInLocation>,
+    shiftIdOverride?: string
+  ): Promise<CheckInLocation> => {
+    const targetShiftId = shiftIdOverride ?? selectedShiftId ?? undefined;
+    if (applicableShifts.length > 1 && !targetShiftId) {
+      const msg = 'Multiple shifts apply today. Please select a shift before checking in.';
+      setLocationError(msg);
+      throw new Error(msg);
+    }
+    const attempt = punchCoordinatorRef.current!.beginAttempt('check-in', targetShiftId);
+    if (!attempt.allowed) {
+      throw new Error('Attendance check-in is already in progress. Please wait.');
+    }
     setIsTrackingLocation(true);
     setLocationError(null);
+    let apiCalled = false;
     try {
       const loc = await acquireLocation(manualLocation);
+      apiCalled = true;
       const res = await punchAttendanceApi<{ record: DailyAttendanceRecord }>({
         action: 'check-in',
+        ...(targetShiftId ? { shiftId: targetShiftId } : {}),
         location: loc,
+        idempotencyKey: attempt.idempotencyKey,
       });
       const rec = res.record;
+      punchCoordinatorRef.current!.completeSuccess();
       setAttendanceHistory((prev) => {
         const filtered = prev.filter((r) => r.id !== rec.id);
         return [rec, ...filtered];
@@ -691,6 +1064,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       );
       return (rec.locationData as CheckInLocation) || loc;
     } catch (err: any) {
+      punchCoordinatorRef.current!.completeFailure(err, apiCalled);
       const msg = err?.message || 'Check-in failed.';
       setLocationError(msg);
       addNotification('Check-In Blocked', msg, 'attendance');
@@ -706,16 +1080,34 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     return loc;
   };
 
-  const checkOut = async (manualLocation?: Partial<CheckInLocation>): Promise<CheckInLocation> => {
+  const checkOut = async (
+    manualLocation?: Partial<CheckInLocation>,
+    shiftIdOverride?: string
+  ): Promise<CheckInLocation> => {
+    const targetShiftId = shiftIdOverride ?? selectedShiftId ?? todayAttendanceDoc?.shiftId ?? undefined;
+    if (applicableShifts.length > 1 && !targetShiftId) {
+      const msg = 'Multiple shifts apply today. Please select a shift before checking out.';
+      setLocationError(msg);
+      throw new Error(msg);
+    }
+    const attempt = punchCoordinatorRef.current!.beginAttempt('check-out', targetShiftId);
+    if (!attempt.allowed) {
+      throw new Error('Attendance check-out is already in progress. Please wait.');
+    }
     setIsTrackingLocation(true);
     setLocationError(null);
+    let apiCalled = false;
     try {
       const loc = await acquireLocation(manualLocation);
+      apiCalled = true;
       const res = await punchAttendanceApi<{ record: DailyAttendanceRecord }>({
         action: 'check-out',
+        ...(targetShiftId ? { shiftId: targetShiftId } : {}),
         location: loc,
+        idempotencyKey: attempt.idempotencyKey,
       });
       const rec = res.record;
+      punchCoordinatorRef.current!.completeSuccess();
       setAttendanceHistory((prev) => prev.map((r) => (r.id === rec.id ? rec : r)));
       addNotification(
         'Check-Out Recorded',
@@ -724,6 +1116,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       );
       return (rec.checkOutLocationData as CheckInLocation) || loc;
     } catch (err: any) {
+      punchCoordinatorRef.current!.completeFailure(err, apiCalled);
       const msg = err?.message || 'Check-out failed.';
       setLocationError(msg);
       addNotification('Check-Out Blocked', msg, 'attendance');
@@ -758,20 +1151,78 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   const getEmployeeLeaveBalances = (employeeId?: string): EmployeeLeaveBalanceBreakdown => {
     const id = employeeId || user?.employeeId || '';
-    return employeeBalancesMap[id] || DEFAULT_BALANCES;
+    const existing = employeeBalancesMap[id];
+    if (existing) return existing;
+    return effectiveLeavePolicy ? ZERO_BALANCES : LEGACY_DEFAULT_BALANCES;
   };
 
   const personalBreakdown = getEmployeeLeaveBalances(user?.employeeId);
-  const leaveBalances: LeaveBalance[] = [
-    { type: 'Casual Leave', ...personalBreakdown.casualLeave, color: initialLeaveBalances[0].color },
-    { type: 'Sick Leave', ...personalBreakdown.sickLeave, color: initialLeaveBalances[1].color },
-    { type: 'Earned Leave', ...personalBreakdown.earnedLeave, color: initialLeaveBalances[2].color },
-  ];
+  const CATEGORY_COLORS = ['#123B66', '#2D6A9F', '#0F766E', '#7C3AED', '#B45309'];
+  const leaveBalances: LeaveBalance[] = useMemo(() => {
+    if (effectiveLeavePolicy && Array.isArray(effectiveLeavePolicy.categories)) {
+      const enabled = effectiveLeavePolicy.categories.filter((c) => c.enabled);
+      if (enabled.length > 0) {
+        return enabled.map((cat, idx) => {
+          const catBal = personalBreakdown.categories?.[cat.code];
+          const legacyKey =
+            cat.code === 'CL'
+              ? 'casualLeave'
+              : cat.code === 'SL'
+                ? 'sickLeave'
+                : cat.code === 'EL'
+                  ? 'earnedLeave'
+                  : null;
+          const legacyBal = legacyKey ? personalBreakdown[legacyKey] : undefined;
+          return {
+            type: cat.name,
+            categoryCode: cat.code,
+            available: Number(catBal?.available ?? legacyBal?.available ?? 0),
+            total: Number(catBal?.creditedTotal ?? legacyBal?.total ?? 0),
+            used: Number(catBal?.used ?? legacyBal?.used ?? 0),
+            pendingReserved: Number(catBal?.pendingReserved ?? 0),
+            color: CATEGORY_COLORS[idx % CATEGORY_COLORS.length],
+          };
+        });
+      }
+    }
+    return [
+      {
+        type: 'Casual Leave',
+        categoryCode: 'CL',
+        ...personalBreakdown.casualLeave,
+        color: initialLeaveBalances[0].color,
+      },
+      {
+        type: 'Sick Leave',
+        categoryCode: 'SL',
+        ...personalBreakdown.sickLeave,
+        color: initialLeaveBalances[1].color,
+      },
+      {
+        type: 'Earned Leave',
+        categoryCode: 'EL',
+        ...personalBreakdown.earnedLeave,
+        color: initialLeaveBalances[2].color,
+      },
+    ];
+  }, [effectiveLeavePolicy, personalBreakdown]);
+
+  const refreshLeaveBalancesAndLedger = useCallback(async () => {
+    if (!companyId || !user?.employeeId) return;
+    const teamIds = role === 'manager' ? managerTeamIdsSignature.split(',').filter(Boolean) : [];
+    const [updatedBal, updatedLedger] = await Promise.all([
+      dbService.getLeaveBalances(companyId, role, user.employeeId, teamIds),
+      dbService.getLeaveLedger(companyId, { companyId, role, employeeId: user.employeeId }),
+    ]);
+    setEmployeeBalancesMap(updatedBal);
+    setLeaveLedger(updatedLedger);
+  }, [companyId, role, user?.employeeId, managerTeamIdsSignature]);
 
   const applyLeave = async (request: Omit<LeaveRequest, 'id' | 'status' | 'appliedDate'>) => {
     if (!companyId || !user?.employeeId) return;
     const res = await submitLeaveRequestApi<{ success: boolean; request: LeaveRequest }>({
       category: request.category,
+      categoryCode: request.categoryCode,
       leaveType: request.leaveType,
       fromDate: request.fromDate,
       toDate: request.toDate,
@@ -779,10 +1230,14 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       days: request.days,
       reason: request.reason,
       attachmentName: request.attachmentName,
+      attachmentPath: request.attachmentPath,
+      attachmentContentType: request.attachmentContentType,
+      attachmentSizeBytes: request.attachmentSizeBytes,
     });
     if (res.request) {
       setLeaveRequests((prev) => [res.request, ...prev.filter((r) => r.id !== res.request.id)]);
     }
+    await refreshLeaveBalancesAndLedger();
     addNotification(
       request.category === 'Permission' ? 'Permission Request Sent' : 'Leave Application Submitted',
       `Your ${request.leaveType} request (${request.fromDate}) is pending review.`,
@@ -794,7 +1249,50 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     if (!companyId) return;
     await cancelLeaveRequestApi(id);
     setLeaveRequests((prev) => prev.filter((r) => r.id !== id));
+    await refreshLeaveBalancesAndLedger();
     addNotification('Leave Request Cancelled', 'Your pending leave application was cancelled.', 'leave');
+  };
+
+  const requestLeaveCancellation = async (payload: {
+    requestId: string;
+    mode?: 'full' | 'half_day' | 'partial';
+    selectedDates?: string[];
+    cancelDays?: number;
+    reason: string;
+  }) => {
+    if (!companyId) return;
+    const res = await requestLeaveCancellationApi(payload);
+    if (res?.request) {
+      setLeaveRequests((prev) =>
+        prev.map((r) => (r.id === res.request.id ? { ...r, ...res.request } : r))
+      );
+    }
+    addNotification(
+      'Leave Cancellation Requested',
+      `Cancellation request submitted for leave ${payload.requestId}.`,
+      'leave'
+    );
+  };
+
+  const reviewLeaveCancellation = async (
+    requestId: string,
+    decision: 'Approved' | 'Rejected',
+    remarks?: string
+  ) => {
+    if (!companyId) return;
+    const res = await reviewLeaveCancellationApi({ requestId, decision, remarks });
+    if (res?.request) {
+      setLeaveRequests((prev) =>
+        prev.map((r) => (r.id === res.request.id ? { ...r, ...res.request } : r))
+      );
+    }
+    await refreshLeaveBalancesAndLedger();
+    void refreshCompOffData();
+    addNotification(
+      `Leave Cancellation ${decision}`,
+      `Leave cancellation request ${requestId} was ${decision.toLowerCase()}.`,
+      'leave'
+    );
   };
 
   const approveLeave = async (id: string, adminRemarks?: string) => {
@@ -804,15 +1302,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       decision: 'Approved',
       remarks: adminRemarks,
     });
-    if (companyId && user?.employeeId) {
-      const updated = await dbService.getLeaveBalances(
-        companyId,
-        role,
-        user.employeeId,
-        employees.map((e) => e.employeeId)
-      );
-      setEmployeeBalancesMap(updated);
-    }
+    await refreshLeaveBalancesAndLedger();
     void refreshCompOffData();
     addNotification('Leave Approved', `Leave request ${id} approved securely.`, 'leave');
   };
@@ -824,6 +1314,7 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       decision: 'Rejected',
       remarks: adminRemarks,
     });
+    await refreshLeaveBalancesAndLedger();
     addNotification('Leave Rejected', `Leave request ${id} rejected.`, 'leave');
   };
 
@@ -832,18 +1323,24 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   ) => {
     if (!companyId || !user?.employeeId) return;
 
-    const duplicate = regularizationRequests.find(
-      (r) =>
-        r.employeeId === user.employeeId &&
-        r.date === req.date &&
-        (r.status === 'Pending' || r.status === 'Approved')
-    );
+    const reqShiftId = req.shiftId ? String(req.shiftId).trim() : '';
+    const duplicate = regularizationRequests.find((r) => {
+      if (r.employeeId !== user.employeeId || r.date !== req.date) return false;
+      if (r.status !== 'Pending' && r.status !== 'Approved') return false;
+      if (reqShiftId && r.shiftId) {
+        return String(r.shiftId).trim() === reqShiftId;
+      }
+      return true;
+    });
     if (duplicate) {
-      throw new Error(`A ${duplicate.status} regularization request already exists for ${req.date}.`);
+      throw new Error(
+        `A ${duplicate.status} regularization request already exists for ${req.date}${reqShiftId ? ` (${reqShiftId})` : ''}.`
+      );
     }
 
     const res = await submitRegularizationApi<{ success: boolean; request: RegularizationRequest }>({
       date: req.date,
+      ...(reqShiftId ? { shiftId: reqShiftId } : {}),
       punchType: req.punchType,
       requestedCheckIn: req.requestedCheckIn,
       requestedCheckOut: req.requestedCheckOut,
@@ -944,10 +1441,10 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       prev.map((t) =>
         t.id === id
           ? {
-              ...t,
-              status: t.status === 'Completed' ? 'In Progress' : 'Completed',
-              category: t.status === 'Completed' ? 'Today' : 'Completed',
-            }
+            ...t,
+            status: t.status === 'Completed' ? 'In Progress' : 'Completed',
+            category: t.status === 'Completed' ? 'Today' : 'Completed',
+          }
           : t
       )
     );
@@ -1113,13 +1610,14 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         dateStr: nowParts.dateStr,
         nowIst: { dateStr: nowParts.dateStr, minutesSinceMidnight: nowParts.hour * 60 + nowParts.minute },
         policy: attendanceCalendarPolicy,
+        leavePolicy: effectiveLeavePolicy,
         attendanceRecord: hist || null,
         leavesForDate,
         regularizationsForDate: regsForDate,
         compOffCreditsForDate,
       });
     },
-    [attendanceHistory, leaveRequests, regularizationRequests, attendanceCalendarPolicy, compOffCredits]
+    [attendanceHistory, leaveRequests, regularizationRequests, attendanceCalendarPolicy, effectiveLeavePolicy, compOffCredits]
   );
 
   return (
@@ -1144,10 +1642,14 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         addTimelineNote,
         attendanceHistory,
         leaveBalances,
+        leaveLedger,
+        effectiveLeavePolicy,
         leaveRequests,
         getEmployeeLeaveBalances,
         applyLeave,
         cancelLeaveRequest,
+        requestLeaveCancellation,
+        reviewLeaveCancellation,
         approveLeave,
         rejectLeave,
         regularizationRequests,
@@ -1157,6 +1659,26 @@ export const AttendanceProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         rejectRegularization,
         compOffCredits,
         compOffPayouts,
+        overtimeRequests,
+        activeV21Policy,
+        activeV21Shifts,
+        assignedShifts,
+        applicableShifts,
+        hasNoValidShiftAssignment,
+        requiresExplicitShiftSelection,
+        selectedShiftId,
+        setSelectedShiftId,
+        todayShiftRecords,
+        selectedShiftRecord: todayAttendanceDoc,
+        shiftAssignmentsError,
+        activeBreakId,
+        todayBreaks,
+        totalBreakMinutes,
+        isBreakLoading,
+        startBreak,
+        endBreak,
+        submitOvertime,
+        reviewOvertime,
         isLoadingCompOffHistory,
         compOffHistoryError,
         hasLoadedFullCompOffHistory,

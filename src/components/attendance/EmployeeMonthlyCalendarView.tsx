@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   Calendar as CalendarIcon,
@@ -39,11 +40,12 @@ import { mergeQueryBucketsById } from '../../utils/queryHelpers';
 import {
   getCompOffCreditAwardDate,
   getCompOffCreditPaidPaise,
+  getCompOffDisplayState,
   isLegacyRetrospectiveCompOffCredit,
-  summarizeCompOffCredits,
+  summarizeCompOffCreditsWithPendingPayout,
 } from '../../utils/compOffHelpers';
 import { EmployeeLocationModal } from './EmployeeLocationModal';
-import { UserAvatar } from '../ui';
+import { ModalPortal, UserAvatar } from '../ui';
 
 type DetailTab = 'calendar' | 'profile' | 'leave' | 'compoff';
 
@@ -100,6 +102,7 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
     leaveRequests,
     regularizationRequests,
     attendanceCalendarPolicy,
+    effectiveLeavePolicy,
     getEmployeeTodayStatus,
     getEmployeeLeaveBalances,
     compOffCredits,
@@ -192,7 +195,8 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
         regularizationRequests,
         today,
         attendanceCalendarPolicy,
-        compOffCredits
+        compOffCredits,
+        effectiveLeavePolicy
       ),
     [
       employee,
@@ -204,6 +208,7 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
       today,
       attendanceCalendarPolicy,
       compOffCredits,
+      effectiveLeavePolicy,
     ]
   );
 
@@ -251,7 +256,10 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
       .sort((a, b) => (b.monthKey || '').localeCompare(a.monthKey || ''));
   }, [compOffPayouts, employee.employeeId]);
 
-  const compOffStats = useMemo(() => summarizeCompOffCredits(empCompOffCredits), [empCompOffCredits]);
+  const compOffStats = useMemo(
+    () => summarizeCompOffCreditsWithPendingPayout(empCompOffCredits),
+    [empCompOffCredits]
+  );
 
   const monthlyPunchRows = useMemo(
     () =>
@@ -286,7 +294,7 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
       {/* Header Bar with Employee Details, Back Button & Today Quick Status */}
       <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#E4EAF1] shadow-soft-xs space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+          <div className="flex flex-wrap sm:flex-nowrap items-start sm:items-center gap-3.5 min-w-0">
             <button
               type="button"
               onClick={onBack}
@@ -312,13 +320,12 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
                   </span>
                 )}
                 <span
-                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                    employee.status === 'Active'
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : employee.status === 'On Probation'
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${employee.status === 'Active'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : employee.status === 'On Probation'
                       ? 'bg-amber-50 text-amber-700 border-amber-200'
                       : 'bg-red-50 text-red-700 border-red-200'
-                  }`}
+                    }`}
                 >
                   {employee.status}
                 </span>
@@ -403,11 +410,10 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors border ${
-                  isActive
-                    ? 'bg-[#123B66] text-white border-[#123B66] shadow-soft-xs'
-                    : 'bg-[#F8FAFC] text-[#475569] border-[#E4EAF1] hover:bg-[#EAF2FB] hover:text-[#123B66]'
-                }`}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors border ${isActive
+                  ? 'bg-[#123B66] text-white border-[#123B66] shadow-soft-xs'
+                  : 'bg-[#F8FAFC] text-[#475569] border-[#E4EAF1] hover:bg-[#EAF2FB] hover:text-[#123B66]'
+                  }`}
               >
                 <Icon className={`w-3.5 h-3.5 ${isActive ? 'text-[#F5C542]' : 'text-[#3D78C5]'}`} />
                 <span>{tab.label}</span>
@@ -692,15 +698,14 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
             <div className="flex items-center justify-between pb-3 border-b border-[#E4EAF1]">
               <h4 className="font-extrabold text-[#172033] text-base">Today&apos;s Punch &amp; Location</h4>
               <span
-                className={`text-xs font-bold px-2.5 py-1 rounded-full ${
-                  todayStatus.status === 'Present'
-                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                    : todayStatus.status === 'Half Day'
+                className={`text-xs font-bold px-2.5 py-1 rounded-full ${todayStatus.status === 'Present'
+                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                  : todayStatus.status === 'Half Day'
                     ? 'bg-amber-50 text-amber-700 border border-amber-200'
                     : todayStatus.status === 'Leave'
-                    ? 'bg-yellow-50 text-yellow-800 border border-yellow-200'
-                    : 'bg-red-50 text-red-700 border border-red-200'
-                }`}
+                      ? 'bg-yellow-50 text-yellow-800 border border-yellow-200'
+                      : 'bg-red-50 text-red-700 border border-red-200'
+                  }`}
               >
                 {todayStatus.status}
               </span>
@@ -898,13 +903,12 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
                         <td className="py-2.5 px-3 text-[#475569] max-w-[260px] truncate">{leave.reason || '--'}</td>
                         <td className="py-2.5 px-3 whitespace-nowrap">
                           <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                              leave.status === 'Approved'
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                : leave.status === 'Rejected'
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${leave.status === 'Approved'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : leave.status === 'Rejected'
                                 ? 'bg-red-50 text-red-700 border-red-200'
                                 : 'bg-amber-50 text-amber-700 border-amber-200'
-                            }`}
+                              }`}
                           >
                             {leave.status}
                           </span>
@@ -953,13 +957,12 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
                         <td className="py-2.5 px-3 text-[#475569] max-w-[260px] truncate">{reg.reason || '--'}</td>
                         <td className="py-2.5 px-3 whitespace-nowrap">
                           <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                              reg.status === 'Approved'
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                : reg.status === 'Rejected'
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${reg.status === 'Approved'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : reg.status === 'Rejected'
                                 ? 'bg-red-50 text-red-700 border-red-200'
                                 : 'bg-amber-50 text-amber-700 border-amber-200'
-                            }`}
+                              }`}
                           >
                             {reg.status}
                           </span>
@@ -991,7 +994,11 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
                 Available
               </span>
               <p className="text-2xl font-black font-mono text-emerald-600 mt-1.5">{compOffStats.available}</p>
-              <span className="text-[11px] text-emerald-700">Ready for future leave or payout</span>
+              <span className="text-[11px] text-emerald-700">
+                {compOffStats.pendingPayout > 0
+                  ? `Current month • Pending Payout: ${compOffStats.pendingPayout}`
+                  : 'Ready for current-month leave or payout'}
+              </span>
             </div>
             <div className="bg-white rounded-2xl p-4 border border-[#CBE0F7] shadow-soft-xs">
               <span className="text-[11px] font-bold uppercase tracking-wider text-[#3D78C5] block">
@@ -1062,6 +1069,7 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
                   </thead>
                   <tbody className="divide-y divide-[#E4EAF1]/70">
                     {empCompOffCredits.map((credit) => {
+                      const displayState = getCompOffDisplayState(credit);
                       const awardDate = getCompOffCreditAwardDate(credit);
                       const isLegacy = isLegacyRetrospectiveCompOffCredit(credit);
                       const paidRupees = getCompOffCreditPaidPaise(credit) / 100;
@@ -1077,19 +1085,20 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
                           <td className="py-2.5 px-3 whitespace-nowrap">
                             <div className="flex items-center gap-1.5">
                               <span
-                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                                  credit.status === 'Available'
-                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                    : credit.status === 'Used'
-                                    ? 'bg-blue-50 text-[#123B66] border-blue-200'
-                                    : credit.status === 'Paid'
-                                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                                    : credit.status === 'Expired'
-                                    ? 'bg-slate-100 text-slate-700 border-slate-300'
-                                    : 'bg-red-50 text-red-700 border-red-200'
-                                }`}
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${displayState.label === 'Available'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : displayState.label === 'Pending Payout'
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : displayState.label === 'Used'
+                                      ? 'bg-blue-50 text-[#123B66] border-blue-200'
+                                      : displayState.label === 'Paid Out'
+                                        ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                        : displayState.label === 'Expired'
+                                          ? 'bg-slate-100 text-slate-700 border-slate-300'
+                                          : 'bg-red-50 text-red-700 border-red-200'
+                                  }`}
                               >
-                                {credit.status === 'Paid' ? 'Paid Out' : credit.status}
+                                {displayState.label}
                               </span>
                               {isLegacy && (
                                 <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[9px] font-bold">
@@ -1102,12 +1111,14 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
                             {credit.status === 'Used'
                               ? `Leave on ${credit.usedDate || '--'}`
                               : credit.status === 'Paid'
-                              ? `Paid in ${credit.payoutMonthKey || '--'} (₹${paidRupees.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`
-                              : credit.status === 'Expired'
-                              ? `Expired ${credit.expiredAt ? credit.expiredAt.slice(0, 10) : ''}`
-                              : credit.status === 'Rejected'
-                              ? credit.rejectionReason || 'Rejected'
-                              : 'Available for future leave or payout'}
+                                ? `Paid in ${credit.payoutMonthKey || '--'} (₹${paidRupees.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`
+                                : credit.status === 'Expired'
+                                  ? `Expired ${credit.expiredAt ? credit.expiredAt.slice(0, 10) : ''}`
+                                  : credit.status === 'Rejected'
+                                    ? credit.rejectionReason || 'Rejected'
+                                    : displayState.isPendingPayout
+                                      ? 'Leave window closed — Pending Payout'
+                                      : 'Available for future leave or payout'}
                           </td>
                           <td className="py-2.5 px-3 text-[#475569] whitespace-nowrap">
                             <span className="block">{credit.approvedBy || '--'}</span>
@@ -1183,79 +1194,135 @@ export const EmployeeMonthlyCalendarView: React.FC<EmployeeMonthlyCalendarViewPr
 
       {/* Day Detail Modal on Click */}
       {inspectedDay && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
-          <div className="bg-white rounded-3xl p-6 max-w-md w-full border border-[#E4EAF1] shadow-soft-xl relative space-y-4">
-            <button
-              type="button"
-              onClick={() => setInspectedDay(null)}
-              className="absolute top-5 right-5 p-1.5 rounded-full bg-[#F8FAFC] text-[#667085] hover:bg-[#EAF2FB]"
-            >
-              <X className="w-5 h-5" />
-            </button>
+        <ModalPortal>
+          <div className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+            <div className="bg-white rounded-3xl p-6 max-w-md w-full max-h-[90vh] overflow-y-auto border border-[#E4EAF1] shadow-soft-xl relative space-y-4">
+              <button
+                type="button"
+                onClick={() => setInspectedDay(null)}
+                className="absolute top-5 right-5 p-1.5 rounded-full bg-[#F8FAFC] text-[#667085] hover:bg-[#EAF2FB]"
+              >
+                <X className="w-5 h-5" />
+              </button>
 
-            <div className="flex items-center gap-3 pb-3 border-b border-[#E4EAF1]">
-              <div className="w-11 h-11 rounded-2xl bg-[#EAF2FB] text-[#123B66] flex items-center justify-center font-extrabold text-base font-mono">
-                {inspectedDay.day}
-              </div>
-              <div>
-                <h4 className="font-bold text-base text-[#172033]">
-                  {inspectedDay.dayName}, {inspectedDay.dateStr}
-                </h4>
-                <span className="text-xs font-bold text-[#3D78C5]">
-                  {employee.fullName} • Status: {inspectedDay.status}
-                </span>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
-                <span className="text-[11px] text-[#667085] block">Check In</span>
-                <span className="font-mono font-bold text-sm text-[#172033]">
-                  {inspectedDay.checkIn || '--:--'}
-                </span>
-              </div>
-              <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
-                <span className="text-[11px] text-[#667085] block">Check Out</span>
-                <span className="font-mono font-bold text-sm text-[#172033]">
-                  {inspectedDay.checkOut || '--:--'}
-                </span>
-              </div>
-            </div>
-
-            {inspectedDay.workingHours && (
-              <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs flex items-center justify-between">
-                <span className="text-[#667085]">Logged Working Hours</span>
-                <span className="font-mono font-bold text-[#123B66]">{inspectedDay.workingHours}</span>
-              </div>
-            )}
-
-            {inspectedDay.location && (
-              <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs flex items-start justify-between gap-2">
-                <div className="flex items-start gap-2">
-                  <MapPin className="w-4 h-4 text-[#3D78C5] shrink-0 mt-0.5" />
-                  <span className="text-[#172033] font-medium">{inspectedDay.location}</span>
+              <div className="flex items-center gap-3 pb-3 border-b border-[#E4EAF1]">
+                <div className="w-11 h-11 rounded-2xl bg-[#EAF2FB] text-[#123B66] flex items-center justify-center font-extrabold text-base font-mono">
+                  {inspectedDay.day}
                 </div>
-                {inspectedDay.mapsUrl && (
-                  <a
-                    href={inspectedDay.mapsUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-[#3D78C5] font-bold inline-flex items-center gap-1 shrink-0 hover:underline"
-                  >
-                    <span>Map</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-                )}
+                <div>
+                  <h4 className="font-bold text-base text-[#172033]">
+                    {inspectedDay.dayName}, {inspectedDay.dateStr}
+                  </h4>
+                  <span className="text-xs font-bold text-[#3D78C5]">
+                    {employee.fullName} • Status: {inspectedDay.status}
+                  </span>
+                </div>
               </div>
-            )}
 
-            {inspectedDay.note && (
-              <div className="p-3 rounded-2xl bg-[#EAF2FB]/70 border border-[#CBE0F7] text-xs text-[#123B66]">
-                <strong>Details:</strong> {inspectedDay.note}
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
+                  <span className="text-[11px] text-[#667085] block">Check In</span>
+                  <span className="font-mono font-bold text-sm text-[#172033]">
+                    {inspectedDay.checkIn || '--:--'}
+                  </span>
+                </div>
+                <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
+                  <span className="text-[11px] text-[#667085] block">Check Out</span>
+                  <span className="font-mono font-bold text-sm text-[#172033]">
+                    {inspectedDay.checkOut || '--:--'}
+                  </span>
+                </div>
               </div>
-            )}
+
+              {(inspectedDay.workingHours || inspectedDay.breakDuration) && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  {inspectedDay.workingHours && (
+                    <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center justify-between gap-2">
+                      <div>
+                        <span className="text-[#667085] block">Logged Working Hours</span>
+                        {inspectedDay.grossWorkingHours && (
+                          <span className="text-[10px] text-[#667085]">
+                            Gross: {inspectedDay.grossWorkingHours}
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono font-bold text-[#123B66]">{inspectedDay.workingHours}</span>
+                    </div>
+                  )}
+                  {inspectedDay.breakDuration && (
+                    <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center justify-between gap-2">
+                      <span className="text-[#667085]">Break Duration</span>
+                      <span className="font-mono font-bold text-[#92400E]">{inspectedDay.breakDuration}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {inspectedDay.shiftDetails &&
+                (inspectedDay.shiftDetails.length > 1 ||
+                  (inspectedDay.shiftDetails.length === 1 && inspectedDay.shiftDetails[0].shiftId)) && (
+                  <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-[#123B66]">
+                        Shift Breakdown ({inspectedDay.shiftDetails.length})
+                      </span>
+                    </div>
+                    <div className="space-y-2">
+                      {inspectedDay.shiftDetails.map((sd) => (
+                        <div
+                          key={sd.id}
+                          className="p-2.5 rounded-xl bg-white border border-[#E4EAF1] flex flex-col gap-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-[#172033]">
+                              {sd.shiftId ? `Shift ${sd.shiftId}` : 'Shift'}
+                            </span>
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#EAF2FB] text-[#123B66]">
+                              {sd.status}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-[#475569] font-mono">
+                            <span>
+                              {sd.checkIn || '--:--'} – {sd.checkOut || '--:--'}
+                            </span>
+                            <span>
+                              Net: {sd.netHours} · Gross: {sd.grossHours} · Break: {sd.breakDuration}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+              {inspectedDay.location && (
+                <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2">
+                    <MapPin className="w-4 h-4 text-[#3D78C5] shrink-0 mt-0.5" />
+                    <span className="text-[#172033] font-medium">{inspectedDay.location}</span>
+                  </div>
+                  {inspectedDay.mapsUrl && (
+                    <a
+                      href={inspectedDay.mapsUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[#3D78C5] font-bold inline-flex items-center gap-1 shrink-0 hover:underline"
+                    >
+                      <span>Map</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+              )}
+
+              {inspectedDay.note && (
+                <div className="p-3 rounded-2xl bg-[#EAF2FB]/70 border border-[#CBE0F7] text-xs text-[#123B66]">
+                  <strong>Details:</strong> {inspectedDay.note}
+                </div>
+              )}
+            </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
 
       {/* GPS Location Inspection Modal */}

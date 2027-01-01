@@ -2,6 +2,7 @@ import {
   CompOffCredit,
   DailyAttendanceRecord,
   EmployeeDirectoryItem,
+  LeavePolicyConfig,
   LeaveRequest,
   RegularizationRequest,
 } from '../types';
@@ -15,10 +16,11 @@ import {
 } from './dateUtils';
 import {
   AttendanceCalendarPolicyConfig,
-  DEFAULT_COMPANY_HOLIDAYS,
+  extractRecordMinuteBreakdown,
   formatMinutesToHoursText,
+  resolveAggregatedDayAttendance,
 } from './monthlyAttendanceReport';
-import { resolveDailyAttendanceStatus } from './attendanceStatusEngine';
+import { isLeaveActiveOnDate } from './attendanceStatusEngine';
 
 export type CalendarDisplayStatus =
   | 'Present'
@@ -50,6 +52,17 @@ export const CALENDAR_STATUS_STYLES = {
   Upcoming: 'bg-[#E5E7EB] text-[#374151] border border-[#D1D5DB] hover:bg-[#D1D5DB]',
 } as const;
 
+export interface CalendarShiftDetail {
+  id: string;
+  shiftId?: string;
+  checkIn: string | null;
+  checkOut: string | null;
+  grossHours: string;
+  netHours: string;
+  breakDuration: string;
+  status: string;
+}
+
 export interface CalendarDayCell {
   day: number;
   dateStr: string;
@@ -60,10 +73,15 @@ export interface CalendarDayCell {
   checkIn?: string | null;
   checkOut?: string | null;
   workingHours?: string;
+  grossWorkingHours?: string;
+  breakDuration?: string;
+  shiftDetails?: CalendarShiftDetail[];
   location?: string;
   mapsUrl?: string;
   note?: string;
   workedOnOffDay?: boolean;
+  payableDays?: number;
+  lossOfPayDays?: number;
 }
 
 export interface EmployeeMonthCalendarSummary {
@@ -95,32 +113,42 @@ export const computeEmployeeMonthCalendar = (
   regularizationRequests: RegularizationRequest[],
   today: Date = getIstNow(),
   calendarPolicy?: AttendanceCalendarPolicyConfig,
-  compOffCredits: CompOffCredit[] = []
+  compOffCredits: CompOffCredit[] = [],
+  leavePolicy?: LeavePolicyConfig | null
 ): EmployeeMonthCalendarSummary => {
   const daysInMonth = getDaysInMonthUtc(year, month);
   const firstDayOfWeek = getWeekdayFromIso(formatIsoDate(year, month, 1));
   const empIdLower = (employee.employeeId || '').trim().toLowerCase();
   const nowParts = getCompanyNowParts(calendarPolicy?.timezone, today);
   const todayIso = nowParts.dateStr;
-  const configuredHolidays = calendarPolicy?.holidays ?? DEFAULT_COMPANY_HOLIDAYS;
+  const configuredHolidays = calendarPolicy?.holidays ?? [];
   const configuredWeeklyOffs = calendarPolicy?.weeklyOffDays ?? [0, 6];
 
   const policy = {
-    shiftStart: calendarPolicy?.shiftStart || '09:00',
-    shiftEnd: calendarPolicy?.shiftEnd || '17:30',
+    shiftStart: calendarPolicy?.shiftStart || '',
+    shiftEnd: calendarPolicy?.shiftEnd || '',
     gracePeriodMinutes: calendarPolicy?.gracePeriodMinutes ?? 10,
     absenceProcessingDelayMinutes: calendarPolicy?.absenceProcessingDelayMinutes ?? 30,
     attendanceGoLiveDate: calendarPolicy?.attendanceGoLiveDate ?? null,
     attendanceCycleStartDay: calendarPolicy?.attendanceCycleStartDay ?? 1,
-    timezone: calendarPolicy?.timezone || 'Asia/Kolkata',
+    timezone: calendarPolicy?.timezone || 'UTC',
     weeklyOffDays: configuredWeeklyOffs,
     holidays: configuredHolidays,
+    workingHourThresholds: (calendarPolicy as any)?.workingHourThresholds ?? null,
+    earlyDeparturePolicy: (calendarPolicy as any)?.earlyDeparturePolicy ?? null,
+    latePolicy: (calendarPolicy as any)?.latePolicy ?? null,
     policyVersions: calendarPolicy?.policyVersions,
   };
 
-  const empHistory = attendanceHistory.filter(
-    (h) => Boolean(h.employeeId) && h.employeeId!.trim().toLowerCase() === empIdLower
-  );
+  const empHistoryByDate = new Map<string, DailyAttendanceRecord[]>();
+  for (const h of attendanceHistory) {
+    if (!h.employeeId || h.employeeId.trim().toLowerCase() !== empIdLower) continue;
+    const norm = normalizeToIsoDateString(h.date);
+    if (!norm) continue;
+    const bucket = empHistoryByDate.get(norm) || [];
+    bucket.push(h);
+    empHistoryByDate.set(norm, bucket);
+  }
   const empLeaves = leaveRequests.filter(
     (l) => Boolean(l.employeeId) && l.employeeId!.trim().toLowerCase() === empIdLower
   );
@@ -145,12 +173,8 @@ export const computeEmployeeMonthCalendar = (
     const dayName = DAY_NAMES[weekday] || 'Day';
     const isToday = dateStr === todayIso;
 
-    const hist = empHistory.find((h) => normalizeToIsoDateString(h.date) === dateStr);
-    const leavesForDate = empLeaves.filter((l) => {
-      const f = normalizeToIsoDateString(l.fromDate);
-      const t = normalizeToIsoDateString(l.toDate) || f;
-      return Boolean(f && dateStr >= f && dateStr <= t);
-    });
+    const recordsForDate = empHistoryByDate.get(dateStr) || [];
+    const leavesForDate = empLeaves.filter((l) => isLeaveActiveOnDate(l, dateStr));
     const regsForDate = empRegs.filter((r) => normalizeToIsoDateString(r.date) === dateStr);
     const compOffCreditsForDate = compOffCredits.filter(
       (c) =>
@@ -158,21 +182,24 @@ export const computeEmployeeMonthCalendar = (
         normalizeToIsoDateString(c.earnedDate) === dateStr
     );
 
-    const resolved = resolveDailyAttendanceStatus({
+    const dayAgg = resolveAggregatedDayAttendance({
+      recordsForDate,
       employee,
       dateStr,
       nowIst: { dateStr: nowParts.dateStr, minutesSinceMidnight: nowParts.hour * 60 + nowParts.minute },
       policy,
-      attendanceRecord: hist || null,
+      leavePolicy,
       leavesForDate,
       regularizationsForDate: regsForDate,
       compOffCreditsForDate,
     });
+    const resolved = dayAgg.resolved;
+    const hist = dayAgg.canonicalRecord;
 
     let status: CalendarDisplayStatus = 'Upcoming';
     let subLabel: string | undefined;
     let workingHours: string | undefined =
-      resolved.workingMinutes > 0 ? formatMinutesToHoursText(resolved.workingMinutes) : undefined;
+      dayAgg.netWorkedMinutes > 0 ? formatMinutesToHoursText(dayAgg.netWorkedMinutes) : undefined;
     let location: string | undefined = hist?.location || (isToday ? employee.todayLocation : undefined);
     let mapsUrl: string | undefined = hist?.mapsUrl || (isToday ? employee.todayMapsUrl : undefined);
     const workedOnOffDay = resolved.isWorkedOffDay;
@@ -204,13 +231,11 @@ export const computeEmployeeMonthCalendar = (
         subLabel = resolved.holidayName || 'Holiday';
         if (resolved.isWorkedOffDay) {
           workedOffDays += 1;
-          totalWorkingMinutes += resolved.workingMinutes;
           subLabel = workingHours ? `Worked • ${workingHours}` : 'Worked (Open)';
         }
       } else if (resolved.status === 'Weekly Off – Approved') {
         status = 'Weekly Off – Approved';
         workedOffDays += 1;
-        totalWorkingMinutes += resolved.workingMinutes;
         subLabel = workingHours ? `WO Approved • ${workingHours}` : 'WO Approved';
       } else if (resolved.status === 'Weekly Off – Rejected') {
         status = 'Weekly Off – Rejected';
@@ -227,14 +252,12 @@ export const computeEmployeeMonthCalendar = (
       if (resolved.status === 'Present') {
         status = 'Present';
         presentDays += 1;
-        totalWorkingMinutes += resolved.workingMinutes;
         subLabel = resolved.isRegularized
           ? 'Regularized'
           : workingHours || (resolved.checkOut ? resolved.checkOut : 'In Progress');
       } else if (resolved.status === 'Half Day') {
         status = 'Half Day Leave';
         halfDayLeaves += 1;
-        totalWorkingMinutes += resolved.workingMinutes;
         subLabel = resolved.leaveType || (resolved.checkOut ? workingHours : 'In Progress');
       } else if (resolved.status === 'Incomplete') {
         status = 'Incomplete';
@@ -242,7 +265,9 @@ export const computeEmployeeMonthCalendar = (
           ? 'Reg. Pending'
           : !resolved.checkIn
             ? 'Missed In'
-            : 'Missed Out';
+            : resolved.checkOut
+              ? 'Shift Pending'
+              : 'Missed Out';
       } else if (resolved.status === 'Leave') {
         status = 'Leave';
         subLabel = resolved.leaveType || 'Approved Leave';
@@ -260,6 +285,48 @@ export const computeEmployeeMonthCalendar = (
       }
     }
 
+    if (!resolved.isFuture && resolved.status !== 'Not Applicable' && dayAgg.netWorkedMinutes > 0) {
+      totalWorkingMinutes += dayAgg.netWorkedMinutes;
+    }
+
+    const hasPunches = Boolean(resolved.checkIn || resolved.checkOut || dayAgg.netWorkedMinutes > 0);
+    const breakDuration: string | undefined =
+      dayAgg.deductedBreakMinutes > 0
+        ? `${dayAgg.deductedBreakMinutes}m`
+        : hasPunches
+          ? '0m'
+          : undefined;
+    const grossWorkingHours: string | undefined =
+      dayAgg.grossWorkedMinutes > 0 && dayAgg.grossWorkedMinutes !== dayAgg.netWorkedMinutes
+        ? formatMinutesToHoursText(dayAgg.grossWorkedMinutes)
+        : undefined;
+
+    const rawShiftMap = new Map<string, DailyAttendanceRecord>();
+    for (const r of recordsForDate) {
+      if (r.recordKind === 'multi_shift_rollup') continue;
+      const key = String(r.id || r.shiftId || rawShiftMap.size);
+      if (!rawShiftMap.has(key)) rawShiftMap.set(key, r);
+    }
+    const sortedShifts = Array.from(rawShiftMap.values()).sort((a, b) => {
+      const tA = Number(a.checkInTimestampMs || 0);
+      const tB = Number(b.checkInTimestampMs || 0);
+      if (tA !== tB) return tA - tB;
+      return String(a.shiftId || a.id).localeCompare(String(b.shiftId || b.id));
+    });
+    const shiftDetails: CalendarShiftDetail[] = sortedShifts.map((s) => {
+      const b = extractRecordMinuteBreakdown(s);
+      return {
+        id: String(s.id || s.shiftId || `${dateStr}_shift`),
+        ...(s.shiftId ? { shiftId: String(s.shiftId) } : {}),
+        checkIn: s.checkIn || null,
+        checkOut: s.checkOut || null,
+        grossHours: b.grossWorkedMinutes > 0 ? formatMinutesToHoursText(b.grossWorkedMinutes) : '-',
+        netHours: b.netWorkedMinutes > 0 ? formatMinutesToHoursText(b.netWorkedMinutes) : '-',
+        breakDuration: b.deductedBreakMinutes > 0 ? `${b.deductedBreakMinutes}m` : '0m',
+        status: String(s.status || (s.checkIn && !s.checkOut ? 'Incomplete' : resolved.status)),
+      };
+    });
+
     cells.push({
       day,
       dateStr,
@@ -270,10 +337,15 @@ export const computeEmployeeMonthCalendar = (
       checkIn: resolved.checkIn,
       checkOut: resolved.checkOut,
       workingHours,
+      grossWorkingHours,
+      breakDuration,
+      ...(shiftDetails.length > 0 ? { shiftDetails } : {}),
       location,
       mapsUrl,
       note: resolved.notes,
       workedOnOffDay,
+      payableDays: resolved.payableDays,
+      lossOfPayDays: resolved.lossOfPayDays,
     });
   }
 
@@ -295,3 +367,176 @@ export const computeEmployeeMonthCalendar = (
     totalWorkingHours: formatMinutesToHoursText(totalWorkingMinutes),
   };
 };
+
+export interface AttendanceHistoryDisplayRow extends DailyAttendanceRecord {
+  shiftDetails: DailyAttendanceRecord[];
+}
+
+/**
+ * Groups raw attendanceHistory records by normalized date so a `multi_shift_rollup`
+ * and its sibling `shift` records never render as duplicate daily entries, while
+ * preserving individual shift records in `shiftDetails` for expandable detail views.
+ */
+export function groupAttendanceHistoryForDisplay(
+  records: DailyAttendanceRecord[]
+): AttendanceHistoryDisplayRow[] {
+  const byDate = new Map<string, DailyAttendanceRecord[]>();
+  const passthrough: AttendanceHistoryDisplayRow[] = [];
+
+  for (const item of records) {
+    const normDate = normalizeToIsoDateString(item.date);
+    if (!normDate) {
+      passthrough.push({ ...item, shiftDetails: [] });
+      continue;
+    }
+    const bucket = byDate.get(normDate) || [];
+    bucket.push(item);
+    byDate.set(normDate, bucket);
+  }
+
+  const result: AttendanceHistoryDisplayRow[] = [];
+  for (const [normDate, dayRecords] of byDate.entries()) {
+    const rollups = dayRecords.filter((r) => r.recordKind === 'multi_shift_rollup');
+    const rawShifts = dayRecords.filter((r) => r.recordKind !== 'multi_shift_rollup');
+    const dedupedShiftsMap = new Map<string, DailyAttendanceRecord>();
+    for (const s of rawShifts) {
+      const key = String(s.id || s.shiftId || dedupedShiftsMap.size);
+      if (!dedupedShiftsMap.has(key)) dedupedShiftsMap.set(key, s);
+    }
+    const shifts = Array.from(dedupedShiftsMap.values()).sort((a, b) => {
+      const tA = Number(a.checkInTimestampMs || 0);
+      const tB = Number(b.checkInTimestampMs || 0);
+      if (tA !== tB) return tA - tB;
+      return String(a.shiftId || a.id).localeCompare(String(b.shiftId || b.id));
+    });
+
+    if (rollups.length > 0) {
+      const rollup = rollups[0];
+      const shiftBreakdowns = shifts.map((s) => extractRecordMinuteBreakdown(s));
+      const shiftGross = shiftBreakdowns.reduce((sum, b) => sum + b.grossWorkedMinutes, 0);
+      const shiftNet = shiftBreakdowns.reduce((sum, b) => sum + b.netWorkedMinutes, 0);
+      const shiftBreak = shiftBreakdowns.reduce((sum, b) => sum + b.deductedBreakMinutes, 0);
+      const shiftOt = shiftBreakdowns.reduce((sum, b) => sum + b.approvedOvertimeMinutes, 0);
+      const effectiveNet =
+        typeof rollup.netWorkedMinutes === 'number' && rollup.netWorkedMinutes > 0
+          ? rollup.netWorkedMinutes
+          : rollup.workingMinutes > 0
+            ? rollup.workingMinutes
+            : shiftNet;
+      const effectiveGross =
+        typeof rollup.grossWorkedMinutes === 'number' && rollup.grossWorkedMinutes > 0
+          ? rollup.grossWorkedMinutes
+          : shiftGross > 0
+            ? shiftGross
+            : effectiveNet;
+      const effectiveBreak =
+        typeof rollup.deductedBreakMinutes === 'number' && rollup.deductedBreakMinutes > 0
+          ? rollup.deductedBreakMinutes
+          : shiftBreak;
+      const effectiveOt =
+        typeof rollup.approvedOvertimeMinutes === 'number' && rollup.approvedOvertimeMinutes > 0
+          ? rollup.approvedOvertimeMinutes
+          : shiftOt;
+      const workingHours =
+        effectiveNet > 0
+          ? formatMinutesToHoursText(effectiveNet)
+          : rollup.workingHours && rollup.workingHours !== '-'
+            ? rollup.workingHours
+            : '-';
+      const breakDuration =
+        effectiveBreak > 0
+          ? `${effectiveBreak}m`
+          : rollup.breakDuration && rollup.breakDuration !== '-'
+            ? rollup.breakDuration
+            : '-';
+      result.push({
+        ...rollup,
+        workingMinutes: effectiveNet,
+        grossWorkedMinutes: effectiveGross,
+        netWorkedMinutes: effectiveNet,
+        deductedBreakMinutes: effectiveBreak,
+        approvedOvertimeMinutes: effectiveOt,
+        workingHours,
+        breakDuration,
+        shiftDetails: shifts,
+      });
+    } else if (shifts.length > 1) {
+      const shiftBreakdowns = shifts.map((s) => extractRecordMinuteBreakdown(s));
+      const totalGross = shiftBreakdowns.reduce((sum, b) => sum + b.grossWorkedMinutes, 0);
+      const totalNet = shiftBreakdowns.reduce((sum, b) => sum + b.netWorkedMinutes, 0);
+      const totalBreak = shiftBreakdowns.reduce((sum, b) => sum + b.deductedBreakMinutes, 0);
+      const totalOt = shiftBreakdowns.reduce((sum, b) => sum + b.approvedOvertimeMinutes, 0);
+      const firstIn = shifts.find((s) => s.checkIn)?.checkIn || null;
+      const lastOut = [...shifts].reverse().find((s) => s.checkOut)?.checkOut || null;
+      const primary = shifts[0];
+      result.push({
+        ...primary,
+        id: `${primary.employeeId || 'EMP'}_${normDate}_AGG`,
+        checkIn: firstIn,
+        checkOut: lastOut,
+        workingMinutes: totalNet,
+        grossWorkedMinutes: totalGross,
+        netWorkedMinutes: totalNet,
+        deductedBreakMinutes: totalBreak,
+        approvedOvertimeMinutes: totalOt,
+        workingHours: totalNet > 0 ? formatMinutesToHoursText(totalNet) : '-',
+        breakDuration: totalBreak > 0 ? `${totalBreak}m` : '-',
+        recordKind: 'multi_shift_rollup',
+        shiftDetails: shifts,
+      });
+    } else if (shifts.length === 1) {
+      const single = shifts[0];
+      const b = extractRecordMinuteBreakdown(single);
+      const workingHours =
+        single.workingHours && single.workingHours !== '-'
+          ? single.workingHours
+          : b.netWorkedMinutes > 0
+            ? formatMinutesToHoursText(b.netWorkedMinutes)
+            : '-';
+      result.push({
+        ...single,
+        workingMinutes: b.netWorkedMinutes,
+        workingHours,
+        shiftDetails: [],
+      });
+    }
+  }
+
+  return [...result, ...passthrough].sort((a, b) =>
+    normalizeToIsoDateString(b.date).localeCompare(normalizeToIsoDateString(a.date))
+  );
+}
+
+/**
+ * Formats aggregated day metrics from `resolveAggregatedDayAttendance` for the
+ * Employee Calendar day-detail modal so Working Hours and Break Duration match
+ * Monthly Attendance Report.
+ */
+export function buildAggregatedCalendarDisplayMetrics(dayAgg: {
+  netWorkedMinutes: number;
+  grossWorkedMinutes: number;
+  deductedBreakMinutes: number;
+  approvedOvertimeMinutes: number;
+  canonicalRecord: DailyAttendanceRecord | null;
+  resolved: { checkIn: string | null; checkOut: string | null };
+}) {
+  const workingHours =
+    dayAgg.netWorkedMinutes > 0 ? formatMinutesToHoursText(dayAgg.netWorkedMinutes) : '-';
+  const breakDuration =
+    dayAgg.deductedBreakMinutes > 0
+      ? `${dayAgg.deductedBreakMinutes}m`
+      : dayAgg.canonicalRecord?.breakDuration && dayAgg.canonicalRecord.breakDuration !== '-'
+        ? dayAgg.canonicalRecord.breakDuration
+        : dayAgg.netWorkedMinutes > 0 || dayAgg.resolved.checkIn
+          ? '0m'
+          : '-';
+  return {
+    workingHours,
+    breakDuration,
+    workingMinutes: dayAgg.netWorkedMinutes,
+    netWorkedMinutes: dayAgg.netWorkedMinutes,
+    grossWorkedMinutes: dayAgg.grossWorkedMinutes,
+    deductedBreakMinutes: dayAgg.deductedBreakMinutes,
+    approvedOvertimeMinutes: dayAgg.approvedOvertimeMinutes,
+  };
+}

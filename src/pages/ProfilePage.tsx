@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useRef } from 'react';
+import { ModalPortal, UserAvatar } from '../components/ui';
 import {
   User,
   Mail,
@@ -368,10 +369,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
         <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div className="flex flex-col sm:flex-row items-center sm:items-start gap-5 text-center sm:text-left">
             <div className="relative group flex-shrink-0">
-              <img
+              <UserAvatar
+                name={user?.name}
                 src={user?.avatarUrl}
-                alt={user?.name}
-                className="w-24 h-24 sm:w-28 sm:h-28 rounded-3xl object-cover border-4 border-white/20 shadow-soft-lg group-hover:scale-[1.02] transition-transform cursor-pointer"
+                size="2xl"
+                className="w-24 h-24 sm:w-28 sm:h-28 text-2xl sm:text-3xl rounded-3xl border-4 border-white/20 shadow-soft-lg group-hover:scale-[1.02] transition-transform cursor-pointer"
                 onClick={() => {
                   setAvatarPreview(user?.avatarUrl || '');
                   setIsAvatarModalOpen(true);
@@ -721,10 +723,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
                         className="py-2 flex items-center justify-between gap-2 cursor-pointer hover:bg-[#F8FAFC] rounded-lg px-1 transition-colors"
                       >
                         <div className="flex items-center gap-2 min-w-0">
-                          <img
+                          <UserAvatar
+                            name={emp.fullName}
                             src={emp.avatarUrl}
-                            alt={emp.fullName}
-                            className="w-7 h-7 rounded-full object-cover border border-[#E4EAF1] flex-shrink-0"
+                            size="xs"
+                            className="border-[#E4EAF1]"
                           />
                           <div className="min-w-0">
                             <p className="text-xs font-bold text-[#172033] truncate">{emp.fullName}</p>
@@ -1026,10 +1029,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex items-center gap-3">
                         <div className="relative">
-                          <img
+                          <UserAvatar
+                            name={emp.fullName}
                             src={emp.avatarUrl}
-                            alt={emp.fullName}
-                            className="w-12 h-12 rounded-2xl object-cover border border-[#E4EAF1]"
+                            size="lg"
+                            className="rounded-2xl border-[#E4EAF1]"
                           />
                           <span
                             className={`absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-white ${
@@ -1119,7 +1123,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
                           <span>Location:</span>
                         </span>
                         <span className="font-medium text-[#172033] text-right truncate">
-                          {emp.todayLocation || 'Science & Industrial Resources, Chromepet'}
+                          {emp.todayLocation || emp.assignedGeofence || 'Not Recorded'}
                         </span>
                       </div>
 
@@ -1349,10 +1353,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
                     {/* Top Row: Employee Avatar, Name, Date, Status */}
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#E4EAF1]/70">
                       <div className="flex items-center gap-3">
-                        <img
-                          src={req.avatarUrl || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150'}
-                          alt={req.employeeName}
-                          className="w-12 h-12 rounded-2xl object-cover border border-[#E4EAF1]"
+                        <UserAvatar
+                          name={req.employeeName}
+                          src={req.avatarUrl}
+                          size="lg"
+                          className="rounded-2xl border-[#E4EAF1]"
                         />
                         <div>
                           <div className="flex items-center gap-2">
@@ -1476,7 +1481,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
       {/* ACTION CONFIRMATION MODAL (APPROVE / REJECT REGULARIZATION)     */}
       {/* ============================================================== */}
       {actionRegularizationModal && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-md w-full border border-[#E4EAF1] shadow-soft-xl relative space-y-4">
             <button
               type="button"
@@ -1579,21 +1585,24 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
             </div>
           </div>
         </div>
+        </ModalPortal>
       )}
 
       {/* ============================================================== */}
       {/* DETAILED EMPLOYEE CURRENT STATUS MODAL                          */}
       {/* ============================================================== */}
       {selectedEmployeeStatus && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-lg w-full border border-[#E4EAF1] shadow-soft-xl relative max-h-[90vh] overflow-y-auto space-y-5">
             {/* Modal Header */}
             <div className="flex items-start justify-between gap-4 pb-4 border-b border-[#E4EAF1]">
               <div className="flex items-center gap-3.5">
-                <img
+                <UserAvatar
+                  name={selectedEmployeeStatus.fullName}
                   src={selectedEmployeeStatus.avatarUrl}
-                  alt={selectedEmployeeStatus.fullName}
-                  className="w-14 h-14 rounded-2xl object-cover border-2 border-[#E4EAF1]"
+                  size="xl"
+                  className="rounded-2xl border-2 border-[#E4EAF1]"
                 />
                 <div>
                   <div className="flex items-center gap-2">
@@ -1745,7 +1754,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
 
               <div className="pt-2 border-t border-black/5 flex items-center justify-between text-xs">
                 <span className="text-[#667085] text-[11px] truncate max-w-[260px]">
-                  {selectedEmployeeStatus.todayLocation || 'Science & Industrial Resources, Chromepet, Tambaram'}
+                  {selectedEmployeeStatus.todayLocation || selectedEmployeeStatus.assignedGeofence || 'Not Recorded'}
                 </span>
                 <button
                   type="button"
@@ -1856,6 +1865,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
             </div>
           </div>
         </div>
+        </ModalPortal>
       )}
 
       {/* Geofence Location Map Modal */}
@@ -1867,7 +1877,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
 
       {/* Edit Profile Modal */}
       {isEditModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-3xl p-6 sm:p-8 max-w-md w-full border border-[#E4EAF1] shadow-soft-xl relative">
             <button
               type="button"
@@ -1890,10 +1901,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
               {/* Profile Photo Thumbnail & Quick Change */}
               <div className="flex items-center gap-3.5 p-3 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1]">
                 <div className="relative flex-shrink-0">
-                  <img
+                  <UserAvatar
+                    name={user?.name}
                     src={formData.avatarUrl || user?.avatarUrl}
-                    alt={user?.name}
-                    className="w-12 h-12 rounded-2xl object-cover border-2 border-white shadow-soft-xs"
+                    size="lg"
+                    className="rounded-2xl border-2 border-white shadow-soft-xs"
                   />
                   <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-white" />
                 </div>
@@ -1975,11 +1987,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
             </form>
           </div>
         </div>
+        </ModalPortal>
       )}
 
       {/* Change Profile Photo Modal */}
       {isAvatarModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-3xl p-6 sm:p-8 max-w-lg w-full border border-[#E4EAF1] shadow-soft-2xl relative max-h-[90vh] overflow-y-auto">
             <button
               type="button"
@@ -2005,10 +2019,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
             {/* Current Active Preview */}
             <div className="my-6 p-4 rounded-2xl bg-gradient-to-br from-[#F8FAFC] to-[#EFF6FF] border border-[#E4EAF1] flex flex-col sm:flex-row items-center gap-4">
               <div className="relative">
-                <img
+                <UserAvatar
+                  name={user?.name}
                   src={avatarPreview || user?.avatarUrl}
-                  alt={user?.name}
-                  className="w-20 h-20 rounded-2xl object-cover border-4 border-white shadow-soft-md"
+                  size="2xl"
+                  className="rounded-2xl border-4 border-white shadow-soft-md"
                 />
                 <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-emerald-500 border-2 border-white ring-1 ring-emerald-500/20" />
               </div>
@@ -2194,6 +2209,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({ onNavigate }) => {
             </div>
           </div>
         </div>
+        </ModalPortal>
       )}
     </div>
   );

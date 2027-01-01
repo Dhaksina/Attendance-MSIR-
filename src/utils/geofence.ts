@@ -96,3 +96,82 @@ export function verifyGeofence(
       : `Exceeds permitted office perimeter (${distance}m from HQ center, max allowed: ${maxRadius}m)`,
   };
 }
+
+export interface TenantGeofencePreviewInput {
+  officeLatitude?: number | null;
+  officeLongitude?: number | null;
+  officeAddress?: string | null;
+  geofenceRadiusMeters?: number | null;
+  enforceOfficeGeofence?: boolean;
+}
+
+export function resolveTenantOfficeLabel(params: {
+  assignedGeofence?: string | null;
+  officeAddress?: string | null;
+  workLocation?: string | null;
+  companyName?: string | null;
+}): string {
+  const assigned = String(params.assignedGeofence || '').trim();
+  if (assigned) return assigned;
+  const policyAddr = String(params.officeAddress || '').trim();
+  if (policyAddr) return policyAddr;
+  const workLoc = String(params.workLocation || '').trim();
+  if (workLoc) return workLoc;
+  const company = String(params.companyName || '').trim();
+  if (company) return `${company} Office`;
+  return 'Primary Office';
+}
+
+export function previewTenantGeofence(params: {
+  lat: number;
+  lng: number;
+  geofencePolicy?: TenantGeofencePreviewInput | null;
+}): {
+  isValid: boolean;
+  hasConfiguredOfficeCoords: boolean;
+  distance: number | null;
+  permittedRadius: number;
+  isWithin: boolean;
+  enforceOfficeGeofence: boolean;
+} {
+  const { lat, lng, geofencePolicy } = params;
+  const enforceOfficeGeofence = Boolean(geofencePolicy?.enforceOfficeGeofence);
+  const permittedRadius = Math.max(50, Math.round(Number(geofencePolicy?.geofenceRadiusMeters ?? 250)));
+  if (!isValidGpsCoordinates(lat, lng)) {
+    return {
+      isValid: false,
+      hasConfiguredOfficeCoords: false,
+      distance: null,
+      permittedRadius,
+      isWithin: false,
+      enforceOfficeGeofence,
+    };
+  }
+  const offLat = geofencePolicy?.officeLatitude;
+  const offLng = geofencePolicy?.officeLongitude;
+  const hasConfiguredOfficeCoords =
+    typeof offLat === 'number' &&
+    typeof offLng === 'number' &&
+    isValidGpsCoordinates(offLat, offLng);
+
+  if (!hasConfiguredOfficeCoords) {
+    return {
+      isValid: true,
+      hasConfiguredOfficeCoords: false,
+      distance: null,
+      permittedRadius,
+      isWithin: !enforceOfficeGeofence,
+      enforceOfficeGeofence,
+    };
+  }
+
+  const distance = calculateDistanceMeters(lat, lng, offLat!, offLng!);
+  return {
+    isValid: true,
+    hasConfiguredOfficeCoords: true,
+    distance,
+    permittedRadius,
+    isWithin: distance <= permittedRadius,
+    enforceOfficeGeofence,
+  };
+}

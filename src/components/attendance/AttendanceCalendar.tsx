@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { ModalPortal } from '../ui';
 import {
   ChevronLeft,
   ChevronRight,
@@ -16,10 +17,10 @@ import {
 import { AttendanceStatus, DailyAttendanceRecord } from '../../types';
 import { useAttendance } from '../../context/AttendanceContext';
 import { useAuth } from '../../context/AuthContext';
-import { DEFAULT_COMPANY_HOLIDAYS } from '../../utils/monthlyAttendanceReport';
 import { formatIsoDate, getCompanyNow, getCompanyNowParts, getDaysInMonthUtc, getWeekdayFromIso, normalizeToIsoDateString } from '../../utils/dateUtils';
-import { resolveDailyAttendanceStatus } from '../../utils/attendanceStatusEngine';
-import { CALENDAR_STATUS_STYLES } from '../../utils/employeeCalendarData';
+import { resolveAggregatedDayAttendance } from '../../utils/monthlyAttendanceReport';
+import { isLeaveActiveOnDate } from '../../utils/attendanceStatusEngine';
+import { buildAggregatedCalendarDisplayMetrics, CALENDAR_STATUS_STYLES } from '../../utils/employeeCalendarData';
 import { RegularizationModal } from './RegularizationModal';
 
 export const AttendanceCalendar: React.FC = () => {
@@ -29,6 +30,7 @@ export const AttendanceCalendar: React.FC = () => {
     regularizationRequests,
     compOffCredits,
     attendanceCalendarPolicy,
+    effectiveLeavePolicy,
     isCheckedIn,
     isCheckedOut,
     checkInTime,
@@ -81,7 +83,7 @@ export const AttendanceCalendar: React.FC = () => {
     const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
     const empIdLower = (user?.employeeId || '').trim().toLowerCase();
 
-    const found = attendanceHistory.find(
+    const recordsForDate = attendanceHistory.filter(
       (item) =>
         normalizeToIsoDateString(item.date) === formattedDate &&
         (!empIdLower || (item.employeeId && item.employeeId.trim().toLowerCase() === empIdLower))
@@ -89,8 +91,7 @@ export const AttendanceCalendar: React.FC = () => {
     const leavesForDate = leaveRequests.filter(
       (l) =>
         (!empIdLower || (l.employeeId && l.employeeId.trim().toLowerCase() === empIdLower)) &&
-        normalizeToIsoDateString(l.fromDate) <= formattedDate &&
-        formattedDate <= (normalizeToIsoDateString(l.toDate) || normalizeToIsoDateString(l.fromDate))
+        isLeaveActiveOnDate(l, formattedDate)
     );
     const regsForDate = regularizationRequests.filter(
       (r) =>
@@ -103,7 +104,8 @@ export const AttendanceCalendar: React.FC = () => {
         normalizeToIsoDateString(c.earnedDate) === formattedDate
     );
 
-    const resolved = resolveDailyAttendanceStatus({
+    const dayAgg = resolveAggregatedDayAttendance({
+      recordsForDate,
       employee: {
         employeeId: user?.employeeId || '',
         joiningDate: user?.joiningDate,
@@ -112,19 +114,21 @@ export const AttendanceCalendar: React.FC = () => {
         todayStatus: formattedDate === todayIso && isCheckedIn ? 'Present' : undefined,
         todayCheckIn: formattedDate === todayIso && isCheckedIn ? checkInTime || 'Active Session' : undefined,
         todayCheckOut: formattedDate === todayIso && isCheckedOut ? checkOutTime : undefined,
-      },
+      } as any,
       dateStr: formattedDate,
       nowIst: { dateStr: todayParts.dateStr, minutesSinceMidnight: todayParts.hour * 60 + todayParts.minute },
       policy: {
         ...attendanceCalendarPolicy,
-        holidays: attendanceCalendarPolicy?.holidays ?? DEFAULT_COMPANY_HOLIDAYS,
+        holidays: attendanceCalendarPolicy?.holidays ?? [],
         weeklyOffDays: attendanceCalendarPolicy?.weeklyOffDays ?? [0, 6],
       },
-      attendanceRecord: found || null,
+      leavePolicy: effectiveLeavePolicy,
       leavesForDate,
       regularizationsForDate: regsForDate,
       compOffCreditsForDate,
     });
+    const resolved = dayAgg.resolved;
+    const metrics = buildAggregatedCalendarDisplayMetrics(dayAgg);
 
     const mappedStatus: AttendanceStatus =
       resolved.status === 'Weekly Off'
@@ -142,8 +146,19 @@ export const AttendanceCalendar: React.FC = () => {
                 ? 'Upcoming'
                 : (resolved.status as AttendanceStatus);
 
-    if (found && resolved.status !== 'Not Applicable') {
-      return { status: mappedStatus, record: { ...found, status: mappedStatus, note: resolved.notes } };
+    if (dayAgg.canonicalRecord && resolved.status !== 'Not Applicable') {
+      return {
+        status: mappedStatus,
+        record: {
+          ...dayAgg.canonicalRecord,
+          dayName: dayAgg.canonicalRecord.dayName?.trim() || dayNames[dayOfWeek],
+          checkIn: resolved.checkIn,
+          checkOut: resolved.checkOut,
+          ...metrics,
+          status: mappedStatus,
+          note: resolved.notes,
+        },
+      };
     }
 
     return {
@@ -154,12 +169,7 @@ export const AttendanceCalendar: React.FC = () => {
         dayName: dayNames[dayOfWeek],
         checkIn: resolved.checkIn,
         checkOut: resolved.checkOut,
-        workingHours:
-          resolved.workingMinutes > 0
-            ? `${Math.floor(resolved.workingMinutes / 60)}h ${String(resolved.workingMinutes % 60).padStart(2, '0')}m`
-            : '-',
-        workingMinutes: resolved.workingMinutes,
-        breakDuration: '-',
+        ...metrics,
         status: mappedStatus,
         note: resolved.notes,
       },
@@ -370,8 +380,9 @@ export const AttendanceCalendar: React.FC = () => {
 
       {/* Inspection Modal/Card when date clicked */}
       {selectedRecord && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
-          <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-md w-full border border-[#E4EAF1] shadow-soft-xl relative">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[70] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 pb-24 sm:pb-4 animate-fade-in">
+          <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-md w-full max-h-[calc(100vh-7rem)] sm:max-h-[90vh] overflow-y-auto border border-[#E4EAF1] shadow-soft-xl relative">
             <button
               onClick={() => setSelectedRecord(null)}
               className="absolute top-5 right-5 p-1.5 rounded-full bg-[#F8FAFC] text-[#667085] hover:bg-[#EAF2FB] transition-colors"
@@ -385,7 +396,15 @@ export const AttendanceCalendar: React.FC = () => {
               </div>
               <div>
                 <h4 className="font-bold text-lg text-[#172033]">
-                  {selectedRecord.dayName}, {selectedRecord.date}
+                  {(() => {
+                    const dow = getWeekdayFromIso(normalizeToIsoDateString(selectedRecord.date));
+                    const fallbackDay =
+                      dow >= 0
+                        ? ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][dow]
+                        : '';
+                    const dayLabel = selectedRecord.dayName?.trim() || fallbackDay;
+                    return dayLabel ? `${dayLabel}, ${selectedRecord.date}` : selectedRecord.date;
+                  })()}
                 </h4>
                 <div className="flex items-center gap-2 mt-0.5">
                   <span
@@ -478,6 +497,7 @@ export const AttendanceCalendar: React.FC = () => {
             </div>
           </div>
         </div>
+        </ModalPortal>
       )}
 
       {/* Regularization Modal for Calendar Dates */}

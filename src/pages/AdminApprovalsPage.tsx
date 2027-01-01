@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   ShieldCheck,
   CheckCircle2,
@@ -19,11 +19,14 @@ import {
   BadgeAlert,
 } from 'lucide-react';
 import { useAttendance } from '../context/AttendanceContext';
+import { openLeaveAttachmentFile } from '../services/leaveStorageService';
+import { fetchLeaveQueuesApi } from '../services/authApi';
 import { useAuth } from '../context/AuthContext';
 import { dbService } from '../services/dbService';
 import { getRollingStartDate, mergeQueryBucketsById } from '../utils/queryHelpers';
 import { RegularizationRequest, LeaveRequest, DailyAttendanceRecord } from '../types';
-import { DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
+import { MONTH_NAMES } from '../utils/monthlyAttendanceReport';
+import { resolveLeaveCategoryBalancePreview } from '../utils/leavePolicyEngine';
 import {
   DEFAULT_WEEKLY_OFF_DAYS,
   getIstDateString,
@@ -39,16 +42,19 @@ import {
   filterCompOffRecordsByEmployee,
   getCompOffCreditAwardDate,
   getCompOffCreditPaidPaise,
+  getCompOffDisplayState,
   getCompOffPayoutAmountsPaise,
   getCompOffPayoutEligibleFromDate,
   getEmployeeGrossSalaryPaise,
   getIndividualCompOffPayoutStatus,
+  isCompOffCreditEligibleForLeave,
   isLegacyRetrospectiveCompOffCredit,
   isMonthCompletedForCompOffPayout,
-  summarizeCompOffCredits,
+  summarizeCompOffCreditsWithPendingPayout,
 } from '../utils/compOffHelpers';
 import { formatPaiseAsINR } from '../utils/moneyEngine';
-import { PageHeader, StatCard, StateBanner } from '../components/ui';
+import { isSelfApprovalRequest } from '../utils/selfApproval';
+import { ModalPortal, PageHeader, StatCard, StateBanner, UserAvatar } from '../components/ui';
 
 const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 function getDayLabelFromIso(iso?: string): string {
@@ -62,7 +68,10 @@ export const AdminApprovalsPage: React.FC = () => {
     regularizationRequests,
     approveRegularization,
     rejectRegularization,
+    overtimeRequests,
+    reviewOvertime,
     leaveRequests,
+    effectiveLeavePolicy,
     approveLeave,
     rejectLeave,
     getEmployeeLeaveBalances,
@@ -77,11 +86,21 @@ export const AdminApprovalsPage: React.FC = () => {
     awardSundayCompOff,
     rejectSundayCompOff,
     generateCompOffPayout,
+    reviewLeaveCancellation,
     attendanceCalendarPolicy,
   } = useAttendance();
 
   const { user, companyId, role } = useAuth();
-  const [activeTab, setActiveTab] = useState<'leaves_permissions' | 'regularization' | 'comp_off'>('leaves_permissions');
+  const [activeTab, setActiveTab] = useState<'leaves_permissions' | 'regularization' | 'comp_off' | 'overtime'>('leaves_permissions');
+  const [otBusyId, setOtBusyId] = useState<string | null>(null);
+  const [cancelReviewModal, setCancelReviewModal] = useState<{
+    req: LeaveRequest;
+    decision: 'Approved' | 'Rejected';
+  } | null>(null);
+  const [cancelReviewRemarks, setCancelReviewRemarks] = useState('');
+  const [cancelReviewError, setCancelReviewError] = useState<string | null>(null);
+  const [isSubmittingCancelReview, setIsSubmittingCancelReview] = useState(false);
+  const [otStatusFilter, setOtStatusFilter] = useState<'Pending' | 'Approved' | 'Rejected' | 'All'>('Pending');
   const [compOffAttendanceSnap, setCompOffAttendanceSnap] = useState<DailyAttendanceRecord[]>([]);
 
   React.useEffect(() => {
@@ -96,7 +115,14 @@ export const AdminApprovalsPage: React.FC = () => {
       .then((rows) => {
         if (!controller.signal.aborted) setCompOffAttendanceSnap(rows);
       })
-      .catch(() => {});
+      .catch((err: any) => {
+        if (controller.signal.aborted) return;
+        console.warn('Comp Off attendance history load failed:', err?.code || 'unknown');
+        setActionBanner({
+          type: 'error',
+          message: err?.message || 'Unable to load attendance records for Comp Off review. Please refresh to retry.',
+        });
+      });
     return () => {
       controller.abort();
     };
@@ -245,8 +271,8 @@ export const AdminApprovalsPage: React.FC = () => {
     [empScopedPayouts, ledgerMonthScope, payoutMonthKey]
   );
   const scopedLedgerSummary = React.useMemo(
-    () => summarizeCompOffCredits(scopedCompOffCredits),
-    [scopedCompOffCredits]
+    () => summarizeCompOffCreditsWithPendingPayout(scopedCompOffCredits, currentMonthKey),
+    [scopedCompOffCredits, currentMonthKey]
   );
   const [categoryFilter, setCategoryFilter] = useState<'All' | 'Leave' | 'Permission'>('All');
   const [statusFilter, setStatusFilter] = useState<'All' | 'Pending' | 'Approved' | 'Rejected'>('Pending');
@@ -258,12 +284,49 @@ export const AdminApprovalsPage: React.FC = () => {
   // Rejection remark modal state
   const [rejectingItem, setRejectingItem] = useState<{
     id: string;
-    type: 'regularization' | 'leave' | 'permission' | 'comp_off';
+    type: 'regularization' | 'leave' | 'permission' | 'comp_off' | 'overtime';
     name?: string;
     employeeId?: string;
     date?: string;
   } | null>(null);
   const [rejectRemark, setRejectRemark] = useState('');
+
+  // Server-side >62d pending leave cancellation queue (Stage 2/3)
+  const [serverCancellations, setServerCancellations] = useState<LeaveRequest[]>([]);
+  const [serverCancellationsLoaded, setServerCancellationsLoaded] = useState(false);
+  const [cancelQueueLoading, setCancelQueueLoading] = useState(false);
+  const [cancelQueueHasMore, setCancelQueueHasMore] = useState(false);
+  const [cancelQueueCursor, setCancelQueueCursor] = useState<string | null>(null);
+  const [cancelQueueError, setCancelQueueError] = useState<string | null>(null);
+
+  const loadServerCancellations = useCallback(async (cursor?: string | null) => {
+    setCancelQueueLoading(true);
+    setCancelQueueError(null);
+    try {
+      const res = await fetchLeaveQueuesApi({
+        view: 'pending_cancellations',
+        limit: 25,
+        ...(cursor ? { cursor } : {}),
+      });
+      const incoming = Array.isArray(res.items) ? res.items : [];
+      setServerCancellations((prev) => {
+        if (!cursor) return incoming;
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...incoming.filter((x) => !seen.has(x.id))];
+      });
+      setCancelQueueHasMore(Boolean(res.hasMore));
+      setCancelQueueCursor(res.nextCursor || null);
+      setServerCancellationsLoaded(true);
+    } catch (err: any) {
+      setCancelQueueError(err?.message || 'Unable to load pending leave cancellations.');
+    } finally {
+      setCancelQueueLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadServerCancellations(null);
+  }, [loadServerCancellations]);
 
   // Async action loading & error feedback
   const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -289,6 +352,47 @@ export const AdminApprovalsPage: React.FC = () => {
     return matchStatus && matchCat;
   });
 
+  const selfEmpUpper = String(user?.employeeId || '').trim().toUpperCase();
+  const pendingLeaveCancellations = (serverCancellationsLoaded ? serverCancellations : leaveRequests).filter(
+    (l) =>
+      l.status === 'Approved' &&
+      l.cancellationStatus === 'Pending' &&
+      (!selfEmpUpper || String(l.employeeId || '').trim().toUpperCase() !== selfEmpUpper)
+  );
+
+  const handleConfirmCancelReview = async () => {
+    if (!cancelReviewModal || isSubmittingCancelReview) return;
+    if (isSelfApprovalRequest(cancelReviewModal.req.employeeId, user?.employeeId)) {
+      setCancelReviewError('Self-approval restricted: you cannot review your own leave cancellation.');
+      return;
+    }
+    const trimmed = cancelReviewRemarks.trim();
+    if (cancelReviewModal.decision === 'Rejected' && trimmed.length < 2) {
+      setCancelReviewError('Rejection remarks are required (minimum 2 non-whitespace characters).');
+      return;
+    }
+    if (trimmed.length > 400) {
+      setCancelReviewError('Remarks cannot exceed 400 characters.');
+      return;
+    }
+    setCancelReviewError(null);
+    setIsSubmittingCancelReview(true);
+    try {
+      await reviewLeaveCancellation(cancelReviewModal.req.id, cancelReviewModal.decision, trimmed || undefined);
+      await loadServerCancellations(null);
+      setActionBanner({
+        type: 'success',
+        message: `Leave cancellation request for ${cancelReviewModal.req.employeeName || cancelReviewModal.req.employeeId} was ${cancelReviewModal.decision.toLowerCase()}.`,
+      });
+      setCancelReviewModal(null);
+      setCancelReviewRemarks('');
+    } catch (err: any) {
+      setCancelReviewError(err?.message || 'Unable to process leave cancellation review.');
+    } finally {
+      setIsSubmittingCancelReview(false);
+    }
+  };
+
   const pendingRegCount = regularizationRequests.filter((r) => r.status === 'Pending').length;
   const pendingLeaveCount = leaveRequests.filter(
     (l) => l.status === 'Pending' && l.category !== 'Permission' && !l.leaveType.toLowerCase().includes('permission')
@@ -298,6 +402,11 @@ export const AdminApprovalsPage: React.FC = () => {
   ).length;
 
   const handleApproveRegularization = async (id: string) => {
+    const targetReg = regularizationRequests.find((r) => r.id === id);
+    if (targetReg && isSelfApprovalRequest(targetReg.employeeId, user?.employeeId)) {
+      setActionBanner({ type: 'error', message: 'Self-approval restricted: you cannot approve your own regularization.' });
+      return;
+    }
     setActionBanner(null);
     setProcessingRegId(id);
     try {
@@ -311,10 +420,35 @@ export const AdminApprovalsPage: React.FC = () => {
   };
 
   const handleOpenApproveModal = (req: LeaveRequest) => {
+    if (isSelfApprovalRequest(req.employeeId, user?.employeeId)) {
+      setActionBanner({ type: 'error', message: 'Self-approval restricted: you cannot approve your own leave request.' });
+      return;
+    }
     const isPermission = req.category === 'Permission' || req.leaveType.toLowerCase().includes('permission');
+    const empBalances = getEmployeeLeaveBalances(req.employeeId);
+    const empCompOffAvail = compOffCredits.filter(
+      (c) =>
+        c.employeeId.toLowerCase() === (req.employeeId || '').toLowerCase() &&
+        isCompOffCreditEligibleForLeave(c, req.fromDate, req.appliedDate || getIstDateString())
+    ).length;
+    const preview = resolveLeaveCategoryBalancePreview({
+      leaveType: req.leaveType,
+      category: req.category,
+      categoryCode: req.categoryCode,
+      isPaid: req.isPaid,
+      policyVersionId: req.policyVersionId,
+      leaveYearKey: req.leaveYearKey,
+      days: req.days,
+      status: req.status,
+      empBalances,
+      effectivePolicy: effectiveLeavePolicy,
+      compOffAvailableCount: empCompOffAvail,
+    });
     const defaultRemark = isPermission
       ? `Official Permission Approved by HR Administrator (${req.permissionTime || '2 Hours'}).`
-      : `Leave Application Approved by HR Administrator. Deducted ${req.days} Day(s) from ${req.leaveType} balance.`;
+      : !preview.isQuotaTracked
+        ? `Leave Application Approved by HR Administrator (${req.days} Day(s) — ${req.leaveType}, non-quota).`
+        : `Leave Application Approved by HR Administrator. Deducted ${req.days} Day(s) from ${req.leaveType} balance.`;
     setModalError(null);
     setApprovingLeave(req);
     setApprovalRemark(defaultRemark);
@@ -344,24 +478,26 @@ export const AdminApprovalsPage: React.FC = () => {
       setModalError('Rejection reason (minimum 3 characters) is required when rejecting weekly-off Comp Off.');
       return;
     }
+    if (rejectingItem.type !== 'comp_off' && trimmedRemark.length < 2) {
+      setModalError('Rejection remarks are required (minimum 2 non-whitespace characters).');
+      return;
+    }
+    if (trimmedRemark.length > 400) {
+      setModalError('Rejection remarks cannot exceed 400 characters.');
+      return;
+    }
 
-    const fallbackRemark =
-      rejectingItem.type === 'regularization'
-        ? 'Discrepancy with access logs. Rejected by HR Administrator.'
-        : rejectingItem.type === 'permission'
-          ? 'Permission request denied due to scheduling constraints. Rejected by Admin.'
-          : 'Leave request not approved. Rejected by HR Administrator.';
-
-    const finalRemarks = trimmedRemark || fallbackRemark;
     setModalError(null);
     setIsSubmittingAction(true);
     try {
       if (rejectingItem.type === 'comp_off' && rejectingItem.employeeId && rejectingItem.date) {
         await rejectSundayCompOff(rejectingItem.employeeId, rejectingItem.date, trimmedRemark);
+      } else if (rejectingItem.type === 'overtime') {
+        await reviewOvertime(rejectingItem.id, 'Rejected', trimmedRemark);
       } else if (rejectingItem.type === 'regularization') {
-        await rejectRegularization(rejectingItem.id, finalRemarks);
+        await rejectRegularization(rejectingItem.id, trimmedRemark);
       } else {
-        await rejectLeave(rejectingItem.id, finalRemarks);
+        await rejectLeave(rejectingItem.id, trimmedRemark);
       }
       setActionBanner({ type: 'success', message: `Request ${rejectingItem.id} rejected.` });
       setRejectingItem(null);
@@ -373,7 +509,9 @@ export const AdminApprovalsPage: React.FC = () => {
     }
   };
 
-  const availableCompOffCount = compOffCredits.filter((c) => c.status === 'Available').length;
+  const availableCompOffCount = compOffCredits.filter(
+    (c) => getCompOffDisplayState(c, currentMonthKey).isLeaveUsable
+  ).length;
 
   return (
     <div className="space-y-5 animate-fade-in pb-12">
@@ -477,6 +615,24 @@ export const AdminApprovalsPage: React.FC = () => {
               {availableCompOffCount}
             </span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('overtime')}
+            className={`min-h-[44px] px-4 py-2 rounded-[8px] text-xs font-semibold whitespace-nowrap shrink-0 transition-colors inline-flex items-center gap-2 ${
+              activeTab === 'overtime'
+                ? 'bg-[#0F2D52] text-white'
+                : 'bg-white border border-[#E2E8F0] text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
+            }`}
+          >
+            <Clock className="w-4 h-4" />
+            <span>Overtime Approvals</span>
+            {overtimeRequests.filter((o) => o.status === 'Pending').length > 0 && (
+              <span className="text-[10px] font-bold bg-[#B45309] text-white px-1.5 py-0.5 rounded-full tabular-nums">
+                {overtimeRequests.filter((o) => o.status === 'Pending').length}
+              </span>
+            )}
+          </button>
         </div>
 
         {/* Secondary Category and Status Filter */}
@@ -519,6 +675,197 @@ export const AdminApprovalsPage: React.FC = () => {
       {/* SECTION 1: Leave & Permission Requests Queue (Requirement 6) */}
       {activeTab === 'leaves_permissions' && (
         <div className="space-y-4">
+          {cancelQueueError && (
+            <div className="rounded-2xl px-4 py-3 text-xs font-semibold border bg-red-50 border-red-200 text-red-700 flex items-center justify-between gap-2">
+              <span>{cancelQueueError}</span>
+              <button
+                type="button"
+                onClick={() => void loadServerCancellations(null)}
+                className="text-xs font-bold underline shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+          {(pendingLeaveCancellations.length > 0 || cancelQueueLoading) && (
+            <div className="bg-white rounded-3xl p-5 sm:p-6 border border-amber-200 shadow-soft-xs space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E4EAF1]">
+                <div>
+                  <h4 className="font-extrabold text-sm sm:text-base text-[#172033]">
+                    Approved Leave Cancellation Requests ({pendingLeaveCancellations.length})
+                  </h4>
+                  <p className="text-xs text-[#667085] mt-0.5">
+                    Review employee-requested full, half-day, or partial reversals of approved leaves (includes &gt;62d history)
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={cancelQueueLoading}
+                    onClick={() => void loadServerCancellations(null)}
+                    className="px-3 py-1 rounded-xl border border-[#E4EAF1] text-xs font-bold text-[#123B66] hover:bg-[#F8FAFC] disabled:opacity-50"
+                  >
+                    {cancelQueueLoading ? 'Refreshing...' : 'Refresh'}
+                  </button>
+                  <span className="text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full">
+                    Action Required
+                  </span>
+                </div>
+              </div>
+              <div className="space-y-3">
+                {pendingLeaveCancellations.map((req) => {
+                  const cancelReq = req.cancellationRequest;
+                  const isSelfCancel = isSelfApprovalRequest(req.employeeId, user?.employeeId);
+                  return (
+                    <div
+                      key={`cancel_${req.id}`}
+                      className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-extrabold text-sm text-[#172033]">
+                            {req.employeeName || req.employeeId}
+                          </span>
+                          <span className="text-[11px] font-mono font-bold text-[#3D78C5] bg-[#EAF2FB] px-2 py-0.5 rounded-full">
+                            ID: {req.employeeId}
+                          </span>
+                          {req.department && (
+                            <span className="text-xs text-[#667085]">• {req.department}</span>
+                          )}
+                          <span className="text-xs font-bold text-[#123B66] bg-white border border-[#E4EAF1] px-2 py-0.5 rounded-full">
+                            {req.leaveType}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#334155]">
+                          Approved: <strong>{req.fromDate === req.toDate ? req.fromDate : `${req.fromDate} to ${req.toDate}`}</strong> ({req.days}d) •{' '}
+                          Requested Cancel: <strong>{cancelReq?.requestedDays ?? req.days}d</strong> ({cancelReq?.requestedDates?.join(', ') || req.fromDate}) [{cancelReq?.mode || 'full'}]
+                        </p>
+                        <p className="text-xs text-[#667085] italic">
+                          "{cancelReq?.reason || req.reason}"
+                        </p>
+                        {req.attachmentPath && (
+                          <button
+                            type="button"
+                            onClick={() => openLeaveAttachmentFile(req.attachmentPath!)}
+                            className="inline-flex items-center gap-1 text-[11px] text-[#3D78C5] font-bold hover:underline"
+                          >
+                            <FileText className="w-3.5 h-3.5" />
+                            <span>View Attachment ({req.attachmentName || 'Document'})</span>
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {isSelfCancel ? (
+                          <span className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                            Self-approval restricted
+                          </span>
+                        ) : (
+                          <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCancelReviewRemarks('');
+                            setCancelReviewError(null);
+                            setCancelReviewModal({ req, decision: 'Rejected' });
+                          }}
+                          className="px-3.5 py-2 rounded-xl text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200"
+                        >
+                          Reject
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCancelReviewRemarks('');
+                            setCancelReviewError(null);
+                            setCancelReviewModal({ req, decision: 'Approved' });
+                          }}
+                          className="px-4 py-2 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700"
+                        >
+                          Approve Reversal
+                        </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {cancelQueueHasMore && (
+                <div className="pt-2 flex justify-center">
+                  <button
+                    type="button"
+                    disabled={cancelQueueLoading}
+                    onClick={() => void loadServerCancellations(cancelQueueCursor)}
+                    className="px-4 py-1.5 rounded-xl border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-xs font-bold text-[#123B66] disabled:opacity-50"
+                  >
+                    {cancelQueueLoading ? 'Loading...' : 'Load More Cancellations'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {cancelReviewModal && (
+            <ModalPortal>
+            <div className="fixed inset-0 z-[60] bg-[#172033]/50 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-white rounded-3xl max-w-md w-full p-6 border border-[#E4EAF1] shadow-2xl space-y-4">
+                <h4 className="font-extrabold text-base text-[#172033]">
+                  {cancelReviewModal.decision === 'Approved' ? 'Approve Leave Reversal' : 'Reject Leave Cancellation'}
+                </h4>
+                <p className="text-xs text-[#667085]">
+                  {cancelReviewModal.req.employeeName || cancelReviewModal.req.employeeId} • {cancelReviewModal.req.leaveType} ({cancelReviewModal.req.cancellationRequest?.requestedDays ?? cancelReviewModal.req.days}d)
+                </p>
+                <div>
+                  <label className="block text-xs font-bold text-[#172033] mb-1">
+                    Remarks {cancelReviewModal.decision === 'Rejected' && <span className="text-red-500">*</span>}
+                  </label>
+                  <textarea
+                    rows={3}
+                    maxLength={400}
+                    value={cancelReviewRemarks}
+                    onChange={(e) => setCancelReviewRemarks(e.target.value)}
+                    placeholder={
+                      cancelReviewModal.decision === 'Rejected'
+                        ? 'Enter mandatory rejection reason (2–400 characters)...'
+                        : 'Optional approval remarks...'
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs text-[#172033]"
+                  />
+                  <div className="text-right text-[10px] font-mono text-[#64748B] mt-0.5">
+                    {cancelReviewRemarks.trim().length}/400
+                  </div>
+                </div>
+                {cancelReviewError && (
+                  <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-semibold">
+                    {cancelReviewError}
+                  </div>
+                )}
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={isSubmittingCancelReview}
+                    onClick={() => setCancelReviewModal(null)}
+                    className="px-4 py-2 rounded-xl text-xs font-bold text-[#667085] hover:bg-[#F8FAFC]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSubmittingCancelReview}
+                    onClick={handleConfirmCancelReview}
+                    className={`px-4 py-2 rounded-xl text-xs font-extrabold text-white disabled:opacity-50 ${
+                      cancelReviewModal.decision === 'Approved'
+                        ? 'bg-emerald-600 hover:bg-emerald-700'
+                        : 'bg-red-600 hover:bg-red-700'
+                    }`}
+                  >
+                    {isSubmittingCancelReview ? 'Processing...' : `Confirm ${cancelReviewModal.decision}`}
+                  </button>
+                </div>
+              </div>
+            </div>
+            </ModalPortal>
+          )}
           {filteredLeavesAndPermissions.length === 0 ? (
             <div className="bg-white rounded-3xl p-12 text-center border border-[#E4EAF1]">
               <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto mb-2" />
@@ -540,13 +887,11 @@ export const AdminApprovalsPage: React.FC = () => {
                   {/* Top Bar: Employee & Category Badges */}
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#E4EAF1]">
                     <div className="flex items-center gap-3.5">
-                      <img
-                        src={
-                          req.avatarUrl ||
-                          'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80'
-                        }
-                        alt={req.employeeName || 'Employee'}
-                        className="w-11 h-11 rounded-2xl object-cover border border-[#E4EAF1]"
+                      <UserAvatar
+                        name={req.employeeName || 'Staff Member'}
+                        src={req.avatarUrl}
+                        size="md"
+                        className="w-11 h-11 rounded-2xl border-[#E4EAF1]"
                       />
                       <div>
                         <div className="flex items-center gap-2">
@@ -591,7 +936,7 @@ export const AdminApprovalsPage: React.FC = () => {
                     </div>
 
                     {/* Status Badge & Approve / Reject Action Buttons */}
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
                       <span
                         className={`text-xs font-bold px-3 py-1 rounded-full ${req.status === 'Approved'
                           ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
@@ -603,8 +948,14 @@ export const AdminApprovalsPage: React.FC = () => {
                         {req.status}
                       </span>
 
-                      {req.status === 'Pending' && (
-                        <div className="flex items-center gap-2">
+                      {req.status === 'Pending' && isSelfApprovalRequest(req.employeeId, user?.employeeId) && (
+                        <span className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                          Self-approval restricted
+                        </span>
+                      )}
+
+                      {req.status === 'Pending' && !isSelfApprovalRequest(req.employeeId, user?.employeeId) && (
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             onClick={() => {
                               setModalError(null);
@@ -663,23 +1014,37 @@ export const AdminApprovalsPage: React.FC = () => {
                   {/* Employee Remaining Leave Balance Summary Strip (Requirement: Show employee remaining leave during approval) */}
                   {(() => {
                     const empBalances = getEmployeeLeaveBalances(req.employeeId);
-                    const catKey: 'casualLeave' | 'sickLeave' | 'earnedLeave' =
-                      req.leaveType === 'Sick Leave'
-                        ? 'sickLeave'
-                        : req.leaveType === 'Earned Leave'
-                          ? 'earnedLeave'
-                          : 'casualLeave';
-                    const activeCat = empBalances[catKey];
-                    const currentRemaining = isPermission
-                      ? empBalances.permissionsRemaining
-                      : activeCat.available;
-                    const deduction = isPermission ? 1 : req.days;
-                    const projectedRemaining = isPermission
-                      ? Math.max(0, empBalances.permissionsRemaining - 1)
-                      : Math.max(0, activeCat.available - req.days);
-                    const isSufficient = isPermission
-                      ? empBalances.permissionsRemaining >= 1
-                      : activeCat.available >= req.days;
+                    const reqCompOffAvail = compOffCredits.filter(
+                      (c) =>
+                        c.employeeId.toLowerCase() === (req.employeeId || '').toLowerCase() &&
+                        isCompOffCreditEligibleForLeave(c, req.fromDate, req.appliedDate || getIstDateString())
+                    ).length;
+                    const preview = resolveLeaveCategoryBalancePreview({
+                      leaveType: req.leaveType,
+                      category: req.category,
+                      categoryCode: req.categoryCode,
+                      isPaid: req.isPaid,
+                      policyVersionId: req.policyVersionId,
+                      leaveYearKey: req.leaveYearKey,
+                      days: req.days,
+                      status: req.status,
+                      empBalances,
+                      effectivePolicy: effectiveLeavePolicy,
+                      compOffAvailableCount: reqCompOffAvail,
+                    });
+                    if (!preview.isQuotaTracked) {
+                      return (
+                        <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center justify-between gap-2 text-xs">
+                          <span className="font-bold text-[#172033]">
+                            {preview.categoryName} ({preview.categoryCode})
+                          </span>
+                          <span className="text-[#667085]">Non-quota / LOP or special category (no CL/SL/EL deduction)</span>
+                        </div>
+                      );
+                    }
+                    const currentRemaining = preview.available;
+                    const projectedRemaining = preview.afterApproval;
+                    const isSufficient = preview.isSufficient;
 
                     return (
                       <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] space-y-3">
@@ -741,6 +1106,19 @@ export const AdminApprovalsPage: React.FC = () => {
                         </div>
 
                         {/* All Leave Types Breakdown Pills */}
+                        {(() => {
+                          const cl = empBalances?.casualLeave ?? empBalances?.categories?.CL;
+                          const clAvail = Number(cl?.available ?? 0);
+                          const clTotal = Number(cl?.total ?? 0);
+                          const sl = empBalances?.sickLeave ?? empBalances?.categories?.SL;
+                          const slAvail = Number(sl?.available ?? 0);
+                          const slTotal = Number(sl?.total ?? 0);
+                          const el = empBalances?.earnedLeave ?? empBalances?.categories?.EL;
+                          const elAvail = Number(el?.available ?? 0);
+                          const elTotal = Number(el?.total ?? 0);
+                          const permRem = Number(empBalances?.permissionsRemaining ?? 0);
+                          const permTot = Number(empBalances?.permissionsTotal ?? 0);
+                          return (
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-[#E4EAF1]">
                           {/* Casual Leave */}
                           <div
@@ -757,17 +1135,17 @@ export const AdminApprovalsPage: React.FC = () => {
                             </div>
                             <div className="mt-1 flex items-baseline gap-1">
                               <span className="text-sm font-extrabold text-[#172033] font-mono">
-                                {empBalances.casualLeave.available}
+                                {clAvail}
                               </span>
                               <span className="text-[10px] text-[#667085]">
-                                / {empBalances.casualLeave.total} Days left
+                                / {clTotal} Days left
                               </span>
                             </div>
                             <div className="w-full bg-slate-200 h-1 rounded-full mt-1.5 overflow-hidden">
                               <div
                                 className="bg-[#3D78C5] h-full rounded-full"
                                 style={{
-                                  width: `${(empBalances.casualLeave.available / empBalances.casualLeave.total) * 100}%`,
+                                  width: `${clTotal > 0 ? Math.min(100, Math.max(0, (clAvail / clTotal) * 100)) : 0}%`,
                                 }}
                               />
                             </div>
@@ -788,17 +1166,17 @@ export const AdminApprovalsPage: React.FC = () => {
                             </div>
                             <div className="mt-1 flex items-baseline gap-1">
                               <span className="text-sm font-extrabold text-[#172033] font-mono">
-                                {empBalances.sickLeave.available}
+                                {slAvail}
                               </span>
                               <span className="text-[10px] text-[#667085]">
-                                / {empBalances.sickLeave.total} Days left
+                                / {slTotal} Days left
                               </span>
                             </div>
                             <div className="w-full bg-slate-200 h-1 rounded-full mt-1.5 overflow-hidden">
                               <div
                                 className="bg-[#123B66] h-full rounded-full"
                                 style={{
-                                  width: `${(empBalances.sickLeave.available / empBalances.sickLeave.total) * 100}%`,
+                                  width: `${slTotal > 0 ? Math.min(100, Math.max(0, (slAvail / slTotal) * 100)) : 0}%`,
                                 }}
                               />
                             </div>
@@ -819,17 +1197,17 @@ export const AdminApprovalsPage: React.FC = () => {
                             </div>
                             <div className="mt-1 flex items-baseline gap-1">
                               <span className="text-sm font-extrabold text-[#172033] font-mono">
-                                {empBalances.earnedLeave.available}
+                                {elAvail}
                               </span>
                               <span className="text-[10px] text-[#667085]">
-                                / {empBalances.earnedLeave.total} Days left
+                                / {elTotal} Days left
                               </span>
                             </div>
                             <div className="w-full bg-slate-200 h-1 rounded-full mt-1.5 overflow-hidden">
                               <div
                                 className="bg-[#F5C542] h-full rounded-full"
                                 style={{
-                                  width: `${(empBalances.earnedLeave.available / empBalances.earnedLeave.total) * 100}%`,
+                                  width: `${elTotal > 0 ? Math.min(100, Math.max(0, (elAvail / elTotal) * 100)) : 0}%`,
                                 }}
                               />
                             </div>
@@ -860,12 +1238,14 @@ export const AdminApprovalsPage: React.FC = () => {
                               <div
                                 className="bg-amber-500 h-full rounded-full"
                                 style={{
-                                  width: `${(empBalances.permissionsRemaining / empBalances.permissionsTotal) * 100}%`,
+                                  width: `${permTot > 0 ? Math.min(100, Math.max(0, (permRem / permTot) * 100)) : 0}%`,
                                 }}
                               />
                             </div>
                           </div>
                         </div>
+                          );
+                        })()}
                       </div>
                     );
                   })()}
@@ -876,6 +1256,16 @@ export const AdminApprovalsPage: React.FC = () => {
                       {isPermission ? 'Reason for Permission:' : 'Reason for Leave:'}
                     </span>
                     <p className="text-[#667085] leading-relaxed">{req.reason}</p>
+                    {req.attachmentPath && (
+                      <button
+                        type="button"
+                        onClick={() => void openLeaveAttachmentFile(req.attachmentPath!)}
+                        className="mt-2 inline-flex items-center gap-1 text-[11px] font-bold text-[#3D78C5] hover:underline"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>View Attachment ({req.attachmentName || 'Document'})</span>
+                      </button>
+                    )}
                   </div>
 
                   {/* Audit Trail (Requirement 6 - Tracking Status & Remarks) */}
@@ -923,10 +1313,11 @@ export const AdminApprovalsPage: React.FC = () => {
               >
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#E4EAF1]">
                   <div className="flex items-center gap-3.5">
-                    <img
+                    <UserAvatar
+                      name={item.employeeName}
                       src={item.avatarUrl}
-                      alt={item.employeeName}
-                      className="w-11 h-11 rounded-2xl object-cover border border-[#E4EAF1]"
+                      size="md"
+                      className="w-11 h-11 rounded-2xl border-[#E4EAF1]"
                     />
                     <div>
                       <div className="flex items-center gap-2">
@@ -956,7 +1347,13 @@ export const AdminApprovalsPage: React.FC = () => {
                       {item.status}
                     </span>
 
-                    {item.status === 'Pending' && (
+                    {item.status === 'Pending' && isSelfApprovalRequest(item.employeeId, user?.employeeId) && (
+                      <span className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                        Self-approval restricted
+                      </span>
+                    )}
+
+                    {item.status === 'Pending' && !isSelfApprovalRequest(item.employeeId, user?.employeeId) && (
                       <div className="flex items-center gap-2">
                         <button
                           onClick={() => {
@@ -1029,6 +1426,127 @@ export const AdminApprovalsPage: React.FC = () => {
       )}
 
       {/* SECTION 3: Comp Off Credits, Weekly-Off Attendance & Month-End Cash Payouts (D1) */}
+      {activeTab === 'overtime' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-white rounded-2xl p-4 border border-[#E4EAF1]">
+            <div className="text-xs font-bold text-[#172033]">
+              Overtime Requests ({overtimeRequests.filter((o) => otStatusFilter === 'All' || o.status === otStatusFilter).length})
+            </div>
+            <div className="flex items-center gap-1.5">
+              {(['Pending', 'Approved', 'Rejected', 'All'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setOtStatusFilter(st)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                    otStatusFilter === st
+                      ? 'bg-[#0F2D52] text-white'
+                      : 'bg-[#F8FAFC] text-[#475569] border border-[#E2E8F0]'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {overtimeRequests
+            .filter((o) => otStatusFilter === 'All' || o.status === otStatusFilter)
+            .map((ot) => {
+              const isSelfRequest = isSelfApprovalRequest(ot.employeeId, user?.employeeId);
+              return (
+              <div
+                key={ot.id}
+                className="bg-white rounded-2xl p-5 border border-[#E4EAF1] shadow-soft-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-sm text-[#172033]">{ot.employeeName}</span>
+                    <span className="text-xs text-[#667085]">({ot.employeeId})</span>
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-[#EFF6FF] text-[#1D4ED8]">
+                      {ot.calculatedOvertimeMinutes}m OT
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                        ot.status === 'Approved'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : ot.status === 'Rejected'
+                            ? 'bg-red-50 text-red-700'
+                            : 'bg-amber-50 text-amber-700'
+                      }`}
+                    >
+                      {ot.status}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#475569]">
+                    Date: <span className="font-semibold">{ot.date}</span>
+                    {ot.shiftId ? ` · Shift: ${ot.shiftId}` : ''} · Net Worked: {Math.floor((ot.netWorkedMinutes || 0) / 60)}h {(ot.netWorkedMinutes || 0) % 60}m
+                  </p>
+                  <p className="text-xs text-[#667085]">Reason: {ot.reason}</p>
+                  {ot.status === 'Rejected' && ot.remarks && (
+                    <p className="text-xs text-red-700">Remarks: {ot.remarks}</p>
+                  )}
+                </div>
+
+                {ot.status === 'Pending' && isSelfRequest && (
+                  <span className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold shrink-0">
+                    Self-approval restricted
+                  </span>
+                )}
+
+                {ot.status === 'Pending' && !isSelfRequest && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={otBusyId === ot.id}
+                      onClick={async () => {
+                        if (otBusyId) return;
+                        setOtBusyId(ot.id);
+                        setActionBanner(null);
+                        try {
+                          await reviewOvertime(ot.id, 'Approved');
+                          setActionBanner({ type: 'success', message: `Approved ${ot.calculatedOvertimeMinutes}m overtime for ${ot.employeeName}.` });
+                        } catch (err: any) {
+                          setActionBanner({ type: 'error', message: err?.message || 'Unable to approve overtime.' });
+                        } finally {
+                          setOtBusyId(null);
+                        }
+                      }}
+                      className="px-3.5 py-2 rounded-lg bg-[#047857] hover:bg-[#065F46] text-white text-xs font-semibold disabled:opacity-60"
+                    >
+                      {otBusyId === ot.id ? 'Processing...' : 'Approve'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={otBusyId === ot.id}
+                      onClick={() => {
+                        setModalError(null);
+                        setRejectRemark('');
+                        setRejectingItem({
+                          id: ot.id,
+                          type: 'overtime',
+                          name: ot.employeeName,
+                          employeeId: ot.employeeId,
+                          date: ot.date,
+                        });
+                      }}
+                      className="px-3.5 py-2 rounded-lg bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-semibold disabled:opacity-60"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                )}
+              </div>
+              );
+            })}
+          {overtimeRequests.filter((o) => otStatusFilter === 'All' || o.status === otStatusFilter).length === 0 && (
+            <div className="bg-white rounded-2xl p-8 border border-[#E4EAF1] text-center text-xs text-[#667085]">
+              No overtime requests match the selected status.
+            </div>
+          )}
+        </div>
+      )}
+
       {activeTab === 'comp_off' && (
         <div className="space-y-6">
           <div className="bg-white rounded-3xl p-6 border border-[#E4EAF1] shadow-soft-xs space-y-4">
@@ -1040,7 +1558,7 @@ export const AdminApprovalsPage: React.FC = () => {
                 attendanceCalendarPolicy?.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS
               );
               const holidaySet = new Set<string>(
-                (attendanceCalendarPolicy?.holidays ?? DEFAULT_COMPANY_HOLIDAYS).map((h) => h.date)
+                (attendanceCalendarPolicy?.holidays ?? []).map((h) => h.date)
               );
               const todayIst = getIstDateString();
               const empById = new Map(employees.map((e) => [e.employeeId.toLowerCase(), e]));
@@ -1103,6 +1621,10 @@ export const AdminApprovalsPage: React.FC = () => {
                         ) : decision ? (
                           <span className="px-3 py-1 rounded-full font-bold text-[11px] bg-emerald-50 text-emerald-700 border border-emerald-200">
                             {decision.status === 'Available' ? 'Credit Awarded' : `Credit (${decision.status})`}
+                          </span>
+                        ) : isSelfApprovalRequest(rec.employeeId, user?.employeeId) ? (
+                          <span className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                            Self-approval restricted
                           </span>
                         ) : (
                           <div className="flex items-center gap-2">
@@ -1532,7 +2054,11 @@ export const AdminApprovalsPage: React.FC = () => {
                     : `All Months (${scopedCompOffCredits.length} record(s))`}
                 </span>
                 <span className="text-[11px] text-[#64748B] font-mono">
-                  Earned: {scopedLedgerSummary.earned} • Available: {scopedLedgerSummary.available} • Used: {scopedLedgerSummary.used} • Paid Out: {scopedLedgerSummary.paidOut} • Expired: {scopedLedgerSummary.expired}
+                  Earned: {scopedLedgerSummary.earned} • Available: {scopedLedgerSummary.available}
+                  {scopedLedgerSummary.pendingPayout > 0
+                    ? ` • Pending Payout: ${scopedLedgerSummary.pendingPayout}`
+                    : ''}
+                  {' '}• Used: {scopedLedgerSummary.used} • Paid Out: {scopedLedgerSummary.paidOut} • Expired: {scopedLedgerSummary.expired}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1609,21 +2135,28 @@ export const AdminApprovalsPage: React.FC = () => {
                           </span>
                         </div>
                         <div className="flex flex-col items-end gap-1 shrink-0">
-                          <span
-                            className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
-                              c.status === 'Available'
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                : c.status === 'Used'
-                                ? 'bg-blue-50 text-[#123B66] border-blue-200'
-                                : c.status === 'Paid'
-                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                                : c.status === 'Expired'
-                                ? 'bg-slate-100 text-slate-700 border-slate-300'
-                                : 'bg-red-50 text-red-700 border-red-200'
-                            }`}
-                          >
-                            {c.status === 'Paid' ? 'Paid Out' : c.status}
-                          </span>
+                          {(() => {
+                            const displayState = getCompOffDisplayState(c, currentMonthKey);
+                            return (
+                              <span
+                                className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                                  displayState.label === 'Available'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : displayState.label === 'Pending Payout'
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : displayState.label === 'Used'
+                                    ? 'bg-blue-50 text-[#123B66] border-blue-200'
+                                    : displayState.label === 'Paid Out'
+                                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                    : displayState.label === 'Expired'
+                                    ? 'bg-slate-100 text-slate-700 border-slate-300'
+                                    : 'bg-red-50 text-red-700 border-red-200'
+                                }`}
+                              >
+                                {displayState.label}
+                              </span>
+                            );
+                          })()}
                           {isLegacy && (
                             <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[9px] font-bold">
                               Legacy Policy
@@ -1684,7 +2217,8 @@ export const AdminApprovalsPage: React.FC = () => {
           </div>
 
           {payoutConfirmState && (
-            <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+            <ModalPortal>
+            <div className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
               <div className="bg-white rounded-3xl p-6 max-w-lg w-full border border-[#E4EAF1] shadow-soft-2xl space-y-4">
                 <div className="flex items-start justify-between gap-3">
                   <div>
@@ -1817,6 +2351,7 @@ export const AdminApprovalsPage: React.FC = () => {
                 </div>
               </div>
             </div>
+            </ModalPortal>
           )}
         </div>
       )}
@@ -1831,30 +2366,33 @@ export const AdminApprovalsPage: React.FC = () => {
         const empCompOffAvail = compOffCredits.filter(
           (c) =>
             c.employeeId.toLowerCase() === (approvingLeave.employeeId || '').toLowerCase() &&
-            c.status === 'Available'
+            isCompOffCreditEligibleForLeave(
+              c,
+              approvingLeave.fromDate,
+              approvingLeave.appliedDate || getIstDateString()
+            )
         ).length;
-        const catKey: 'casualLeave' | 'sickLeave' | 'earnedLeave' =
-          approvingLeave.leaveType === 'Sick Leave'
-            ? 'sickLeave'
-            : approvingLeave.leaveType === 'Earned Leave'
-              ? 'earnedLeave'
-              : 'casualLeave';
-        const activeCat = empBalances[catKey];
-        const currentRemaining = isPermission
-          ? empBalances.permissionsRemaining
-          : isCompOff
-          ? empCompOffAvail
-          : activeCat.available;
+        const preview = resolveLeaveCategoryBalancePreview({
+          leaveType: approvingLeave.leaveType,
+          category: approvingLeave.category,
+          categoryCode: approvingLeave.categoryCode,
+          isPaid: approvingLeave.isPaid,
+          policyVersionId: approvingLeave.policyVersionId,
+          leaveYearKey: approvingLeave.leaveYearKey,
+          days: approvingLeave.days,
+          status: approvingLeave.status,
+          empBalances,
+          effectivePolicy: effectiveLeavePolicy,
+          compOffAvailableCount: empCompOffAvail,
+        });
+        const currentRemaining = preview.available;
         const deduction = isPermission ? 1 : approvingLeave.days;
-        const projectedRemaining = isPermission
-          ? Math.max(0, empBalances.permissionsRemaining - 1)
-          : Math.max(0, currentRemaining - approvingLeave.days);
-        const isSufficient = isPermission
-          ? empBalances.permissionsRemaining >= 1
-          : currentRemaining >= approvingLeave.days;
+        const projectedRemaining = preview.afterApproval;
+        const isSufficient = preview.isSufficient;
 
         return (
-          <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in">
+          <ModalPortal>
+          <div className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in">
             <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-lg w-full border border-[#E4EAF1] shadow-soft-2xl relative my-6">
               <button
                 onClick={() => setApprovingLeave(null)}
@@ -1879,13 +2417,11 @@ export const AdminApprovalsPage: React.FC = () => {
 
               {/* Employee Header Strip */}
               <div className="mt-4 p-3.5 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex items-center gap-3">
-                <img
-                  src={
-                    approvingLeave.avatarUrl ||
-                    'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80'
-                  }
-                  alt={approvingLeave.employeeName}
-                  className="w-11 h-11 rounded-2xl object-cover border border-[#E4EAF1]"
+                <UserAvatar
+                  name={approvingLeave.employeeName}
+                  src={approvingLeave.avatarUrl}
+                  size="md"
+                  className="w-11 h-11 rounded-2xl border-[#E4EAF1]"
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
@@ -1940,39 +2476,52 @@ export const AdminApprovalsPage: React.FC = () => {
                 </div>
 
                 {/* 3-Column Calculation: Before -> Deduction -> After */}
-                <div className="grid grid-cols-3 gap-2 text-center">
-                  <div className="bg-white p-2.5 rounded-xl border border-[#E4EAF1] shadow-soft-xs">
-                    <span className="text-[10px] font-bold text-[#667085] uppercase block">Current Balance</span>
-                    <span className="text-base sm:text-lg font-black text-[#172033] font-mono block mt-0.5">
-                      {isPermission ? currentRemaining : `${currentRemaining}d`}
-                    </span>
-                    <span className="text-[10px] text-[#667085]">
-                      {isPermission ? 'Slots left' : 'Remaining'}
-                    </span>
-                  </div>
+                {preview.isQuotaTracked ? (
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="bg-white p-2.5 rounded-xl border border-[#E4EAF1] shadow-soft-xs">
+                      <span className="text-[10px] font-bold text-[#667085] uppercase block">
+                        {preview.wasReservedOnSubmit ? 'Available (Excl. Reserved)' : 'Current Balance'}
+                      </span>
+                      <span className="text-base sm:text-lg font-black text-[#172033] font-mono block mt-0.5">
+                        {isPermission ? currentRemaining : `${currentRemaining}d`}
+                      </span>
+                      <span className="text-[10px] text-[#667085]">
+                        {isPermission ? 'Slots left' : 'Remaining'}
+                      </span>
+                    </div>
 
-                  <div className="bg-white p-2.5 rounded-xl border border-red-200 shadow-soft-xs">
-                    <span className="text-[10px] font-bold text-red-600 uppercase block">This Request</span>
-                    <span className="text-base sm:text-lg font-black text-red-600 font-mono block mt-0.5">
-                      -{deduction}{isPermission ? ' slot' : 'd'}
-                    </span>
-                    <span className="text-[10px] text-red-500">Deduction</span>
-                  </div>
+                    <div className="bg-white p-2.5 rounded-xl border border-red-200 shadow-soft-xs">
+                      <span className="text-[10px] font-bold text-red-600 uppercase block">
+                        {preview.wasReservedOnSubmit ? 'Already Reserved' : 'This Request'}
+                      </span>
+                      <span className="text-base sm:text-lg font-black text-red-600 font-mono block mt-0.5">
+                        -{deduction}{isPermission ? ' slot' : 'd'}
+                      </span>
+                      <span className="text-[10px] text-red-500">
+                        {preview.wasReservedOnSubmit ? 'Reserved on submit' : 'Deduction'}
+                      </span>
+                    </div>
 
-                  <div className="bg-white p-2.5 rounded-xl border border-emerald-300 shadow-soft-xs ring-2 ring-emerald-500/20">
-                    <span className="text-[10px] font-bold text-emerald-700 uppercase block">Remaining After</span>
-                    <span className="text-base sm:text-lg font-black text-emerald-700 font-mono block mt-0.5">
-                      {isPermission ? projectedRemaining : `${projectedRemaining}d`}
-                    </span>
-                    <span className="text-[10px] text-emerald-600 font-medium">New Balance</span>
+                    <div className="bg-white p-2.5 rounded-xl border border-emerald-300 shadow-soft-xs ring-2 ring-emerald-500/20">
+                      <span className="text-[10px] font-bold text-emerald-700 uppercase block">Remaining After</span>
+                      <span className="text-base sm:text-lg font-black text-emerald-700 font-mono block mt-0.5">
+                        {isPermission ? projectedRemaining : `${projectedRemaining}d`}
+                      </span>
+                      <span className="text-[10px] text-emerald-600 font-medium">New Balance</span>
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="p-3 rounded-xl bg-white border border-[#E4EAF1] text-xs text-[#475569]">
+                    <span className="font-bold text-[#172033]">{preview.categoryName} ({preview.categoryCode})</span>
+                    {' — '}Non-quota / LOP or special category (no CL/SL/EL balance deduction).
+                  </div>
+                )}
 
                 {/* Other category balances snapshot */}
                 <div className="pt-2 border-t border-[#BFDBFE]/60 text-[11px] text-[#475569] flex flex-wrap items-center justify-between gap-1">
                   <span>Other Balances:</span>
                   <span className="font-semibold text-[#123B66]">
-                    Casual: {empBalances.casualLeave.available}d • Sick: {empBalances.sickLeave.available}d • Earned: {empBalances.earnedLeave.available}d
+                    Casual: {Number(empBalances?.casualLeave?.available ?? empBalances?.categories?.CL?.available ?? 0)}d • Sick: {Number(empBalances?.sickLeave?.available ?? empBalances?.categories?.SL?.available ?? 0)}d • Earned: {Number(empBalances?.earnedLeave?.available ?? empBalances?.categories?.EL?.available ?? 0)}d
                   </span>
                 </div>
               </div>
@@ -2027,12 +2576,14 @@ export const AdminApprovalsPage: React.FC = () => {
               </div>
             </div>
           </div>
+          </ModalPortal>
         );
       })()}
 
       {/* Reject Remarks Modal with Custom Reason */}
       {rejectingItem && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-md w-full border border-[#E4EAF1] shadow-soft-xl relative">
             <button
               onClick={() => setRejectingItem(null)}
@@ -2045,27 +2596,33 @@ export const AdminApprovalsPage: React.FC = () => {
               Reject{' '}
               {rejectingItem.type === 'comp_off'
                 ? 'Weekly-Off Comp Off Claim'
-                : rejectingItem.type === 'permission'
-                  ? 'Permission'
-                  : rejectingItem.type === 'leave'
-                    ? 'Leave Application'
-                    : 'Attendance Regularization'}
+                : rejectingItem.type === 'overtime'
+                  ? 'Overtime Request'
+                  : rejectingItem.type === 'permission'
+                    ? 'Permission'
+                    : rejectingItem.type === 'leave'
+                      ? 'Leave Application'
+                      : 'Attendance Regularization'}
             </h4>
             <p className="text-xs text-[#667085] mt-1">
-              Provide an official administrator remark or justification for this rejection to {rejectingItem.name || 'the employee'}.
+              Provide an official administrator remark or justification for this rejection to {rejectingItem.name || 'the employee'} (2–400 characters).
             </p>
 
             <div className="mt-4">
               <label className="text-xs font-bold text-[#172033] block mb-1">
-                Admin Rejection Remarks
+                Admin Rejection Remarks <span className="text-red-500">*</span>
               </label>
               <textarea
                 rows={3}
-                placeholder="e.g. Incompatible with project shift schedule / insufficient notice provided..."
+                maxLength={400}
+                placeholder="Enter mandatory rejection reason (2–400 characters)..."
                 value={rejectRemark}
                 onChange={(e) => setRejectRemark(e.target.value)}
                 className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs text-[#172033] focus:outline-none focus:border-red-500"
               />
+              <div className="text-right text-[10px] font-mono text-[#64748B] mt-0.5">
+                {rejectRemark.trim().length}/400
+              </div>
             </div>
 
             {modalError && (
@@ -2098,6 +2655,7 @@ export const AdminApprovalsPage: React.FC = () => {
             </div>
           </div>
         </div>
+        </ModalPortal>
       )}
     </div>
   );

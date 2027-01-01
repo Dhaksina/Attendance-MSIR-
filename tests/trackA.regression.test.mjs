@@ -21,7 +21,7 @@ const adminEmpHandler = unwrapDefault(adminEmpModule);
 const punchHandler = unwrapDefault(punchModule);
 const loginHandler = unwrapDefault(loginModule);
 
-const { resolveAdminProjectId, isEmulatorMode } = firebaseAdminLib;
+const { resolveAdminProjectId, isEmulatorMode, sha256 } = firebaseAdminLib;
 const { resolveManagerReference } = adminEmpModule;
 const { validatePunchPolicyAndLocation } = punchModule;
 const { verifyGeofence, isValidGpsCoordinates } = geofenceLib;
@@ -111,14 +111,36 @@ test('Track A Unit: GPS coordinate validation, geofence & Client On-Site bypass 
   assert.equal(verifyGeofence(0, 0).isValid, false);
   assert.equal(verifyGeofence(12.9516, 80.141).isWithin, true);
 
+  const tenantGeofencePolicy = {
+    geofencePolicy: {
+      officeLatitude: 12.9516,
+      officeLongitude: 80.141,
+      geofenceRadiusMeters: 200,
+      maxGpsAccuracyMeters: 200,
+      allowRestrictedFieldWork: false,
+    },
+  };
+
   // Restricted employee cannot bypass geofence using Client On-Site or Field Work
   assert.throws(
     () =>
       validatePunchPolicyAndLocation({
         location: { latitude: 12.9815, longitude: 79.9723, locationType: 'Client On-Site', accuracy: 20 },
         empData: { geofenceEnabled: true, fieldWorkAuthorized: false },
+        policyVersion: tenantGeofencePolicy,
       }),
     (err) => err?.statusCode === 403 && /not authorized|Unauthorized/i.test(err.message)
+  );
+
+  // Office punch outside configured tenant geofence is rejected with 403
+  assert.throws(
+    () =>
+      validatePunchPolicyAndLocation({
+        location: { latitude: 12.9815, longitude: 79.9723, locationType: 'Office', accuracy: 20 },
+        empData: { geofenceEnabled: true },
+        policyVersion: tenantGeofencePolicy,
+      }),
+    (err) => err?.statusCode === 403 && /outside/i.test(err.message)
   );
 
   assert.throws(
@@ -126,6 +148,7 @@ test('Track A Unit: GPS coordinate validation, geofence & Client On-Site bypass 
       validatePunchPolicyAndLocation({
         location: { latitude: 12.9516, longitude: 80.141, locationType: 'Work From Home', accuracy: 20 },
         empData: { geofenceEnabled: true },
+        policyVersion: tenantGeofencePolicy,
       }),
     (err) => err?.statusCode === 403
   );
@@ -142,6 +165,7 @@ test('Track A Unit: GPS coordinate validation, geofence & Client On-Site bypass 
           accuracy: 15,
         },
         empData: { geofenceEnabled: false },
+        policyVersion: tenantGeofencePolicy,
       }),
     (err) => err?.statusCode === 400
   );
@@ -157,6 +181,7 @@ test('Track A Unit: GPS coordinate validation, geofence & Client On-Site bypass 
           accuracy: 15,
         },
         empData: { geofenceEnabled: true },
+        policyVersion: tenantGeofencePolicy,
       }),
     (err) => err?.statusCode === 400
   );
@@ -167,6 +192,7 @@ test('Track A Unit: GPS coordinate validation, geofence & Client On-Site bypass 
       validatePunchPolicyAndLocation({
         location: { latitude: 12.9516, longitude: 80.141, locationType: 'Office', accuracy: 9500 },
         empData: { geofenceEnabled: true },
+        policyVersion: tenantGeofencePolicy,
       }),
     (err) => err?.statusCode === 400
   );
@@ -181,6 +207,7 @@ test('Track A Unit: GPS coordinate validation, geofence & Client On-Site bypass 
       accuracy: 18,
     },
     empData: { geofenceEnabled: true, fieldWorkAuthorized: true },
+    policyVersion: tenantGeofencePolicy,
   });
   assert.equal(fieldOk.isWithin, false);
   assert.equal(fieldOk.isFieldAuthorized, true);
@@ -261,8 +288,9 @@ test('Track A Unit: UI callers handle async rejections, relieving workflow & non
 });
 
 test('Track A Integration (Emulator): CSV Bulk Import Manager Resolution, Relieving Date & Server Punch Policy', async (t) => {
-  const PROJECT_ID = process.env.FIREBASE_PROJECT_ID || process.env.GCLOUD_PROJECT || 'demo-aten-test';
+  const PROJECT_ID = process.env.GCLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || 'demo-aten-test';
   process.env.FIREBASE_PROJECT_ID = PROJECT_ID;
+  process.env.GCLOUD_PROJECT = PROJECT_ID;
 
   const fsHostPort = (process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080').split(':');
   const testEnv = await initializeTestEnvironment({
@@ -280,11 +308,58 @@ test('Track A Integration (Emulator): CSV Bulk Import Manager Resolution, Reliev
   const adminDb = getAdminDb();
   const adminAuth = getAdminAuth();
 
-  // Scope cleanup strictly to TRACKA tenant so concurrent suites never race
+  // Scope cleanup strictly to TRACKA tenant so concurrent/shared suites never race
   const COMPANY_ID = 'TRACKA';
+  const trackaTestIds = ['ADMIN', 'EMP_FIELD', 'M_MEERA', 'EMP_RESTRICTED', 'EMP_BAD_MGR'];
+  const trackaTestIps = ['10.1.0.1', '10.1.0.2', '10.1.0.3'];
+
   await testEnv.withSecurityRulesDisabled(async () => {
+    const authUidsToDelete = new Set();
+
+    const existingAuthMaps = await adminDb
+      .collection('sys_auth_directory')
+      .where('companyId', '==', COMPANY_ID)
+      .get();
+    for (const d of existingAuthMaps.docs) {
+      const uid = d.data()?.authUid;
+      if (typeof uid === 'string' && uid) authUidsToDelete.add(uid);
+      await d.ref.delete();
+    }
+    for (const empId of trackaTestIds) {
+      const mapRef = adminDb.doc(`sys_auth_directory/${COMPANY_ID}__${empId}`);
+      const mapSnap = await mapRef.get();
+      if (mapSnap.exists) {
+        const uid = mapSnap.data()?.authUid;
+        if (typeof uid === 'string' && uid) authUidsToDelete.add(uid);
+        await mapRef.delete();
+      }
+    }
+
     const existingEmps = await adminDb.collection(`companies/${COMPANY_ID}/employees`).get();
-    for (const d of existingEmps.docs) await d.ref.delete();
+    for (const d of existingEmps.docs) {
+      const uid = d.data()?.authUid;
+      if (typeof uid === 'string' && uid) authUidsToDelete.add(uid);
+      await d.ref.delete();
+    }
+
+    const existingAttendance = await adminDb.collection(`companies/${COMPANY_ID}/attendance`).get();
+    for (const d of existingAttendance.docs) await d.ref.delete();
+
+    const existingLeaveBalances = await adminDb.collection(`companies/${COMPANY_ID}/leave_balances`).get();
+    for (const d of existingLeaveBalances.docs) await d.ref.delete();
+
+    for (const ip of trackaTestIps) {
+      await adminDb.doc(`sys_rate_limits/ip_${sha256(ip)}`).delete();
+    }
+    for (const empId of trackaTestIds) {
+      await adminDb.doc(`sys_rate_limits/acct_${sha256(`${COMPANY_ID}__${empId}`)}`).delete();
+    }
+
+    for (const uid of authUidsToDelete) {
+      try {
+        await adminAuth.deleteUser(uid);
+      } catch {}
+    }
   });
 
   const adminEmail = 'u.tracka.admin@auth.atenhr.invalid';
@@ -318,6 +393,7 @@ test('Track A Integration (Emulator): CSV Bulk Import Manager Resolution, Reliev
     officeLongitude: 80.141,
     geofenceRadiusMeters: 2000,
     maxGpsAccuracyMeters: 2000,
+    allowRestrictedFieldWork: false,
   });
   await adminDb.doc(`sys_auth_directory/${COMPANY_ID}__ADMIN`).set({
     companyId: COMPANY_ID,
@@ -358,6 +434,7 @@ test('Track A Integration (Emulator): CSV Bulk Import Manager Resolution, Reliev
             role: 'employee',
             managerEmployeeId: 'Meera Nair', // Manager name resolved from manager created in same batch!
             geofenceEnabled: false,
+            fieldWorkAuthorized: true,
             initialPassword: 'FieldPass#1',
           },
           {
@@ -373,6 +450,7 @@ test('Track A Integration (Emulator): CSV Bulk Import Manager Resolution, Reliev
             fullName: 'Lab Restricted Staff',
             role: 'employee',
             managerEmployeeId: 'M_MEERA',
+            joiningDate: '2026-01-01',
             geofenceEnabled: true,
             initialPassword: 'LabPass#1',
           },
@@ -447,6 +525,7 @@ test('Track A Integration (Emulator): CSV Bulk Import Manager Resolution, Reliev
     assert.equal(presetSourceAttempt.statusCode, 400);
 
     // Authorized field user checks in at client site with live GPS -> 200
+    await adminDb.doc(`companies/${COMPANY_ID}/employees/EMP_FIELD`).update({ fieldWorkAuthorized: true });
     const validFieldPunch = await callApi(punchHandler, {
       token: fieldToken,
       body: {

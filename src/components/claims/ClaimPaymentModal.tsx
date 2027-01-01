@@ -1,4 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
+import { ModalPortal } from '../ui';
 import { X, CreditCard, AlertTriangle } from 'lucide-react';
 import { useClaims } from '../../context/ClaimsContext';
 import { MonthlyClaim } from '../../types/claims';
@@ -76,7 +77,8 @@ export const ClaimPaymentModal: React.FC<ClaimPaymentModalProps> = ({ claim: ini
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto animate-fade-in">
+    <ModalPortal>
+    <div className="fixed inset-0 z-[60] bg-black/55 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto animate-fade-in">
       <div className="bg-white rounded-3xl max-w-xl w-full border border-[#E4EAF1] shadow-soft-2xl overflow-hidden text-xs">
         <div className="p-5 sm:p-6 border-b border-[#E4EAF1] bg-[#F8FAFC] flex items-center justify-between gap-3">
           <div>
@@ -237,5 +239,6 @@ export const ClaimPaymentModal: React.FC<ClaimPaymentModalProps> = ({ claim: ini
         </form>
       </div>
     </div>
+    </ModalPortal>
   );
 };

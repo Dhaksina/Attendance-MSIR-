@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   Users,
   CheckCircle2,
@@ -27,8 +27,10 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { PageHeader, StatCard, StateBanner, UserAvatar } from '../components/ui';
+import { ModalPortal, PageHeader, StatCard, StateBanner, UserAvatar } from '../components/ui';
 import { useAttendance } from '../context/AttendanceContext';
+import { openLeaveAttachmentFile } from '../services/leaveStorageService';
+import { fetchLeaveQueuesApi } from '../services/authApi';
 import { useClaims } from '../context/ClaimsContext';
 import { PageId, LeaveRequest, RegularizationRequest, EmployeeDirectoryItem } from '../types';
 import {
@@ -40,7 +42,6 @@ import { EmployeeLocationModal } from '../components/attendance/EmployeeLocation
 import { EmployeeMonthlyCalendarView } from '../components/attendance/EmployeeMonthlyCalendarView';
 import { AttendanceCard } from '../components/attendance/AttendanceCard';
 import { computeEmployeeMonthCalendar } from '../utils/employeeCalendarData';
-import { DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
 import {
   DEFAULT_WEEKLY_OFF_DAYS,
   formatIstDisplayDate,
@@ -53,10 +54,14 @@ import {
 } from '../utils/dateUtils';
 import {
   getCompOffCreditPaidPaise,
+  getCompOffDisplayState,
   getPendingSundayAttendanceApprovals,
+  isCompOffCreditEligibleForLeave,
   SundayAttendanceCandidate,
 } from '../utils/compOffHelpers';
+import { resolveLeaveCategoryBalancePreview } from '../utils/leavePolicyEngine';
 import { formatPaiseAsINR } from '../utils/moneyEngine';
+import { isSelfApprovalRequest } from '../utils/selfApproval';
 
 const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 function getDayLabelFromIso(iso?: string): string {
@@ -77,11 +82,15 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
     attendanceHistory,
     leaveRequests,
     regularizationRequests,
+    overtimeRequests,
+    reviewOvertime,
     attendanceCalendarPolicy,
+    effectiveLeavePolicy,
     getEmployeeTodayStatus,
     compOffCredits,
     approveLeave,
     rejectLeave,
+    reviewLeaveCancellation,
     approveRegularization,
     rejectRegularization,
     awardSundayCompOff,
@@ -93,6 +102,8 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   // Active Manager ID (immutable)
   const currentManagerId = user?.employeeId || '';
   const currentManagerName = user?.name || 'Manager';
+  const [mgrOtBusyId, setMgrOtBusyId] = useState<string | null>(null);
+  const [mgrOtNotice, setMgrOtNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const companyTz = attendanceCalendarPolicy?.timezone || IST_TIMEZONE;
   const todayDisplayDate = formatIstDisplayDate(getCompanyDateString(companyTz));
 
@@ -126,13 +137,50 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   // Approval action confirmation modal state
   const [actionModal, setActionModal] = useState<{
     action: 'approve' | 'reject';
-    type: 'leave' | 'regularization' | 'sunday';
+    type: 'leave' | 'regularization' | 'sunday' | 'leave_cancellation' | 'overtime';
     item: any;
   } | null>(null);
   const [actionRemarks, setActionRemarks] = useState('');
   const [actionModalError, setActionModalError] = useState<string | null>(null);
   const [isSubmittingAction, setIsSubmittingAction] = useState(false);
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
+
+  // Server-side >62d pending leave cancellation queue (Stage 2/3)
+  const [serverCancellations, setServerCancellations] = useState<LeaveRequest[]>([]);
+  const [serverCancellationsLoaded, setServerCancellationsLoaded] = useState(false);
+  const [cancelQueueLoading, setCancelQueueLoading] = useState(false);
+  const [cancelQueueHasMore, setCancelQueueHasMore] = useState(false);
+  const [cancelQueueCursor, setCancelQueueCursor] = useState<string | null>(null);
+  const [cancelQueueError, setCancelQueueError] = useState<string | null>(null);
+
+  const loadServerCancellations = useCallback(async (cursor?: string | null) => {
+    setCancelQueueLoading(true);
+    setCancelQueueError(null);
+    try {
+      const res = await fetchLeaveQueuesApi({
+        view: 'pending_cancellations',
+        limit: 25,
+        ...(cursor ? { cursor } : {}),
+      });
+      const incoming = Array.isArray(res.items) ? res.items : [];
+      setServerCancellations((prev) => {
+        if (!cursor) return incoming;
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...incoming.filter((x) => !seen.has(x.id))];
+      });
+      setCancelQueueHasMore(Boolean(res.hasMore));
+      setCancelQueueCursor(res.nextCursor || null);
+      setServerCancellationsLoaded(true);
+    } catch (err: any) {
+      setCancelQueueError(err?.message || 'Unable to load pending leave cancellations.');
+    } finally {
+      setCancelQueueLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadServerCancellations(null);
+  }, [loadServerCancellations]);
 
   // 1. Filter employees strictly assigned to this manager (by immutable managerEmployeeId)
   const assignedEmployees = useMemo(() => {
@@ -161,7 +209,8 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
         regularizationRequests,
         currentDate,
         attendanceCalendarPolicy,
-        compOffCredits
+        compOffCredits,
+        effectiveLeavePolicy
       );
       map[emp.employeeId] = {
         presentDays: res.presentDays,
@@ -172,7 +221,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
       };
     });
     return map;
-  }, [assignedEmployees, attendanceHistory, leaveRequests, regularizationRequests, currentDate, attendanceCalendarPolicy, compOffCredits]);
+  }, [assignedEmployees, attendanceHistory, leaveRequests, regularizationRequests, currentDate, attendanceCalendarPolicy, compOffCredits, effectiveLeavePolicy]);
 
   const filteredAssignedEmployees = useMemo(() => {
     const q = teamSearchQuery.trim().toLowerCase();
@@ -189,6 +238,30 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   const assignedEmployeeIds = useMemo(() => {
     return new Set(assignedEmployees.map((e) => e.employeeId.toLowerCase()));
   }, [assignedEmployees]);
+
+  const pendingTeamOvertime = useMemo(
+    () =>
+      overtimeRequests.filter(
+        (o) =>
+          o.status === 'Pending' &&
+          o.employeeId !== currentManagerId &&
+          assignedEmployeeIds.has(o.employeeId.toLowerCase())
+      ),
+    [overtimeRequests, currentManagerId, assignedEmployeeIds]
+  );
+
+  const teamOvertimeHistory = useMemo(
+    () =>
+      overtimeRequests
+        .filter(
+          (o) =>
+            (o.status === 'Approved' || o.status === 'Rejected') &&
+            o.employeeId !== currentManagerId &&
+            assignedEmployeeIds.has(o.employeeId.toLowerCase())
+        )
+        .sort((a, b) => String(b.reviewedAt || b.date || '').localeCompare(String(a.reviewedAt || a.date || ''))),
+    [overtimeRequests, currentManagerId, assignedEmployeeIds]
+  );
 
   // 2. Filter requests strictly from assigned employees (Requirement 2 & 5)
   const assignedLeaveRequests = useMemo(() => {
@@ -222,6 +295,15 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   const pendingLeaves = assignedLeaveRequests.filter(
     (l) => l.status === 'Pending' && l.category !== 'Permission' && !l.leaveType.toLowerCase().includes('permission')
   );
+  const pendingLeaveCancellations = useMemo(() => {
+    const source = serverCancellationsLoaded ? serverCancellations : assignedLeaveRequests;
+    return source.filter(
+      (l) =>
+        l.status === 'Approved' &&
+        l.cancellationStatus === 'Pending' &&
+        l.employeeId?.toLowerCase() !== currentManagerId.toLowerCase()
+    );
+  }, [serverCancellationsLoaded, serverCancellations, assignedLeaveRequests, currentManagerId]);
   const pendingPermissions = assignedLeaveRequests.filter(
     (l) => l.status === 'Pending' && (l.category === 'Permission' || l.leaveType.toLowerCase().includes('permission'))
   );
@@ -247,7 +329,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
       allowedEmployeeIds: assignedEmployeeIds,
       excludeEmployeeId: currentManagerId,
       weeklyOffDays: attendanceCalendarPolicy?.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS,
-      holidays: attendanceCalendarPolicy?.holidays ?? DEFAULT_COMPANY_HOLIDAYS,
+      holidays: attendanceCalendarPolicy?.holidays ?? [],
       employeeById: employeeMetaById,
     });
   }, [
@@ -310,8 +392,15 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
         assignedEmployeeIds.has(c.employeeId.toLowerCase())
     ).length;
   }, [claimsEnabled, claims, assignedEmployeeIds]);
+  const pendingLeaveCancellationsCount = pendingLeaveCancellations.length;
+  const pendingTeamOvertimeCount = pendingTeamOvertime.length;
   const totalPendingActionCount =
-    pendingLeavesCount + pendingPermissionsCount + pendingRegularizationsCount + pendingSundaysCount;
+    pendingLeavesCount +
+    pendingPermissionsCount +
+    pendingRegularizationsCount +
+    pendingSundaysCount +
+    pendingLeaveCancellationsCount +
+    pendingTeamOvertimeCount;
   const totalPendingWithClaims = totalPendingActionCount + pendingClaimsCount;
 
   // Smart default: if pending approvals exist and no explicit initialTab was requested, open Approvals first
@@ -326,16 +415,20 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
   const pendingBreakdownText = useMemo(() => {
     const parts: string[] = [];
     if (pendingLeavesCount > 0) parts.push(`${pendingLeavesCount} Leave`);
+    if (pendingLeaveCancellationsCount > 0) parts.push(`${pendingLeaveCancellationsCount} Cancel`);
     if (pendingPermissionsCount > 0) parts.push(`${pendingPermissionsCount} Perm`);
     if (pendingRegularizationsCount > 0) parts.push(`${pendingRegularizationsCount} Reg`);
     if (pendingSundaysCount > 0) parts.push(`${pendingSundaysCount} Comp-Off`);
+    if (pendingTeamOvertimeCount > 0) parts.push(`${pendingTeamOvertimeCount} OT`);
     if (claimsEnabled && pendingClaimsCount > 0) parts.push(`${pendingClaimsCount} Claims`);
     return parts.length > 0 ? parts.join(' · ') : 'All caught up';
   }, [
     pendingLeavesCount,
+    pendingLeaveCancellationsCount,
     pendingPermissionsCount,
     pendingRegularizationsCount,
     pendingSundaysCount,
+    pendingTeamOvertimeCount,
     claimsEnabled,
     pendingClaimsCount,
   ]);
@@ -357,7 +450,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
       durationDays?: number;
       reason: string;
       submissionDate: string;
-      status: 'Pending' | 'Approved' | 'Rejected';
+      status: 'Pending' | 'Approved' | 'Rejected' | 'Reversed';
       reviewedBy?: string;
       reviewedAt?: string;
       adminRemarks?: string;
@@ -443,6 +536,10 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
 
   // Open confirmation modal for Approve / Reject (Requirement 3)
   const handleOpenActionModal = (action: 'approve' | 'reject', item: any) => {
+    if (isSelfApprovalRequest(item?.employeeId, user?.employeeId)) {
+      setActionModalError('Self-approval restricted: you cannot approve or reject your own request.');
+      return;
+    }
     // Access validation: check self approval and department authorization
     const authCheck = validateManagerApprovalPermission(
       { employeeId: item.employeeId, employeeName: item.employeeName },
@@ -456,6 +553,31 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
     }
 
     const isSunday = item.sourceType === 'sunday';
+    const leavePreview =
+      item.sourceType === 'leave' && item.raw
+        ? (() => {
+            const raw = item.raw as LeaveRequest;
+            const empBalances = getEmployeeLeaveBalances(raw.employeeId);
+            const empCompOffAvail = compOffCredits.filter(
+              (c) =>
+                c.employeeId.toLowerCase() === (raw.employeeId || '').toLowerCase() &&
+                isCompOffCreditEligibleForLeave(c, raw.fromDate, raw.appliedDate || getIstDateString())
+            ).length;
+            return resolveLeaveCategoryBalancePreview({
+              leaveType: raw.leaveType,
+              category: raw.category,
+              categoryCode: raw.categoryCode,
+              isPaid: raw.isPaid,
+              policyVersionId: raw.policyVersionId,
+              leaveYearKey: raw.leaveYearKey,
+              days: raw.days,
+              status: raw.status,
+              empBalances,
+              effectivePolicy: effectiveLeavePolicy,
+              compOffAvailableCount: empCompOffAvail,
+            });
+          })()
+        : null;
     const defaultRemark =
       action === 'approve'
         ? isSunday
@@ -463,7 +585,9 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
           : item.isPermission
           ? `Approved by Reporting Manager ${currentManagerName} (${item.permissionTime || 'Permission'}).`
           : item.sourceType === 'leave'
-          ? `Leave Approved by Reporting Manager ${currentManagerName}. Deducted from employee quota.`
+          ? leavePreview && !leavePreview.isQuotaTracked
+            ? `Leave Approved by Reporting Manager ${currentManagerName} (${leavePreview.categoryName}, non-quota).`
+            : `Leave Approved by Reporting Manager ${currentManagerName}. Deducted from employee quota.`
           : `Attendance regularized to Present by Reporting Manager ${currentManagerName}.`
         : isSunday
         ? ''
@@ -503,18 +627,28 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
     const reviewerTitle = `${currentManagerName} (Reporting Manager)`;
     const trimmedRemarks = actionRemarks.trim();
 
-    if (type === 'sunday' && action === 'reject' && trimmedRemarks.length < 3) {
-      setActionModalError('Rejection reason is required (minimum 3 characters).');
+    if (action === 'reject' && trimmedRemarks.length < 2) {
+      setActionModalError('Rejection remarks are required (minimum 2 non-whitespace characters).');
+      return;
+    }
+    if (trimmedRemarks.length > 400) {
+      setActionModalError('Rejection remarks cannot exceed 400 characters.');
       return;
     }
 
     const finalRemarks =
-      trimmedRemarks || `${action === 'approve' ? 'Approved' : 'Rejected'} by Reporting Manager`;
+      trimmedRemarks || 'Approved by Reporting Manager';
 
     setActionModalError(null);
     setIsSubmittingAction(true);
     try {
-      if (type === 'sunday') {
+      if (type === 'overtime') {
+        await reviewOvertime(item.id, action === 'approve' ? 'Approved' : 'Rejected', trimmedRemarks || undefined);
+        setMgrOtNotice({
+          type: 'success',
+          text: `${action === 'approve' ? 'Approved' : 'Rejected'} overtime for ${item.employeeName}.`,
+        });
+      } else if (type === 'sunday') {
         if (action === 'approve') {
           await awardSundayCompOff(item.employeeId, item.date);
           setFeedbackBanner(
@@ -526,6 +660,16 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
             `Rejected ${getDayLabelFromIso(item.date)} attendance Comp Off request for ${item.employeeName} (${item.date}).`
           );
         }
+      } else if (type === 'leave_cancellation') {
+        await reviewLeaveCancellation(
+          item.id,
+          action === 'approve' ? 'Approved' : 'Rejected',
+          trimmedRemarks || undefined
+        );
+        await loadServerCancellations(null);
+        setFeedbackBanner(
+          `${item.employeeName}'s leave cancellation request was ${action === 'approve' ? 'approved' : 'rejected'}.`
+        );
       } else if (type === 'leave') {
         if (action === 'approve') {
           await approveLeave(item.id, finalRemarks, reviewerTitle);
@@ -919,6 +1063,305 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
       {/* VIEW B: TEAM REQUESTS & APPROVALS (Requirement 2 & 3) */}
       {activeTab === 'approvals' && (
         <div className="space-y-4">
+          {mgrOtNotice && (
+            <div
+              className={`rounded-xl px-3 py-2 text-xs font-medium border flex items-center justify-between gap-2 ${
+                mgrOtNotice.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                  : 'bg-red-50 border-red-200 text-red-700'
+              }`}
+            >
+              <span>{mgrOtNotice.text}</span>
+              <button
+                type="button"
+                onClick={() => setMgrOtNotice(null)}
+                className="text-xs font-bold underline shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+          {cancelQueueError && (
+            <div className="rounded-xl px-3 py-2 text-xs font-medium border bg-red-50 border-red-200 text-red-700 flex items-center justify-between gap-2">
+              <span>{cancelQueueError}</span>
+              <button
+                type="button"
+                onClick={() => void loadServerCancellations(null)}
+                className="text-xs font-bold underline shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+          {(pendingLeaveCancellations.length > 0 || cancelQueueLoading) && (
+            <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#E4EAF1] shadow-soft-xs space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="font-extrabold text-[#172033] text-sm sm:text-base">
+                  Approved Leave Cancellation Requests ({pendingLeaveCancellations.length})
+                </h4>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={cancelQueueLoading}
+                    onClick={() => void loadServerCancellations(null)}
+                    className="px-2.5 py-1 rounded-lg border border-[#E4EAF1] text-[11px] font-bold text-[#123B66] hover:bg-[#F8FAFC] disabled:opacity-50"
+                  >
+                    {cancelQueueLoading ? 'Refreshing...' : 'Refresh'}
+                  </button>
+                  <span className="text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
+                    Assigned Team
+                  </span>
+                </div>
+              </div>
+              <div className="space-y-3">
+                {pendingLeaveCancellations.map((req) => {
+                  const cancelReq = req.cancellationRequest;
+                  const isSelfCancel = isSelfApprovalRequest(req.employeeId, user?.employeeId);
+                  return (
+                    <div
+                      key={req.id}
+                      className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-sm text-[#172033]">
+                            {req.employeeName || req.employeeId}
+                          </span>
+                          <span className="text-xs font-mono text-[#667085]">({req.employeeId})</span>
+                          <span className="text-xs font-bold text-[#123B66] bg-[#EAF2FB] px-2 py-0.5 rounded-full">
+                            {req.leaveType}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#475467]">
+                          Cancel <strong>{cancelReq?.requestedDays ?? req.days}d</strong> ({cancelReq?.requestedDates?.join(', ') || req.fromDate}) • Mode: {cancelReq?.mode || 'full'}
+                        </p>
+                        <p className="text-xs text-[#667085] italic">
+                          "{cancelReq?.reason || req.reason}"
+                        </p>
+                        {req.attachmentPath && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await openLeaveAttachmentFile(req.attachmentPath!);
+                              } catch (err: any) {
+                                setMgrOtNotice({
+                                  type: 'error',
+                                  text: err?.message || 'Unable to open leave attachment.',
+                                });
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 text-[11px] font-bold text-[#3D78C5] hover:underline max-w-full truncate"
+                          >
+                            <Eye className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">View Attachment ({req.attachmentName || 'Document'})</span>
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {isSelfCancel ? (
+                          <span className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                            Self-approval restricted
+                          </span>
+                        ) : (
+                          <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActionRemarks('');
+                            setActionModalError(null);
+                            setActionModal({
+                              action: 'reject',
+                              type: 'leave_cancellation',
+                              item: {
+                                id: req.id,
+                                employeeId: req.employeeId,
+                                employeeName: req.employeeName || req.employeeId,
+                                requestTypeLabel: `${req.leaveType} Cancellation`,
+                                requestDatePeriod: cancelReq?.requestedDates?.join(', ') || req.fromDate,
+                                submissionDate: cancelReq?.requestedAt?.slice(0, 10) || req.appliedDate,
+                                reason: cancelReq?.reason || req.reason,
+                              },
+                            });
+                          }}
+                          className="px-3 py-1.5 rounded-xl text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200"
+                        >
+                          Reject
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActionRemarks('');
+                            setActionModalError(null);
+                            setActionModal({
+                              action: 'approve',
+                              type: 'leave_cancellation',
+                              item: {
+                                id: req.id,
+                                employeeId: req.employeeId,
+                                employeeName: req.employeeName || req.employeeId,
+                                requestTypeLabel: `${req.leaveType} Cancellation`,
+                                requestDatePeriod: cancelReq?.requestedDates?.join(', ') || req.fromDate,
+                                submissionDate: cancelReq?.requestedAt?.slice(0, 10) || req.appliedDate,
+                                reason: cancelReq?.reason || req.reason,
+                              },
+                            });
+                          }}
+                          className="px-4 py-1.5 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700"
+                        >
+                          Approve
+                        </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {cancelQueueHasMore && (
+                <div className="pt-2 flex justify-center">
+                  <button
+                    type="button"
+                    disabled={cancelQueueLoading}
+                    onClick={() => void loadServerCancellations(cancelQueueCursor)}
+                    className="px-4 py-1.5 rounded-xl border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-xs font-bold text-[#123B66] disabled:opacity-50"
+                  >
+                    {cancelQueueLoading ? 'Loading...' : 'Load More Cancellations'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {pendingTeamOvertime.length > 0 && (
+            <div className="bg-white rounded-3xl p-5 border border-[#E4EAF1] shadow-soft-xs space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold text-[#172033]">
+                  Pending Team Overtime Approvals ({pendingTeamOvertime.length})
+                </h3>
+              </div>
+              <div className="space-y-2.5">
+                {pendingTeamOvertime.map((ot) => {
+                  const isSelfOt = isSelfApprovalRequest(ot.employeeId, user?.employeeId);
+                  return (
+                  <div
+                    key={ot.id}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-[#E4EAF1] bg-[#F8FAFC] p-3.5"
+                  >
+                    <div className="space-y-0.5 text-xs">
+                      <div className="font-bold text-[#172033]">
+                        {ot.employeeName} ({ot.employeeId}) ·{' '}
+                        <span className="text-[#1D4ED8]">{ot.calculatedOvertimeMinutes}m OT</span>
+                      </div>
+                      <div className="text-[#475569]">
+                        Date: {ot.date}
+                        {ot.shiftId ? ` · Shift: ${ot.shiftId}` : ''} · Reason: {ot.reason}
+                      </div>
+                    </div>
+                    {isSelfOt ? (
+                      <span className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold shrink-0">
+                        Self-approval restricted
+                      </span>
+                    ) : (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={mgrOtBusyId === ot.id}
+                        onClick={async () => {
+                          if (mgrOtBusyId) return;
+                          setMgrOtBusyId(ot.id);
+                          setMgrOtNotice(null);
+                          try {
+                            await reviewOvertime(ot.id, 'Approved');
+                            setMgrOtNotice({
+                              type: 'success',
+                              text: `Approved ${ot.calculatedOvertimeMinutes}m overtime for ${ot.employeeName}.`,
+                            });
+                          } catch (err: any) {
+                            setMgrOtNotice({
+                              type: 'error',
+                              text: err?.message || 'Unable to approve overtime.',
+                            });
+                          } finally {
+                            setMgrOtBusyId(null);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#047857] text-white text-xs font-semibold hover:bg-[#065F46] disabled:opacity-60"
+                      >
+                        {mgrOtBusyId === ot.id ? 'Processing...' : 'Approve'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={mgrOtBusyId === ot.id}
+                        onClick={() => {
+                          setActionRemarks('');
+                          setActionModalError(null);
+                          setActionModal({
+                            action: 'reject',
+                            type: 'overtime',
+                            item: {
+                              id: ot.id,
+                              employeeId: ot.employeeId,
+                              employeeName: ot.employeeName,
+                              requestTypeLabel: `Overtime (${ot.calculatedOvertimeMinutes}m)`,
+                              requestDatePeriod: ot.date,
+                              submissionDate: ot.createdAt?.slice(0, 10) || ot.date,
+                              reason: ot.reason || 'Overtime request',
+                            },
+                          });
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#B91C1C] text-white text-xs font-semibold hover:bg-[#991B1B] disabled:opacity-60"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                    )}
+                  </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {teamOvertimeHistory.length > 0 && (
+            <div className="bg-white rounded-3xl p-5 border border-[#E4EAF1] shadow-soft-xs space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold text-[#172033]">
+                  Team Overtime Decision History ({teamOvertimeHistory.length})
+                </h3>
+              </div>
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                {teamOvertimeHistory.map((ot) => (
+                  <div
+                    key={ot.id}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-2xl border border-[#E4EAF1] bg-[#F8FAFC] p-3 text-xs"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2 font-bold text-[#172033]">
+                        <span>{ot.employeeName} ({ot.employeeId})</span>
+                        <span className="text-[#1D4ED8]">{ot.calculatedOvertimeMinutes}m OT</span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            ot.status === 'Approved'
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : 'bg-red-50 text-red-700 border border-red-200'
+                          }`}
+                        >
+                          {ot.status}
+                        </span>
+                      </div>
+                      <div className="text-[#475569]">
+                        Date: {ot.date}
+                        {ot.shiftId ? ` · Shift: ${ot.shiftId}` : ''} · Reason: {ot.reason}
+                        {ot.status === 'Rejected' && ot.remarks ? ` · Remarks: ${ot.remarks}` : ''}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Filter Bar */}
           <div className="bg-white rounded-3xl p-4 sm:p-5 border border-[#E4EAF1] shadow-soft-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
             {/* Search */}
@@ -1020,6 +1463,11 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                         </div>
                       </div>
 
+                      {isSelfApprovalRequest(cand.employeeId, user?.employeeId) ? (
+                        <span className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold shrink-0">
+                          Self-approval restricted
+                        </span>
+                      ) : (
                       <div className="flex items-center gap-2 shrink-0">
                         <button
                           type="button"
@@ -1038,6 +1486,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                           <span>Approve &amp; Award 1 Credit</span>
                         </button>
                       </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1061,29 +1510,45 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                           <span className="text-[11px] font-mono text-[#667085] block">
                             {c.dayName || getDayLabelFromIso(c.earnedDate)} {c.earnedDate} • Ledger: {c.id}
                           </span>
-                          <span className="text-[11px] text-[#667085] block truncate">
-                            {c.status === 'Rejected'
-                              ? `Rejected by ${c.rejectedBy || c.approvedBy}: ${c.rejectionReason || '-'}`
-                              : c.status === 'Used'
-                              ? `Used in Leave (${c.usedLeaveRequestId || c.usedDate || '-'})`
-                              : c.status === 'Paid'
-                              ? `Encashed ${c.payoutMonthKey || ''} (${formatPaiseAsINR(getCompOffCreditPaidPaise(c))})`
-                              : `Approved by ${c.approvedBy} • 1 Credit Available`}
-                          </span>
+                          {(() => {
+                            const displayState = getCompOffDisplayState(c);
+                            return (
+                              <>
+                                <span className="text-[11px] text-[#667085] block truncate">
+                                  {c.status === 'Rejected'
+                                    ? `Rejected by ${c.rejectedBy || c.approvedBy}: ${c.rejectionReason || '-'}`
+                                    : c.status === 'Used'
+                                    ? `Used in Leave (${c.usedLeaveRequestId || c.usedDate || '-'})`
+                                    : c.status === 'Paid'
+                                    ? `Encashed ${c.payoutMonthKey || ''} (${formatPaiseAsINR(getCompOffCreditPaidPaise(c))})`
+                                    : displayState.isPendingPayout
+                                    ? `Approved by ${c.approvedBy} • Leave window closed (Pending Payout)`
+                                    : `Approved by ${c.approvedBy} • 1 Credit Available`}
+                                </span>
+                              </>
+                            );
+                          })()}
                         </div>
-                        <span
-                          className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${
-                            c.status === 'Available'
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              : c.status === 'Used'
-                              ? 'bg-slate-100 text-slate-700 border-slate-200'
-                              : c.status === 'Rejected'
-                              ? 'bg-red-50 text-red-700 border-red-200'
-                              : 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                          }`}
-                        >
-                          {c.status}
-                        </span>
+                        {(() => {
+                          const displayState = getCompOffDisplayState(c);
+                          return (
+                            <span
+                              className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${
+                                displayState.label === 'Available'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : displayState.label === 'Pending Payout'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                  : displayState.label === 'Used'
+                                  ? 'bg-slate-100 text-slate-700 border-slate-200'
+                                  : displayState.label === 'Rejected'
+                                  ? 'bg-red-50 text-red-700 border-red-200'
+                                  : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                              }`}
+                            >
+                              {displayState.label}
+                            </span>
+                          );
+                        })()}
                       </div>
                     ))}
                   </div>
@@ -1108,7 +1573,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
               {filteredUnifiedRequests.map((item) => {
                 const empBalances = getEmployeeLeaveBalances(item.employeeId);
                 const isSelfRequest =
-                  item.employeeId.toLowerCase() === user?.employeeId?.toLowerCase() ||
+                  isSelfApprovalRequest(item.employeeId, user?.employeeId) ||
                   item.employeeName.toLowerCase().trim() === currentManagerName.toLowerCase().trim();
 
                 return (
@@ -1169,7 +1634,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                       </div>
 
                       {/* Status & Actions */}
-                      <div className="flex items-center gap-2.5">
+                      <div className="flex flex-wrap items-center gap-2.5">
                         <span
                           className={`text-xs font-bold px-3 py-1 rounded-full ${
                             item.status === 'Approved'
@@ -1191,7 +1656,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                         </button>
 
                         {item.status === 'Pending' && !isSelfRequest && (
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <button
                               onClick={() => handleOpenActionModal('reject', item)}
                               className="px-3 py-1.5 rounded-xl text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors"
@@ -1209,8 +1674,8 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                         )}
 
                         {item.status === 'Pending' && isSelfRequest && (
-                          <span className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-xl">
-                            Self Request (Pending HR Admin)
+                          <span className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                            Self-approval restricted
                           </span>
                         )}
                       </div>
@@ -1246,23 +1711,94 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
                       </div>
                     </div>
 
-                    {/* Employee Remaining Leave Quota preview (if leave) */}
-                    {item.sourceType === 'leave' && !item.isPermission && (
-                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[#667085] flex items-center gap-1.5">
-                          <Sparkles className="w-3.5 h-3.5 text-[#3D78C5]" />
-                          Employee Quota Balance:
-                        </span>
-                        <span className="font-bold text-[#172033] font-mono">
-                          Casual: {empBalances.casualLeave.available}d left • Sick: {empBalances.sickLeave.available}d left • Earned: {empBalances.earnedLeave.available}d left
-                        </span>
-                      </div>
-                    )}
+                    {/* Employee Remaining Leave Quota preview (if leave/permission) */}
+                    {item.sourceType === 'leave' && item.raw && (() => {
+                      const raw = item.raw as LeaveRequest;
+                      const empCompOffAvail = compOffCredits.filter(
+                        (c) =>
+                          c.employeeId.toLowerCase() === (raw.employeeId || '').toLowerCase() &&
+                          isCompOffCreditEligibleForLeave(c, raw.fromDate, raw.appliedDate || getIstDateString())
+                      ).length;
+                      const preview = resolveLeaveCategoryBalancePreview({
+                        leaveType: raw.leaveType,
+                        category: raw.category,
+                        categoryCode: raw.categoryCode,
+                        isPaid: raw.isPaid,
+                        policyVersionId: raw.policyVersionId,
+                        leaveYearKey: raw.leaveYearKey,
+                        days: raw.days,
+                        status: raw.status,
+                        empBalances,
+                        effectivePolicy: effectiveLeavePolicy,
+                        compOffAvailableCount: empCompOffAvail,
+                      });
+                      if (!preview.isQuotaTracked) {
+                        return (
+                          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-bold text-[#172033]">
+                              {preview.categoryName} ({preview.categoryCode})
+                            </span>
+                            <span className="text-[#667085]">Non-quota / LOP or special category (no CL/SL/EL deduction)</span>
+                          </div>
+                        );
+                      }
+                      const unit = item.isPermission ? 'Slots' : 'd';
+                      const otherCatsSummary =
+                        empBalances.categories && Object.keys(empBalances.categories).length > 0
+                          ? Object.values(empBalances.categories)
+                              .map((c) => `${c.categoryName || c.categoryCode}: ${c.available}d`)
+                              .join(' • ')
+                          : '';
+                      return (
+                        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[#667085] flex items-center gap-1.5">
+                              <Sparkles className="w-3.5 h-3.5 text-[#3D78C5]" />
+                              {preview.categoryName} ({preview.categoryCode}):
+                            </span>
+                            <div className="flex flex-wrap items-center gap-2 font-mono font-bold text-[#172033]">
+                              <span>
+                                Available: {preview.available}{unit}
+                                {preview.wasReservedOnSubmit ? ' (excl. reserved)' : ''}
+                              </span>
+                              <ArrowRight className="w-3 h-3 text-[#667085]" />
+                              <span className={preview.isSufficient ? 'text-emerald-700' : 'text-red-600'}>
+                                After: {preview.afterApproval}{unit}
+                              </span>
+                              <span
+                                className={`text-[10px] font-sans font-bold px-2 py-0.5 rounded-full border ${
+                                  preview.isSufficient
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : 'bg-red-50 text-red-700 border-red-200'
+                                }`}
+                              >
+                                {preview.isSufficient ? 'Sufficient' : 'Quota Exceeded'}
+                              </span>
+                            </div>
+                          </div>
+                          {otherCatsSummary && (
+                            <div className="text-[11px] text-[#64748B] font-mono">
+                              All Quotas: {otherCatsSummary}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* Reason */}
                     <div className="p-3.5 rounded-2xl bg-white border border-[#E4EAF1] text-xs">
                       <span className="font-bold text-[#172033] block mb-0.5">Reason Provided by Employee:</span>
                       <p className="text-[#667085] leading-relaxed italic">"{item.reason}"</p>
+                      {item.sourceType === 'leave' && item.raw?.attachmentPath && (
+                        <button
+                          type="button"
+                          onClick={() => void openLeaveAttachmentFile(item.raw.attachmentPath)}
+                          className="mt-2 inline-flex items-center gap-1 text-[11px] font-bold text-[#3D78C5] hover:underline"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>View Attachment ({item.raw.attachmentName || 'Document'})</span>
+                        </button>
+                      )}
                     </div>
 
                     {/* Audit Trail (Manager Identity, Decision, and Timestamp) */}
@@ -1507,7 +2043,8 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
 
       {/* CONFIRMATION ACTION MODAL (Requirement 3: Confirm before completing, allow remarks, audit identity) */}
       {actionModal && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in">
           <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-lg w-full border border-[#E4EAF1] shadow-soft-2xl relative my-6">
             <button
               onClick={() => setActionModal(null)}
@@ -1566,6 +2103,65 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
               <p className="text-[#172033] italic">"{actionModal.item.reason}"</p>
             </div>
 
+            {actionModal.item.sourceType === 'leave' && actionModal.item.raw && (() => {
+              const raw = actionModal.item.raw as LeaveRequest;
+              const empBalances = getEmployeeLeaveBalances(raw.employeeId);
+              const empCompOffAvail = compOffCredits.filter(
+                (c) =>
+                  c.employeeId.toLowerCase() === (raw.employeeId || '').toLowerCase() &&
+                  isCompOffCreditEligibleForLeave(c, raw.fromDate, raw.appliedDate || getIstDateString())
+              ).length;
+              const preview = resolveLeaveCategoryBalancePreview({
+                leaveType: raw.leaveType,
+                category: raw.category,
+                categoryCode: raw.categoryCode,
+                isPaid: raw.isPaid,
+                policyVersionId: raw.policyVersionId,
+                leaveYearKey: raw.leaveYearKey,
+                days: raw.days,
+                status: raw.status,
+                empBalances,
+                effectivePolicy: effectiveLeavePolicy,
+                compOffAvailableCount: empCompOffAvail,
+              });
+              const unit = actionModal.item.isPermission ? ' slot(s)' : 'd';
+              return (
+                <div className="mt-3 p-3 rounded-xl bg-[#F8FAFC] border border-[#E4EAF1] text-xs space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[#123B66] uppercase tracking-wider text-[10px]">
+                      Quota Preview ({preview.categoryName})
+                    </span>
+                    {preview.isQuotaTracked ? (
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                          preview.isSufficient
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-red-50 text-red-700 border-red-200'
+                        }`}
+                      >
+                        {preview.isSufficient ? 'Sufficient Quota' : 'Insufficient Quota'}
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full border bg-slate-100 text-slate-700 border-slate-200">
+                        Non-Quota / LOP
+                      </span>
+                    )}
+                  </div>
+                  {preview.isQuotaTracked && (
+                    <div className="flex items-center justify-between font-mono text-[11px] text-[#334155]">
+                      <span>
+                        Available: <strong>{preview.available}{unit}</strong>
+                        {preview.wasReservedOnSubmit ? ' (excl. reserved)' : ''}
+                      </span>
+                      <span>
+                        After Approval: <strong>{preview.afterApproval}{unit}</strong>
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* Manager Remarks Input (Requirement 3) */}
             <div className="mt-4">
               <label className="text-xs font-bold text-[#172033] block mb-1">
@@ -1573,18 +2169,24 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
               </label>
               <textarea
                 rows={3}
+                maxLength={400}
                 value={actionRemarks}
                 onChange={(e) => setActionRemarks(e.target.value)}
                 placeholder={
-                  actionModal.type === 'sunday' && actionModal.action === 'reject'
-                    ? 'Enter mandatory rejection reason (minimum 3 characters)...'
+                  actionModal.action === 'reject'
+                    ? 'Enter mandatory rejection reason (2–400 characters)...'
                     : 'Enter remarks for the audit trail and employee notification...'
                 }
                 className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs text-[#172033] focus:outline-none focus:border-[#3D78C5] font-medium"
               />
-              <p className="text-[10px] text-[#667085] mt-1">
-                Your name ({currentManagerName}), decision, and timestamp will be recorded permanently in the audit log.
-              </p>
+              <div className="flex items-center justify-between mt-1">
+                <p className="text-[10px] text-[#667085]">
+                  Your name ({currentManagerName}), decision, and timestamp will be recorded permanently in the audit log.
+                </p>
+                <span className="text-[10px] font-mono text-[#64748B]">
+                  {actionRemarks.trim().length}/400
+                </span>
+              </div>
             </div>
 
             {actionModalError && (
@@ -1627,11 +2229,13 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
             </div>
           </div>
         </div>
+        </ModalPortal>
       )}
 
       {/* VIEW DETAILS MODAL (Requirement 3) */}
       {viewingDetailItem && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in">
           <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-lg w-full border border-[#E4EAF1] shadow-soft-2xl relative my-6">
             <button
               onClick={() => setViewingDetailItem(null)}
@@ -1707,6 +2311,7 @@ export const ManagerDashboardPage: React.FC<ManagerDashboardPageProps> = ({ onNa
             </div>
           </div>
         </div>
+        </ModalPortal>
       )}
 
       {/* GPS Location Inspection Modal */}

@@ -20,35 +20,51 @@ import {
   Sparkles,
   HardDrive,
   CreditCard,
+  CalendarRange,
 } from 'lucide-react';
 import { CompanyBillingPage } from './CompanyBillingPage';
+import { LeavePolicySettingsPanel } from '../components/settings/LeavePolicySettingsPanel';
+import { AttendancePolicyV2Editor } from '../components/settings/AttendancePolicyV2Editor';
 import { SETTINGS_TAB_EVENT, SettingsTabTarget } from '../config/navigation';
 import { useAuth } from '../context/AuthContext';
 import { useAttendance } from '../context/AttendanceContext';
 import { useClaims } from '../context/ClaimsContext';
 import { dbService } from '../services/dbService';
 import {
+  ApiHttpError,
   CompanyStorageStatusResponse,
   fetchAbsenceProcessingRunsApi,
   fetchCompanyStorageStatusApi,
+  getAttendancePolicyApi,
   reconcileCompanyStorageApi,
   requestAdditionalStorageApi,
+  saveAttendancePolicyApi,
   triggerAbsenceProcessingApi,
 } from '../services/authApi';
 import { formatStorageBytes, getStorageWarningMeta } from '../utils/storageFormat';
-import { CompanyHolidayConfig } from '../types';
+import type {
+  AttendancePolicyPointerDoc,
+  AttendancePolicyVersionConfig,
+  CompanyHolidayConfig,
+} from '../types';
 import { DEFAULT_COMPANY_HOLIDAYS } from '../utils/monthlyAttendanceReport';
 import { DEFAULT_WEEKLY_OFF_DAYS } from '../utils/dateUtils';
+import {
+  AttendancePolicyDraft,
+  buildPublishPayloadFromDraft,
+  getCompanyTodayIso,
+  hydratePolicyDraftFromVersionOrLegacy,
+} from '../utils/attendancePolicyV2';
 
 export const SettingsPage: React.FC = () => {
   const { user, role, companyId: authCompanyId, changeOwnPassword } = useAuth();
   const { addNotification, employees, leaveRequests, attendanceHistory, regularizationRequests, refreshAttendanceSettings } = useAttendance();
   const { companyId, entitlement, claimsEnabled } = useClaims();
 
-  const [activeTab, setActiveTab] = useState<'profile' | 'attendance' | 'notifications' | 'security' | 'appearance' | 'database' | 'package' | 'storage' | 'billing'>(() => {
+  const [activeTab, setActiveTab] = useState<'profile' | 'attendance' | 'leave-policy' | 'notifications' | 'security' | 'appearance' | 'database' | 'package' | 'storage' | 'billing'>(() => {
     try {
       const saved = typeof window !== 'undefined' ? sessionStorage.getItem('aten_settings_tab') : null;
-      if (saved === 'storage' || saved === 'billing') {
+      if (saved === 'storage' || saved === 'billing' || saved === 'leave-policy') {
         return saved;
       }
     } catch {}
@@ -58,14 +74,14 @@ export const SettingsPage: React.FC = () => {
   useEffect(() => {
     try {
       const saved = typeof window !== 'undefined' ? sessionStorage.getItem('aten_settings_tab') : null;
-      if (saved === 'storage' || saved === 'billing' || saved === 'profile') {
+      if (saved === 'storage' || saved === 'billing' || saved === 'profile' || saved === 'leave-policy') {
         sessionStorage.removeItem('aten_settings_tab');
         setActiveTab(saved);
       }
     } catch {}
     const onTab = (e: Event) => {
       const next = (e as CustomEvent<SettingsTabTarget>).detail;
-      if (next === 'storage' || next === 'billing' || next === 'profile') {
+      if (next === 'storage' || next === 'billing' || next === 'profile' || next === 'leave-policy') {
         setActiveTab(next);
       }
     };
@@ -212,7 +228,7 @@ export const SettingsPage: React.FC = () => {
   const [geofenceRadius, setGeofenceRadius] = useState('2000');
   const [autoCheckout, setAutoCheckout] = useState(true);
   const [weeklyOffDays, setWeeklyOffDays] = useState<number[]>(DEFAULT_WEEKLY_OFF_DAYS);
-  const [holidays, setHolidays] = useState<CompanyHolidayConfig[]>(DEFAULT_COMPANY_HOLIDAYS);
+  const [holidays, setHolidays] = useState<CompanyHolidayConfig[]>([]);
   const [newHolidayDate, setNewHolidayDate] = useState('');
   const [newHolidayName, setNewHolidayName] = useState('');
   const [newHolidayType, setNewHolidayType] = useState<'National' | 'Regional' | 'Company'>('Company');
@@ -224,50 +240,102 @@ export const SettingsPage: React.FC = () => {
   const [settingsLoading, setSettingsLoading] = useState(false);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsFeedback, setSettingsFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [v2Pointer, setV2Pointer] = useState<AttendancePolicyPointerDoc | null>(null);
+  const [v2EffectiveVersion, setV2EffectiveVersion] = useState<AttendancePolicyVersionConfig | null>(null);
+  const [v2ScheduledVersions, setV2ScheduledVersions] = useState<AttendancePolicyVersionConfig[]>([]);
+  const [v2Versions, setV2Versions] = useState<AttendancePolicyVersionConfig[]>([]);
+  const [v2LoadError, setV2LoadError] = useState<string | null>(null);
+  const [v2ConflictError, setV2ConflictError] = useState<string | null>(null);
+  const [v2ConflictCode, setV2ConflictCode] = useState<string | null>(null);
+  const [v2Draft, setV2Draft] = useState<AttendancePolicyDraft>(() =>
+    hydratePolicyDraftFromVersionOrLegacy(null, {})
+  );
 
   const effectiveCompanyId = authCompanyId || companyId;
 
-  useEffect(() => {
-    let cancelled = false;
+  const loadAttendancePolicyData = async (isCancelled?: () => boolean) => {
     if (!effectiveCompanyId) return;
     setSettingsLoading(true);
-    dbService
-      .getAttendanceSettings(effectiveCompanyId)
-      .then(async (loaded) => {
-        if (cancelled || !loaded) return;
-        setShiftStart(loaded.shiftStart);
-        setShiftEnd(loaded.shiftEnd);
-        setGracePeriod(String(loaded.gracePeriodMinutes));
-        setAbsenceProcessingDelay(String(loaded.absenceProcessingDelayMinutes ?? 30));
-        setAttendanceGoLiveDate(loaded.attendanceGoLiveDate || '');
-        setAttendanceCycleStartDay(String(loaded.attendanceCycleStartDay ?? 1));
-        setCompanyTimezone(loaded.timezone || 'Asia/Kolkata');
-        let allVersions = Array.isArray(loaded.policyVersions) ? loaded.policyVersions : [];
-        if (loaded.hasArchivedPolicyVersions) {
-          const archived = await dbService.getArchivedAttendancePolicyVersions(effectiveCompanyId);
-          if (!cancelled && archived.length > 0) {
-            const inlineDates = new Set(allVersions.map((v) => v.effectiveFrom));
-            allVersions = [...archived.filter((v) => !inlineDates.has(v.effectiveFrom)), ...allVersions];
+    try {
+      const [merged, legacyLoaded] = await Promise.all([
+        dbService.loadMergedAttendancePolicy(effectiveCompanyId),
+        dbService.getAttendanceSettings(effectiveCompanyId),
+      ]);
+      if (isCancelled?.()) return;
+
+      let v2Res: Awaited<ReturnType<typeof getAttendancePolicyApi>> | null = null;
+      if (role === 'admin') {
+        try {
+          v2Res = await getAttendancePolicyApi();
+          if (!isCancelled?.()) setV2LoadError(null);
+        } catch (v2Err: any) {
+          if (!isCancelled?.()) {
+            setV2LoadError(
+              v2Err?.message || 'Unable to load v2.1 attendance policy. Existing state preserved.'
+            );
           }
+          return;
         }
-        if (!cancelled) setPolicyVersions(allVersions);
-        setGeofenceRadius(String(loaded.geofenceRadiusMeters));
-        setAutoCheckout(loaded.autoCheckout);
-        setWeeklyOffDays(loaded.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS);
-        setHolidays(loaded.holidays ?? DEFAULT_COMPANY_HOLIDAYS);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          console.warn('Unable to load company attendance settings:', err);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setSettingsLoading(false);
-      });
+      }
+
+      const legacyHydration = {
+        shiftStart: merged.shiftStart || '09:00',
+        shiftEnd: merged.shiftEnd || '17:30',
+        gracePeriodMinutes: merged.gracePeriodMinutes ?? 10,
+        absenceProcessingDelayMinutes: merged.absenceProcessingDelayMinutes ?? 30,
+        attendanceGoLiveDate: merged.attendanceGoLiveDate || null,
+        attendanceCycleStartDay: merged.attendanceCycleStartDay ?? 1,
+        timezone: merged.timezone || 'Asia/Kolkata',
+        geofenceRadiusMeters: legacyLoaded?.geofenceRadiusMeters ?? 250,
+        officeLatitude: (legacyLoaded as any)?.officeLatitude ?? null,
+        officeLongitude: (legacyLoaded as any)?.officeLongitude ?? null,
+        officeAddress: (legacyLoaded as any)?.officeAddress ?? null,
+        maxGpsAccuracyMeters: (legacyLoaded as any)?.maxGpsAccuracyMeters,
+        enforceOfficeGeofence: (legacyLoaded as any)?.enforceOfficeGeofence,
+        allowRestrictedFieldWork: (legacyLoaded as any)?.allowRestrictedFieldWork,
+        autoCheckout: legacyLoaded?.autoCheckout ?? true,
+        weeklyOffDays: merged.weeklyOffDays ?? DEFAULT_WEEKLY_OFF_DAYS,
+        holidays: merged.holidays ?? [],
+      };
+
+      const activeV2 = v2Res?.activeVersion || v2Res?.effectiveVersion || null;
+      const hydrated = hydratePolicyDraftFromVersionOrLegacy(activeV2, legacyHydration);
+      setV2Draft(hydrated);
+      setV2Pointer(v2Res?.pointer || null);
+      setV2EffectiveVersion(v2Res?.effectiveVersion || null);
+      setV2ScheduledVersions(Array.isArray(v2Res?.scheduledFutureVersions) ? v2Res.scheduledFutureVersions : []);
+      setV2Versions(Array.isArray(v2Res?.versions) ? v2Res.versions : []);
+      setV2ConflictError(null);
+      setV2ConflictCode(null);
+
+      setShiftStart(hydrated.shifts[0]?.startTime || legacyHydration.shiftStart);
+      setShiftEnd(hydrated.shifts[0]?.endTime || legacyHydration.shiftEnd);
+      setGracePeriod(String(hydrated.shifts[0]?.gracePeriodMinutes ?? legacyHydration.gracePeriodMinutes));
+      setAbsenceProcessingDelay(String(hydrated.absenceProcessingDelayMinutes));
+      setAttendanceGoLiveDate(hydrated.attendanceGoLiveDate || '');
+      setAttendanceCycleStartDay(String(hydrated.attendanceCycleStartDay));
+      setCompanyTimezone(hydrated.timezone);
+      setPolicyVersions(Array.isArray(merged.policyVersions) ? merged.policyVersions : []);
+      setGeofenceRadius(String(hydrated.geofencePolicy.geofenceRadiusMeters));
+      setAutoCheckout(hydrated.autoCheckout);
+      setWeeklyOffDays(hydrated.weeklyOffDays);
+      setHolidays(hydrated.holidays);
+    } catch (err) {
+      if (!isCancelled?.()) {
+        console.warn('Unable to load company attendance settings:', err);
+      }
+    } finally {
+      if (!isCancelled?.()) setSettingsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadAttendancePolicyData(() => cancelled);
     return () => {
       cancelled = true;
     };
-  }, [effectiveCompanyId]);
+  }, [effectiveCompanyId, role]);
 
   useEffect(() => {
     if (role !== 'admin' || !effectiveCompanyId) return;
@@ -278,18 +346,34 @@ export const SettingsPage: React.FC = () => {
           setAbsenceRuns(res.runs);
         }
       })
-      .catch(() => {});
+      .catch((err: any) => {
+        if (!cancelled) {
+          console.warn('Absence processing runs load failed:', err?.status || 'unknown');
+          setAbsenceRunError(err?.message || 'Unable to load absence processing history. Please refresh to retry.');
+        }
+      });
     return () => {
       cancelled = true;
     };
   }, [effectiveCompanyId, role]);
 
-  const handleRunAbsenceProcessing = async () => {
+  const absenceRunInFlightRef = React.useRef(false);
+
+  const handleRunAbsenceProcessing = async (
+    overrideDate?: string,
+    options?: { retryFailedOnly?: boolean; action?: 'process_absences' | 'retry_failed' }
+  ) => {
+    if (absenceRunInFlightRef.current || absenceRunBusy) return;
+    absenceRunInFlightRef.current = true;
     setAbsenceRunError(null);
     setAbsenceRunBusy(true);
     try {
-      const res = await triggerAbsenceProcessingApi(absenceRunDate.trim() || undefined);
-      const runsRes = await fetchAbsenceProcessingRunsApi().catch(() => ({ runs: [] }));
+      const effectiveDate = (overrideDate !== undefined ? overrideDate : absenceRunDate).trim() || undefined;
+      const res = await triggerAbsenceProcessingApi(effectiveDate, options);
+      const runsRes = await fetchAbsenceProcessingRunsApi().catch((refreshErr: any) => {
+        console.warn('Absence runs refresh failed:', refreshErr?.status || 'unknown');
+        return { runs: [] };
+      });
       if (Array.isArray(runsRes.runs) && runsRes.runs.length > 0) {
         setAbsenceRuns(runsRes.runs);
       } else if (res.result) {
@@ -300,119 +384,124 @@ export const SettingsPage: React.FC = () => {
         message: `Absence processing (${res.result.targetDate}): ${res.result.status} — Marked Absent: ${res.result.markedAbsentCount}, Excluded: ${res.result.excludedCount}, Failed: ${res.result.failedCount}.`,
       });
     } catch (err: any) {
-      setAbsenceRunError(err?.message || 'Unable to run absence processing.');
+      setAbsenceRunError(err?.message || 'Unable to run absence processing. Please retry.');
     } finally {
+      absenceRunInFlightRef.current = false;
       setAbsenceRunBusy(false);
+    }
+  };
+
+  const handlePublishV2Policy = async () => {
+    setSettingsFeedback(null);
+    setV2ConflictError(null);
+    setV2ConflictCode(null);
+    if (role !== 'admin') {
+      setSettingsFeedback({
+        type: 'error',
+        message: 'Only Company Admins can update company-wide attendance policies.',
+      });
+      return;
+    }
+    if (v2LoadError) {
+      setSettingsFeedback({
+        type: 'error',
+        message: 'Cannot publish while attendance policy failed to load. Click Retry Load first.',
+      });
+      return;
+    }
+    if (weeklyOffDays.length === 0) {
+      setSettingsFeedback({
+        type: 'error',
+        message: 'Select at least one configured weekly off day.',
+      });
+      return;
+    }
+    for (const s of v2Draft.shifts) {
+      if (
+        s.workingHourThresholds.enabled &&
+        s.workingHourThresholds.halfDayMinMinutes > s.workingHourThresholds.fullDayMinMinutes
+      ) {
+        setSettingsFeedback({
+          type: 'error',
+          message: `Shift "${s.name || s.shiftId}": Half-day threshold cannot exceed full-day threshold.`,
+        });
+        return;
+      }
+    }
+    if (
+      v2Draft.dayWorkingHourThresholds.enabled &&
+      v2Draft.dayWorkingHourThresholds.halfDayMinMinutes >
+        v2Draft.dayWorkingHourThresholds.fullDayMinMinutes
+    ) {
+      setSettingsFeedback({
+        type: 'error',
+        message: 'Day-level half-day threshold cannot exceed full-day threshold.',
+      });
+      return;
+    }
+    if (v2Draft.changeReason.trim().length < 5) {
+      setSettingsFeedback({
+        type: 'error',
+        message: 'Please enter a policy change reason of at least 5 characters.',
+      });
+      return;
+    }
+    const companyTodayStr = getCompanyTodayIso(v2Draft.timezone);
+    const effDate = v2Draft.effectiveFrom.trim() || companyTodayStr;
+    if (effDate < companyTodayStr && !v2Draft.confirmRetroactive) {
+      setSettingsFeedback({
+        type: 'error',
+        message: 'Retroactive policy changes require checking the retroactive confirmation box.',
+      });
+      return;
+    }
+    setSettingsSaving(true);
+    try {
+      const payload = buildPublishPayloadFromDraft(
+        { ...v2Draft, weeklyOffDays, holidays },
+        v2Pointer ? v2Pointer.activeVersionId : null
+      );
+      const res = await saveAttendancePolicyApi(payload);
+      await loadAttendancePolicyData();
+      await refreshAttendanceSettings();
+      setSettingsFeedback({
+        type: 'success',
+        message: `Published immutable policy version ${res.version.versionId} (effective ${res.version.effectiveFrom}).`,
+      });
+      addNotification(
+        'Attendance Policy Published',
+        `Version ${res.version.versionId} published (effective ${res.version.effectiveFrom}).`,
+        'system'
+      );
+    } catch (err: any) {
+      const apiErr = err as ApiHttpError;
+      if (
+        apiErr?.status === 409 ||
+        apiErr?.code === 'POLICY_VERSION_CONFLICT' ||
+        apiErr?.code === 'VERSION_ALREADY_EXISTS' ||
+        apiErr?.code === 'SHIFT_IN_USE_BY_ACTIVE_ASSIGNMENTS' ||
+        apiErr?.code === 'SHIFT_CHANGE_CONFLICT' ||
+        apiErr?.code === 'SHIFT_ASSIGNMENT_CONFLICT'
+      ) {
+        setV2ConflictCode(apiErr?.code || null);
+        setV2ConflictError(
+          apiErr.message ||
+            'Another administrator published a newer attendance policy version. Reload the latest policy before publishing.'
+        );
+      }
+      setSettingsFeedback({
+        type: 'error',
+        message: apiErr?.message || 'Unable to publish attendance policy.',
+      });
+    } finally {
+      setSettingsSaving(false);
     }
   };
 
   const handleSave = async () => {
     setSettingsFeedback(null);
-    if (activeTab === 'attendance' || role === 'admin') {
-      if (role !== 'admin') {
-        setSettingsFeedback({
-          type: 'error',
-          message: 'Only Company Admins can update company-wide attendance policies.',
-        });
-        return;
-      }
-      const graceNum = Number(gracePeriod);
-      const delayNum = Number(absenceProcessingDelay);
-      const cycleDayNum = Number(attendanceCycleStartDay);
-      const radiusNum = Number(geofenceRadius);
-      if (!Number.isFinite(graceNum) || graceNum < 0 || graceNum > 180) {
-        setSettingsFeedback({ type: 'error', message: 'Grace period must be between 0 and 180 minutes.' });
-        return;
-      }
-      if (!Number.isFinite(delayNum) || delayNum < 0 || delayNum > 240) {
-        setSettingsFeedback({
-          type: 'error',
-          message: 'Absence processing delay must be between 0 and 240 minutes.',
-        });
-        return;
-      }
-      if (!Number.isInteger(cycleDayNum) || cycleDayNum < 1 || cycleDayNum > 31) {
-        setSettingsFeedback({
-          type: 'error',
-          message: 'Attendance cycle start day must be an integer between 1 and 31.',
-        });
-        return;
-      }
-      if (attendanceGoLiveDate && !/^\d{4}-\d{2}-\d{2}$/.test(attendanceGoLiveDate)) {
-        setSettingsFeedback({
-          type: 'error',
-          message: 'Attendance Go-Live Date must be a valid YYYY-MM-DD date.',
-        });
-        return;
-      }
-      if (!Number.isFinite(radiusNum) || radiusNum < 50 || radiusNum > 50000) {
-        setSettingsFeedback({ type: 'error', message: 'Geofence radius must be between 50 and 50,000 meters.' });
-        return;
-      }
-      const companyTodayStr = new Date().toLocaleDateString('en-CA', {
-        timeZone: companyTimezone || 'Asia/Kolkata',
-      });
-      const effDate = effectiveFrom.trim() || companyTodayStr;
-      const isRetro = effDate < companyTodayStr;
-      if (isRetro && (!confirmRetroactive || !changeReason.trim())) {
-        setSettingsFeedback({
-          type: 'error',
-          message:
-            'Retroactive policy changes require checking the confirmation box and entering a change reason.',
-        });
-        return;
-      }
-      setSettingsSaving(true);
-      try {
-        await dbService.saveAttendanceSettings(effectiveCompanyId, {
-          shiftStart,
-          shiftEnd,
-          gracePeriodMinutes: Math.round(graceNum),
-          absenceProcessingDelayMinutes: Math.round(delayNum),
-          attendanceGoLiveDate: attendanceGoLiveDate.trim() || null,
-          attendanceCycleStartDay: cycleDayNum,
-          timezone: companyTimezone,
-          effectiveFrom: effDate,
-          confirmRetroactive: isRetro ? confirmRetroactive : false,
-          ...(changeReason.trim() ? { changeReason: changeReason.trim() } : {}),
-          geofenceRadiusMeters: Math.round(radiusNum),
-          autoCheckout,
-          weeklyOffDays: [...weeklyOffDays].sort((a, b) => a - b),
-          holidays: [...holidays].sort((a, b) => a.date.localeCompare(b.date)),
-          updatedBy: user?.employeeId || 'admin',
-        });
-        const refreshed = await dbService.getAttendanceSettings(effectiveCompanyId);
-        if (refreshed?.policyVersions) {
-          let allVersions = refreshed.policyVersions;
-          if (refreshed.hasArchivedPolicyVersions) {
-            const archived = await dbService.getArchivedAttendancePolicyVersions(effectiveCompanyId);
-            if (archived.length > 0) {
-              const inlineDates = new Set(allVersions.map((v) => v.effectiveFrom));
-              allVersions = [...archived.filter((v) => !inlineDates.has(v.effectiveFrom)), ...allVersions];
-            }
-          }
-          setPolicyVersions(allVersions);
-        }
-        setConfirmRetroactive(false);
-        setChangeReason('');
-        await refreshAttendanceSettings();
-        setSettingsFeedback({
-          type: 'success',
-          message: 'Company attendance settings, weekly offs, and holidays saved to Firestore.',
-        });
-        addNotification(
-          'Attendance Policy Saved',
-          'Company shift window, grace period, and geofence radius persisted to Firestore.',
-          'system'
-        );
-      } catch (err: any) {
-        setSettingsFeedback({
-          type: 'error',
-          message: err?.message || 'Unable to save attendance settings to Firestore.',
-        });
-      } finally {
-        setSettingsSaving(false);
-      }
+    if (activeTab === 'attendance') {
+      await handlePublishV2Policy();
       return;
     }
 
@@ -439,14 +528,16 @@ export const SettingsPage: React.FC = () => {
           </p>
         </div>
 
-        <button
-          onClick={() => void handleSave()}
-          disabled={settingsSaving}
-          className="px-5 py-3 rounded-2xl font-extrabold text-xs sm:text-sm text-white bg-[#123B66] hover:bg-[#1b4e82] shadow-soft-xs transition-colors flex items-center justify-center gap-2 self-start sm:self-auto disabled:opacity-50"
-        >
-          <Save className="w-4 h-4 text-[#F5C542]" />
-          <span>Save Changes</span>
-        </button>
+        {activeTab !== 'leave-policy' && (
+          <button
+            onClick={() => void handleSave()}
+            disabled={settingsSaving}
+            className="px-5 py-3 rounded-2xl font-extrabold text-xs sm:text-sm text-white bg-[#123B66] hover:bg-[#1b4e82] shadow-soft-xs transition-colors flex items-center justify-center gap-2 self-start sm:self-auto disabled:opacity-50"
+          >
+            <Save className="w-4 h-4 text-[#F5C542]" />
+            <span>Save Changes</span>
+          </button>
+        )}
       </div>
 
       {/* Grid: Settings Tabs Navigation & Settings Card Panels */}
@@ -456,7 +547,10 @@ export const SettingsPage: React.FC = () => {
           {[
             { id: 'profile' as const, label: 'Profile Settings', icon: User },
             ...(role === 'admin'
-              ? [{ id: 'attendance' as const, label: 'Attendance Settings', icon: Clock }]
+              ? [
+                  { id: 'attendance' as const, label: 'Attendance Settings', icon: Clock },
+                  { id: 'leave-policy' as const, label: 'Leave Policy', icon: CalendarRange },
+                ]
               : []),
             { id: 'notifications' as const, label: 'Notification Settings', icon: Bell },
             { id: 'security' as const, label: 'Security & Auth', icon: Shield },
@@ -544,233 +638,22 @@ export const SettingsPage: React.FC = () => {
           {/* Attendance Settings */}
           {activeTab === 'attendance' && (
             <div className="space-y-6">
-              <h3 className="font-extrabold text-[#172033] text-lg pb-3 border-b border-[#E4EAF1] flex items-center justify-between">
-                <span>Attendance & Shift Policies</span>
-                {settingsLoading && (
-                  <span className="text-[11px] font-semibold text-[#667085]">Loading saved policy...</span>
-                )}
-              </h3>
-              {role !== 'admin' && (
-                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 font-medium">
-                  View-only: company attendance thresholds are managed centrally by Company Admin.
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="text-xs font-bold text-[#172033] block mb-1">
-                    Shift Start Window
-                  </label>
-                  <input
-                    type="time"
-                    value={shiftStart}
-                    disabled={role !== 'admin'}
-                    onChange={(e) => setShiftStart(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
-                  />
-                </div>
-
-                <div>
-                  <label className="text-xs font-bold text-[#172033] block mb-1">
-                    Shift End Window
-                  </label>
-                  <input
-                    type="time"
-                    value={shiftEnd}
-                    disabled={role !== 'admin'}
-                    onChange={(e) => setShiftEnd(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
-                  />
-                </div>
-
-                <div>
-                  <label className="text-xs font-bold text-[#172033] block mb-1">
-                    Grace Period for Late Mark (Minutes)
-                  </label>
-                  <input
-                    type="number"
-                    value={gracePeriod}
-                    disabled={role !== 'admin'}
-                    onChange={(e) => setGracePeriod(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
-                  />
-                  <p className="text-[11px] text-[#667085] mt-1">
-                    Check-in after grace cutoff ({gracePeriod || 10} mins past {shiftStart}) marks Half Day Leave.
-                  </p>
-                </div>
-
-                <div>
-                  <label className="text-xs font-bold text-[#172033] block mb-1">
-                    Absence Cutoff Delay After Shift End (Minutes)
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    max="240"
-                    value={absenceProcessingDelay}
-                    disabled={role !== 'admin'}
-                    onChange={(e) => setAbsenceProcessingDelay(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
-                  />
-                  <p className="text-[11px] text-[#667085] mt-1">
-                    Before shift end + {absenceProcessingDelay || 30} mins, unpunched employees show as Not Marked instead of Absent.
-                  </p>
-                </div>
-
-                <div>
-                  <label className="text-xs font-bold text-[#172033] block mb-1">
-                    Campus Geofence Radius (Meters)
-                  </label>
-                  <input
-                    type="number"
-                    value={geofenceRadius}
-                    disabled={role !== 'admin'}
-                    onChange={(e) => setGeofenceRadius(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
-                  />
-                  <p className="text-[11px] text-[#667085] mt-1">
-                    Mobile & browser check-in enforces this HQ geofence radius.
-                  </p>
-                </div>
-
-                <div>
-                  <label className="text-xs font-bold text-[#172033] block mb-1">
-                    Attendance Go-Live Date
-                  </label>
-                  <input
-                    type="date"
-                    value={attendanceGoLiveDate}
-                    disabled={role !== 'admin'}
-                    onChange={(e) => setAttendanceGoLiveDate(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
-                  />
-                  <p className="text-[11px] text-[#667085] mt-1">
-                    Dates before this effective date show as Not Applicable instead of Absent.
-                  </p>
-                </div>
-
-                <div>
-                  <label className="text-xs font-bold text-[#172033] block mb-1">
-                    Attendance Cycle Start Day (1–31)
-                  </label>
-                  <input
-                    type="number"
-                    min="1"
-                    max="31"
-                    value={attendanceCycleStartDay}
-                    disabled={role !== 'admin'}
-                    onChange={(e) => setAttendanceCycleStartDay(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
-                  />
-                  <p className="text-[11px] text-[#667085] mt-1">
-                    1 = calendar month. Days 2–31 clamp safely on shorter months; payroll cycles remain independent.
-                  </p>
-                </div>
-
-                <div>
-                  <label className="text-xs font-bold text-[#172033] block mb-1">
-                    Company Attendance Timezone
-                  </label>
-                  <select
-                    value={companyTimezone}
-                    disabled={role !== 'admin'}
-                    onChange={(e) => setCompanyTimezone(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
-                  >
-                    <option value="Asia/Kolkata">Asia/Kolkata (IST, UTC+05:30)</option>
-                    <option value="UTC">UTC (UTC+00:00)</option>
-                    <option value="Asia/Dubai">Asia/Dubai (GST, UTC+04:00)</option>
-                    <option value="Asia/Singapore">Asia/Singapore (SGT, UTC+08:00)</option>
-                    <option value="Europe/London">Europe/London (GMT/BST)</option>
-                    <option value="America/New_York">America/New_York (EST/EDT)</option>
-                    <option value="America/Los_Angeles">America/Los_Angeles (PST/PDT)</option>
-                    <option value="Australia/Sydney">Australia/Sydney (AEST/AEDT)</option>
-                  </select>
-                  <p className="text-[11px] text-[#667085] mt-1">
-                    Used for daily shift cutoffs, check-in dates, and dashboard status evaluation.
-                  </p>
-                </div>
-
-                <div>
-                  <label className="text-xs font-bold text-[#172033] block mb-1">
-                    Policy Effective From Date
-                  </label>
-                  <input
-                    type="date"
-                    value={effectiveFrom}
-                    disabled={role !== 'admin'}
-                    onChange={(e) => setEffectiveFrom(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-[#E4EAF1] rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:border-[#3D78C5] disabled:opacity-60"
-                  />
-                  <p className="text-[11px] text-[#667085] mt-1">
-                    Historical dates retain their prior policy version; future dates apply from this date onward.
-                  </p>
-                </div>
-              </div>
-
-              {role === 'admin' && (
-                <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4EAF1] space-y-3">
-                  <div>
-                    <label className="text-xs font-bold text-[#172033] block mb-1">
-                      Policy Change Reason (required for retroactive changes)
-                    </label>
-                    <input
-                      type="text"
-                      value={changeReason}
-                      onChange={(e) => setChangeReason(e.target.value)}
-                      placeholder="e.g. Updated shift policy effective from new month"
-                      className="w-full px-3 py-2 bg-white border border-[#E4EAF1] rounded-xl text-xs sm:text-sm focus:outline-none focus:border-[#3D78C5]"
-                    />
-                  </div>
-                  {effectiveFrom &&
-                    effectiveFrom <
-                      new Date().toLocaleDateString('en-CA', {
-                        timeZone: companyTimezone || 'Asia/Kolkata',
-                      }) && (
-                      <label className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={confirmRetroactive}
-                          onChange={(e) => setConfirmRetroactive(e.target.checked)}
-                          className="mt-0.5 w-4 h-4 rounded text-amber-600"
-                        />
-                        <span>
-                          <strong>Retroactive Policy Confirmation:</strong> I confirm updating attendance rules effective{' '}
-                          <span className="font-mono">{effectiveFrom}</span>. Finalized payroll, claims, and Comp Off payouts will not be silently altered.
-                        </span>
-                      </label>
-                    )}
-                </div>
-              )}
-
-              {policyVersions.length > 0 && (
-                <div className="pt-4 border-t border-[#E4EAF1] space-y-2">
-                  <span className="text-xs font-bold text-[#172033] block">
-                    Effective-Dated Policy History ({policyVersions.length} version{policyVersions.length === 1 ? '' : 's'})
-                  </span>
-                  <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                    {[...policyVersions].reverse().map((v) => (
-                      <div
-                        key={v.versionId}
-                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E4EAF1] text-[11px] text-[#475467]"
-                      >
-                        <div className="font-semibold text-[#172033]">
-                          Effective {v.effectiveFrom}
-                          {v.isRetroactive && (
-                            <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold text-[10px]">
-                              Retroactive
-                            </span>
-                          )}
-                        </div>
-                        <div className="font-mono">
-                          {v.shiftStart}–{v.shiftEnd} | Cycle: Day {v.attendanceCycleStartDay ?? 1} | {v.timezone || 'Asia/Kolkata'}
-                          {v.attendanceGoLiveDate ? ` | Go-Live: ${v.attendanceGoLiveDate}` : ''}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+              <AttendancePolicyV2Editor
+                role={role}
+                loading={settingsLoading}
+                saving={settingsSaving}
+                draft={v2Draft}
+                setDraft={setV2Draft}
+                pointer={v2Pointer}
+                effectiveVersion={v2EffectiveVersion}
+                scheduledFutureVersions={v2ScheduledVersions}
+                versions={v2Versions}
+                loadError={v2LoadError}
+                conflictError={v2ConflictError}
+                conflictCode={v2ConflictCode}
+                onReloadPolicy={() => void loadAttendancePolicyData()}
+                onPublish={() => void handlePublishV2Policy()}
+              />
 
               {role === 'admin' && (
                 <div className="pt-4 border-t border-[#E4EAF1] space-y-3">
@@ -793,7 +676,7 @@ export const SettingsPage: React.FC = () => {
                       <button
                         type="button"
                         disabled={absenceRunBusy}
-                        onClick={handleRunAbsenceProcessing}
+                        onClick={() => void handleRunAbsenceProcessing()}
                         className="px-3 py-1.5 rounded-xl bg-[#123B66] text-white text-xs font-bold hover:bg-[#0f3154] disabled:opacity-60"
                       >
                         {absenceRunBusy ? 'Processing...' : 'Run Absence Check'}
@@ -806,7 +689,7 @@ export const SettingsPage: React.FC = () => {
                     </div>
                   )}
                   {absenceRuns.length > 0 && (
-                    <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
                       {absenceRuns.slice(0, 8).map((r) => (
                         <div
                           key={r.runId}
@@ -818,16 +701,51 @@ export const SettingsPage: React.FC = () => {
                               className={
                                 r.status === 'partial_failure'
                                   ? 'text-red-600'
-                                  : r.status === 'skipped_before_cutoff'
+                                  : r.status === 'paused_for_continuation' || r.status === 'skipped_before_cutoff'
                                     ? 'text-amber-700'
-                                    : 'text-emerald-700'
+                                    : r.status === 'running'
+                                      ? 'text-blue-700'
+                                      : r.status === 'locked'
+                                        ? 'text-slate-600'
+                                        : 'text-emerald-700'
                               }
                             >
                               {r.status}
                             </span>
                           </div>
-                          <div className="text-[#475467] font-mono">
-                            Marked: {r.markedAbsentCount ?? 0} | Excluded: {r.excludedCount ?? 0} | Existing: {r.alreadyRecordedCount ?? 0} | Failed: {r.failedCount ?? 0}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[#475467] font-mono">
+                              Marked: {r.markedAbsentCount ?? 0} | Excluded: {r.excludedCount ?? 0} | Existing: {r.alreadyRecordedCount ?? 0} | Failed: {r.failedCount ?? 0}
+                            </span>
+                            {r.status === 'partial_failure' && (
+                              <button
+                                type="button"
+                                disabled={absenceRunBusy}
+                                onClick={() =>
+                                  void handleRunAbsenceProcessing(r.targetDate, {
+                                    retryFailedOnly: true,
+                                    action: 'retry_failed',
+                                  })
+                                }
+                                className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-[11px] font-bold hover:bg-red-700 disabled:opacity-50"
+                              >
+                                {absenceRunBusy ? 'Retrying...' : 'Retry Failed'}
+                              </button>
+                            )}
+                            {r.status === 'paused_for_continuation' && (
+                              <button
+                                type="button"
+                                disabled={absenceRunBusy}
+                                onClick={() =>
+                                  void handleRunAbsenceProcessing(r.targetDate, {
+                                    action: 'process_absences',
+                                  })
+                                }
+                                className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-[11px] font-bold hover:bg-amber-700 disabled:opacity-50"
+                              >
+                                {absenceRunBusy ? 'Resuming...' : 'Resume Run'}
+                              </button>
+                            )}
                           </div>
                         </div>
                       ))}
@@ -835,26 +753,6 @@ export const SettingsPage: React.FC = () => {
                   )}
                 </div>
               )}
-
-              <div className="pt-4 border-t border-[#E4EAF1] space-y-3">
-                <label className="flex items-center justify-between p-3.5 bg-[#F8FAFC] rounded-2xl border border-[#E4EAF1] cursor-pointer">
-                  <div>
-                    <span className="text-xs font-bold text-[#172033] block">
-                      Automatic Shift Completion
-                    </span>
-                    <span className="text-xs text-[#667085]">
-                      Automatically mark checkout after 10 hours if forgotten
-                    </span>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={autoCheckout}
-                    disabled={role !== 'admin'}
-                    onChange={(e) => setAutoCheckout(e.target.checked)}
-                    className="w-5 h-5 rounded text-[#3D78C5] focus:ring-[#3D78C5] disabled:opacity-60"
-                  />
-                </label>
-              </div>
 
               {/* D4: Configurable Weekly Off Days */}
               <div className="pt-4 border-t border-[#E4EAF1] space-y-3">
@@ -1571,6 +1469,11 @@ export const SettingsPage: React.FC = () => {
             </div>
           )}
 
+          {/* Leave Policy Tab (Admin Only) */}
+          {activeTab === 'leave-policy' && role === 'admin' && (
+            <LeavePolicySettingsPanel />
+          )}
+
           {/* Billing & Subscription Tab (Admin Only) */}
           {activeTab === 'billing' && role === 'admin' && (
             <CompanyBillingPage />
@@ -1588,15 +1491,17 @@ export const SettingsPage: React.FC = () => {
             </div>
           )}
 
-          <div className="pt-6 mt-6 border-t border-[#E4EAF1] flex justify-end">
-            <button
-              onClick={() => void handleSave()}
-              disabled={settingsSaving}
-              className="px-6 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#1a4a7f] transition-colors disabled:opacity-50"
-            >
-              {settingsSaving ? 'Saving...' : 'Save Section Preferences'}
-            </button>
-          </div>
+          {activeTab !== 'leave-policy' && (
+            <div className="pt-6 mt-6 border-t border-[#E4EAF1] flex justify-end">
+              <button
+                onClick={() => void handleSave()}
+                disabled={settingsSaving}
+                className="px-6 py-2.5 rounded-xl font-bold text-xs text-white bg-[#123B66] hover:bg-[#1a4a7f] transition-colors disabled:opacity-50"
+              >
+                {settingsSaving ? 'Saving...' : 'Save Section Preferences'}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

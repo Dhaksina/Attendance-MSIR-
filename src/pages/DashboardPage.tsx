@@ -20,6 +20,7 @@ import {
   formatIstDisplayDate,
   getCompanyNow,
   getCompanyNowParts,
+  getWeekdayFromIso,
   IST_TIMEZONE,
   normalizeToIsoDateString,
 } from '../utils/dateUtils';
@@ -85,7 +86,7 @@ function getRecordTone(status: string): StatusTone {
 
 export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
   const { user } = useAuth();
-  const { attendanceHistory, leaveRequests, regularizationRequests, employees, attendanceCalendarPolicy, compOffCredits } =
+  const { attendanceHistory, leaveRequests, regularizationRequests, employees, attendanceCalendarPolicy, effectiveLeavePolicy, compOffCredits } =
     useAttendance();
   const { claimsEnabled } = useClaims();
 
@@ -138,7 +139,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
       myHistory,
       companyNow,
       attendanceCalendarPolicy,
-      compOffCredits
+      compOffCredits,
+      effectiveLeavePolicy
     );
   }, [
     employees,
@@ -151,6 +153,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
     companyNow,
     attendanceCalendarPolicy,
     compOffCredits,
+    effectiveLeavePolicy,
   ]);
 
   const monthRecords = myHistory.filter((r) =>
@@ -298,7 +301,19 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-semibold text-[#0F172A] tabular-nums">{record.date}</span>
-                      <span className="text-[11px] text-[#5B6B7F]">({record.dayName})</span>
+                      {(() => {
+                        const weekdayLabel =
+                          record.dayName?.trim() ||
+                          (() => {
+                            const dow = getWeekdayFromIso(normalizeToIsoDateString(record.date));
+                            return dow >= 0
+                              ? ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][dow]
+                              : '';
+                          })();
+                        return weekdayLabel ? (
+                          <span className="text-[11px] text-[#5B6B7F]">({weekdayLabel})</span>
+                        ) : null;
+                      })()}
                     </div>
                     <p className="text-xs text-[#475569] mt-0.5 tabular-nums">
                       {record.checkIn ? `${record.checkIn} – ${record.checkOut || 'Active'}` : 'No punch recorded'}
